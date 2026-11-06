@@ -58,6 +58,16 @@
     padding:6px 8px; margin-top:6px; }
   .note.err { color:#b02a1a; background:#fdecea; }
   .note code { word-break:break-all; }
+  .snap-tbl { width:100%; border-collapse:collapse; font-size:0.8rem; margin-top:6px; }
+  .snap-tbl th, .snap-tbl td { border-bottom:1px solid #eee; padding:4px 6px; text-align:left; vertical-align:top; }
+  .snap-tbl th { background:#f6f6f6; font-weight:600; }
+  .snap-tbl td.num { text-align:right; font-family:monospace; }
+  .snap-tbl tr.same td { color:#999; }
+  .snap-set { border:1px solid #e2e2e2; border-radius:5px; padding:8px 10px; margin-top:10px; background:#fafafa; }
+  .snap-set .hd { display:flex; justify-content:space-between; gap:8px; font-size:0.85rem; }
+  .snap-set .meta { color:#777; font-size:0.78rem; margin-top:2px; font-family:monospace; word-break:break-all; }
+  #snap-pickers { display:flex; gap:10px; align-items:end; flex-wrap:wrap; }
+  #snap-pickers > div { flex:1; min-width:200px; }
 </style>
 
 <div id="db-wrap">
@@ -185,6 +195,29 @@
       Floppies get exported into a project as its own copy; ISOs and hard disks are referenced in place.
     </div>
     <div id="ml-list"><em style="color:#999;">loading…</em></div>
+  </section>
+
+  <!-- Snapshot registry: the live store + archive for one testlist (GET /api/v1/tests/<id>/snaps[/archive]) -->
+  <section id="snap-reg" style="border:1px solid #d8d8d8; border-radius:6px; padding:12px; margin-top:18px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;
+                border-bottom:1px solid #eee; padding-bottom:6px; margin-bottom:10px;">
+      <h3 style="font-size:0.95rem; margin:0;">Snapshot Registry</h3>
+      <label style="display:flex; align-items:center; gap:4px; margin:0; width:auto;">
+        <input type="checkbox" id="snap-changed" style="width:auto;" onchange="loadSnaps()"> only snapshots whose disk changed
+      </label>
+    </div>
+    <div class="sub" style="margin-bottom:10px;">
+      QEMU savevm points a testlist has saved: the live set in <code>&lt;testlist&gt;_snapscurrent/</code>
+      (what the next Play resumes from) and earlier sets in <code>&lt;testlist&gt;_snapsarchive/&lt;run_id&gt;/</code>.
+      "disk Δ" is how much of the guest disk was written since the previous snapshot (from the qcow2 cluster
+      maps, no hashing). Inspect any state host-side with
+      <code>python3 /testsrc/pyhelpers/diskfattools.py diff DISK@TAG1 @TAG2</code>.
+    </div>
+    <div id="snap-pickers">
+      <div><label>Container</label><select id="snap-container" onchange="snapPickContainer()"><option value="">loading…</option></select></div>
+      <div><label>Testlist</label><select id="snap-test" onchange="loadSnaps()"><option value="">—</option></select></div>
+    </div>
+    <div id="snap-out" style="margin-top:8px;"></div>
   </section>
 
   <div id="db-status"></div>
@@ -584,10 +617,99 @@ async function createDisk() {
   loadImages(); loadProjects();
 }
 
+// ── snapshot registry ────────────────────────────────────────────────
+let SNAP_TESTS = [];
+const fmtBytes = (n) => n == null ? "" : n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " K"
+                                     : (n / 1048576).toFixed(2) + " M";
+const fmtTime = (t) => t ? new Date(t * 1000).toLocaleString() : "";
+
+async function snapLoadTests() {
+  const r = await fetch("/api/v1/tests");
+  const j = await r.json();
+  SNAP_TESTS = ((j.data || {}).tests || []);
+  const byC = {};
+  for (const t of SNAP_TESTS) (byC[t.container_id] = byC[t.container_id] || {label: t.group_label, tests: []}).tests.push(t);
+  const sel = document.getElementById("snap-container");
+  const ids = Object.keys(byC).sort((a, b) => byC[a].label.localeCompare(byC[b].label));
+  sel.innerHTML = '<option value="">— pick a container —</option>' +
+    ids.map(c => `<option value="${esc(c)}">${esc(byC[c].label)}</option>`).join("");
+  // /diskbuilder#snaps=<test id or module> (the testbuilder's "table" link)
+  const m = /snaps=([^&]+)/.exec(location.hash);
+  if (m) {
+    const want = decodeURIComponent(m[1]);
+    const t = SNAP_TESTS.find(x => x.id === want || x.module === want);
+    if (t) {
+      sel.value = t.container_id; snapPickContainer(t.id);
+      document.getElementById("snap-reg").scrollIntoView();
+    }
+  }
+}
+
+function snapPickContainer(preselect) {
+  const c = document.getElementById("snap-container").value;
+  const tsel = document.getElementById("snap-test");
+  const tests = SNAP_TESTS.filter(t => t.container_id === c)
+                          .sort((a, b) => a.id.localeCompare(b.id));
+  const label = (t) => (t.module.split(".").pop() || t.id).replace(/^__testlist__/, "");
+  tsel.innerHTML = '<option value="">— pick a testlist —</option>' +
+    tests.map(t => `<option value="${esc(t.id)}">${esc(label(t))}</option>`).join("");
+  if (typeof preselect === "string") tsel.value = preselect;
+  loadSnaps();
+}
+
+function snapTable(set) {
+  if (!set.snaps || !set.snaps.length) return '<em style="color:#999;">no snapshots</em>';
+  const rows = set.snaps.map(s => {
+    const disks = Object.entries(s.disks || {}).map(([k, d]) => d.error
+        ? `<div style="color:#b02a1a;">${esc(k)}: ${esc(d.error)}</div>`
+        : `<div title="${esc(d.fingerprint || "")}">${esc(k)}: alloc ${fmtBytes(d.allocated_bytes)}, Δ ${fmtBytes(d.changed_bytes)}${d.sha256 ? " sha " + esc(d.sha256.slice(0, 12)) : ""}</div>`).join("");
+    return `<tr class="${s.changed ? "" : "same"}">
+      <td class="num">${esc(s.id)}</td><td><code>${esc(s.tag)}</code></td>
+      <td>${esc(s.step_title || s.label || "")}<div class="meta" style="color:#999;">${esc(s.step_action || "")} · uid ${esc(s.step_uid || "")} · pos ${esc(s.plan_pos ?? "")}${s.branch > 1 ? " · branch " + esc(s.branch) : ""}</div></td>
+      <td class="num">${fmtBytes(s.vm_state_size)}</td>
+      <td class="num">${s.changed ? fmtBytes(s.changed_bytes) : "—"}</td>
+      <td>${disks}</td>
+      <td style="font-size:0.75rem;">${esc(fmtTime(s.taken_at))}<div style="color:#999;">${esc(s.run_id || "")}</div></td></tr>`;
+  }).join("");
+  return `<table class="snap-tbl"><tr><th>#</th><th>tag</th><th>step</th><th>vmstate</th><th>disk Δ</th><th>disks</th><th>taken</th></tr>${rows}</table>`;
+}
+
+async function loadSnaps() {
+  const id = document.getElementById("snap-test").value;
+  const out = document.getElementById("snap-out");
+  if (!id) { out.innerHTML = ""; return; }
+  const q = document.getElementById("snap-changed").checked ? "?changed=1" : "";
+  out.innerHTML = '<em style="color:#999;">loading…</em>';
+  try {
+    const [cur, arc] = await Promise.all([
+      fetch(`/api/v1/tests/${encodeURIComponent(id)}/snaps${q}`).then(r => r.json()),
+      fetch(`/api/v1/tests/${encodeURIComponent(id)}/snaps/archive${q}`).then(r => r.json())]);
+    if (cur.error) throw new Error(cur.error.message);
+    const c = cur.data, a = (arc.data || {}).sets || [];
+    const status = !c.snapshots_enabled ? "snapshots are OFF for this testlist"
+      : !c.count ? "no saved snapshots — Play starts fresh"
+      : c.reset_snaps_on_start ? "reset_snaps_on_start is on — Play archives these and starts fresh"
+      : c.resumable ? `Play resumes at #${esc(c.snaps[c.snaps.length - 1].id)}` : "last snapshot not resumable — Play archives and starts fresh";
+    const link = (r) => r ? ` · <a href="${esc(r)}" target="_blank">report</a>` : "";
+    let html = `<div class="snap-set" style="background:#eef5fc; border-color:#8fb3d9;">
+        <div class="hd"><b>current</b><span>${status}${link(c.report)}</span></div>
+        <div class="meta">${esc(c.current_dir)}${c.run_id ? " · started by " + esc(c.run_id) : ""}${(c.runs || []).length > 1 ? " · runs " + esc(c.runs.join(", ")) : ""}</div>
+        ${snapTable(c)}</div>`;
+    html += a.length ? a.map(s => `<div class="snap-set">
+        <div class="hd"><b>${esc(s.run_id)}</b><span>archived ${esc(fmtTime(s.archived_at))}${s.reason ? " — " + esc(s.reason) : ""}${link(s.report)}</span></div>
+        <div class="meta">${esc(s.dir)}</div>${snapTable(s)}</div>`).join("")
+      : `<div class="sub" style="margin-top:10px;">no archived sets in <code>${esc((arc.data || {}).archive_dir || "")}</code></div>`;
+    out.innerHTML = html;
+  } catch (e) {
+    out.innerHTML = `<div style="color:#b02a1a;">${esc(e.message)}</div>`;
+  }
+}
+
 loadArtifacts();
 loadImages();
 loadProjects();
 loadMedia();
 mkMediaChange();
+snapLoadTests();
 </script>
 {% endblock %}

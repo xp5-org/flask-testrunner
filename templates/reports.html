@@ -1,147 +1,165 @@
 {% extends "base.html" %}
 
 {% block content %}
-
 <style>
-#summaries-table td {
-    width: 100%;
-    table-layout: auto;
-}
-
-#archive-panel {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    margin: 10px 0 20px;
-    padding: 10px;
-    border: 1px solid #ccc;
-    border-radius: 4px;
-    background: #f9f9f9;
-}
-
-#archive-panel select, #archive-panel input[type="number"] {
-    padding: 4px;
-}
-
-#archive-panel button {
-    padding: 6px 12px;
-    background: #dc3545;
-    color: white;
-    border: none;
-    border-radius: 4px;
-    cursor: pointer;
-}
-
-#archive-panel button:hover {
-    background: #b02a37;
-}
-
-#archive-status {
-    width: 100%;
-    font-size: 0.9em;
-}
+  #rp-wrap { font-family: sans-serif; padding: 16px; color:#222; }
+  #rp-wrap .sub { color:#777; font-size:0.85rem; margin-bottom:12px; }
+  #rp-bar { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin-bottom:10px; }
+  #rp-bar2 { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin-bottom:10px; }
+  #rp-bar label, #rp-bar2 label { display:flex; flex-direction:column; font-size:0.75rem; color:#666; gap:2px; }
+  #rp-bar select, #rp-bar input, #rp-bar2 select { padding:5px 8px; min-width:200px; }
+  #rp-arch { display:flex; gap:8px; align-items:center; margin-bottom:12px; font-size:0.85rem; }
+  #rp-arch button { padding:5px 10px; cursor:pointer; }
+  #rp-arch button:disabled { opacity:.45; cursor:not-allowed; }
+  #rp-msg { color:#555; }
+  #rp-table { border-collapse:collapse; width:100%; font-size:0.88rem; }
+  #rp-table th, #rp-table td { border-bottom:1px solid #e4e4e4; padding:5px 10px; text-align:left; }
+  #rp-table th { background:#f4f4f4; }
+  #rp-table .num { text-align:right; font-variant-numeric:tabular-nums; }
+  #rp-table .PASS { color:#1a7f37; font-weight:600; }
+  #rp-table .FAIL { color:#c62828; font-weight:600; }
+  #rp-table .WARN { color:#b26a00; font-weight:600; }
 </style>
-
-<h2>Reports</h2>
-
-<div id="archive-panel">
-    <label for="archive-container-select">Container:</label>
-    <select id="archive-container-select"></select>
-
-    <label><input type="radio" name="archive-mode" value="keep_n" checked> Keep newest</label>
-    <input type="number" id="archive-keep-n" value="5" min="0" style="width:60px;">
-    <span style="font-size:0.85em; color:#666;">(across all its variants combined)</span>
-
-    <label><input type="radio" name="archive-mode" value="container"> Archive whole container</label>
-
-    <button id="archive-btn">Archive</button>
-    <span id="archive-status"></span>
+<div id="rp-wrap">
+  <h2>Reports</h2>
+  <div class="sub"><span id="rp-count"></span></div>
+  <div id="rp-bar">
+    <label>Emulator / arch type <select id="f-sys"></select></label>
+    <label>Parent container <select id="f-parent"></select></label>
+    <label>Testlist <select id="f-test"></select></label>
+    <label>Failed only <input id="f-failed" type="checkbox" title="hide PASS reports"></label>
+    <label>Search <input id="f-text" type="search" placeholder="test, container, status, tag"></label>
+  </div>
+  <div id="rp-bar2" class="rp-barrow">
+    <label>Host flag <select id="f-flag"></select></label>
+    <label>Ran on host type <select id="f-harch"></select></label>
+    <label>Ran on host <select id="f-host"></select></label>
+    <label>Tag <select id="f-tagk"></select></label>
+    <label>Tag value <select id="f-tagv"></select></label>
+  </div>
+  <div id="rp-arch">
+    <span>Archive reports &amp; DB entries matching the current filters (<b id="rp-scope">…</b>):</span>
+    <button id="btn-all">Archive all shown</button>
+    <button id="btn-keep">Archive all shown except most recent</button>
+    <span id="rp-msg"></span>
+  </div>
+  <table id="rp-table">
+    <thead><tr><th>Started</th><th>Type</th><th>Platform</th><th>Host flag</th><th>Ran on</th><th>Host type</th><th>Container</th><th>Testlist</th><th class="num">Duration (s)</th><th>Status</th></tr></thead>
+    <tbody></tbody>
+  </table>
 </div>
-
-<table id="summaries-table">
-    <tr><th>Report</th><th>Container</th><th>Duration</th><th>Timestamp</th><th>Status</th></tr>
-    {% for report, duration, status, timestamp, test_id, testparentname in summaries %}
-    <tr data-testparentname="{{ testparentname }}">
-        <td><a href="{{ url_for('view_report', filepath=report) }}">{{ report }}</a></td>
-        <td>{{ testparentname }}</td>
-        <td>{{ duration }}</td>
-        <td>{{ timestamp }}</td>
-        <td class="{{ 'green' if status.upper() == 'PASS' else ('red' if status.upper() == 'FAIL' else ('warn' if status.upper() == 'WARN' else 'gray')) }}">
-            {{ status }}
-        </td>
-    </tr>
-    {% endfor %}
-</table>
-
 <script>
-const bgcolor1 = "#f5f5f5";
-const bgcolor2 = "#e0e0e0";
+let REPORTS = {{ reports|tojson }};
+const $ = id => document.getElementById(id);
+const ALL = "";
 
-document.addEventListener("DOMContentLoaded", () => {
-    const rows = Array.from(document.querySelectorAll("#summaries-table tr")).slice(1);
-    rows.forEach((row, i) => {
-        row.style.backgroundColor = (i % 2 === 0) ? bgcolor1 : bgcolor2;
-    });
+function fill(sel, values, label, keep) {
+  sel.innerHTML = "";
+  sel.add(new Option(label, ALL));
+  values.forEach(v => sel.add(new Option(v.text || v, v.value ?? v)));
+  sel.value = values.some(v => (v.value ?? v) === keep) ? keep : ALL;
+}
+const uniq = a => [...new Set(a)].sort((x, y) => String(x).localeCompare(String(y)));
+const shortName = t => (t || "").split(".").pop().replace(/^__testlist__/, "");
 
-    // Populate the container picker from what's already on the page -- every
-    // distinct testparentname that has a report row.
-    const select = document.getElementById("archive-container-select");
-    const seen = new Set();
-    rows.forEach(row => {
-        const name = row.dataset.testparentname;
-        if (!name || seen.has(name)) return;
-        seen.add(name);
-        const opt = document.createElement("option");
-        opt.value = name;
-        opt.textContent = name;
-        select.appendChild(opt);
-    });
+function refreshOptions() {
+  // each dropdown narrows the next one; options come from what the earlier ones allow
+  const sys = $("f-sys").value;
+  fill($("f-sys"), uniq(REPORTS.map(r => r.system)), "All types", sys);
+  const flag = $("f-flag").value;
+  fill($("f-flag"), uniq(REPORTS.map(r => r.host_flag || "(none)")), "All flags", flag);
+  fill($("f-harch"), uniq(REPORTS.map(r => r.host_arch || "(unknown)")), "All host types", $("f-harch").value);
+  fill($("f-host"), uniq(REPORTS.map(r => r.host || "(unknown)")), "All hosts", $("f-host").value);
+  // tags (cpu, machine, serial1, ...) are queryable but not shown as columns
+  fill($("f-tagk"), uniq(REPORTS.flatMap(r => Object.keys(r.tags || {}))), "Any tag", $("f-tagk").value);
+  const tk = $("f-tagk").value;
+  fill($("f-tagv"), tk ? uniq(REPORTS.filter(r => r.tags && tk in r.tags).map(r => r.tags[tk])) : [],
+       tk ? "Any value" : "(pick a tag)", $("f-tagv").value);
+  $("f-tagv").disabled = !tk;
+  const bySys = REPORTS.filter(r => (!$("f-sys").value || r.system === $("f-sys").value) &&
+    (!$("f-flag").value || (r.host_flag || "(none)") === $("f-flag").value));
+  fill($("f-parent"), uniq(bySys.map(r => r.parent || "(none)")), "All containers", $("f-parent").value);
+  const byParent = bySys.filter(r => !$("f-parent").value || (r.parent || "(none)") === $("f-parent").value);
+  const tests = uniq(byParent.map(r => r.test_id || "")).map(t => ({value: t, text: shortName(t) || "(unknown)"}));
+  fill($("f-test"), tests, "All testlists", $("f-test").value);
+}
 
-    document.getElementById("archive-btn").addEventListener("click", async () => {
-        const statusEl = document.getElementById("archive-status");
-        const testparentname = select.value;
-        const mode = document.querySelector('input[name="archive-mode"]:checked').value;
+function filtered() {
+  const sys = $("f-sys").value, par = $("f-parent").value, tst = $("f-test").value, flag = $("f-flag").value;
+  const q = $("f-text").value.toLowerCase();
+  return REPORTS.filter(r =>
+    (!sys || r.system === sys) &&
+    (!$("f-harch").value || (r.host_arch || "(unknown)") === $("f-harch").value) &&
+    (!$("f-host").value || (r.host || "(unknown)") === $("f-host").value) &&
+    (!flag || (r.host_flag || "(none)") === flag) &&
+    (!$("f-tagk").value || (r.tags && $("f-tagk").value in r.tags &&
+       (!$("f-tagv").value || r.tags[$("f-tagk").value] === $("f-tagv").value))) &&
+    (!par || (r.parent || "(none)") === par) &&
+    (!tst || (r.test_id || "") === tst) &&
+    (!$("f-failed").checked || r.status !== "PASS") &&
+    (!q || (r.parent + " " + r.test_id + " " + r.status + " " + r.host_flag + " " + r.platform + " " + r.host + " " + r.host_arch + " " + Object.entries(r.tags || {}).map(e => e.join("=")).join(" ")).toLowerCase().includes(q)));
+}
 
-        if (!testparentname) {
-            statusEl.textContent = "No container selected.";
-            return;
-        }
+function render() {
+  const rows = filtered();
+  const tb = document.querySelector("#rp-table tbody");
+  tb.innerHTML = "";
+  rows.forEach(r => {
+    const tr = tb.insertRow();
+    tr.insertCell().textContent = r.start ? new Date(r.start * 1000).toLocaleString() : "";
+    tr.insertCell().textContent = r.system;
+    tr.insertCell().textContent = r.platform || "";
+    tr.insertCell().textContent = r.host_flag || "";
+    tr.insertCell().textContent = r.host || "";
+    tr.insertCell().textContent = r.host_arch || "";
+    tr.insertCell().textContent = r.parent || "";
+    const a = document.createElement("a");
+    a.href = "/reports/" + r.path;
+    a.textContent = shortName(r.test_id) || r.path;
+    tr.insertCell().appendChild(a);
+    const d = tr.insertCell(); d.className = "num"; d.textContent = r.duration;
+    const s = tr.insertCell(); s.className = r.status; s.textContent = r.status;
+  });
+  $("rp-count").textContent = `${rows.length} of ${REPORTS.length} reports, newest first.`;
 
-        let confirmMsg = mode === "container"
-            ? `Archive ALL reports for "${testparentname}" (every variant)? This moves them out of report.sqlite/reports/.`
-            : `Archive all but the newest ${document.getElementById("archive-keep-n").value} reports for "${testparentname}" (across all its variants)?`;
-        if (!confirm(confirmMsg)) return;
+  // archive acts on exactly the rows currently shown (every filter applies)
+  $("rp-scope").textContent = `${rows.length} shown`;
+  $("btn-all").disabled = $("btn-keep").disabled = !rows.length;
+}
 
-        const payload = { testparentname: testparentname, mode: mode };
-        if (mode === "keep_n") {
-            payload.keep_n = parseInt(document.getElementById("archive-keep-n").value, 10) || 0;
-        }
+async function archive(keepN) {
+  // exactly the filtered rows, newest first; "keep most recent" keeps the first keepN of them
+  const ids = filtered().slice(keepN).map(r => r.report_id);
+  if (!ids.length) { $("rp-msg").textContent = "Nothing to archive"; return; }
+  const msg = keepN ? `Archive ${ids.length} of the ${ids.length + keepN} reports shown, keeping the most recent ${keepN}?`
+                    : `Archive the ${ids.length} reports currently shown?`;
+  if (!confirm(msg + "\nOnly rows matching the current filters are affected. Files and database rows move to the archive.")) return;
+  const done = new Set(); let failed = 0;
+  try {
+    // archive in chunks so no single request runs long enough to time out
+    for (let i = 0; i < ids.length; i += 10) {
+      $("rp-msg").textContent = `Archiving… ${done.size} done` + (failed ? `, ${failed} failed` : "");
+      const res = await fetch("/api/archive_reports", {method: "POST",
+        headers: {"Content-Type": "application/json"}, body: JSON.stringify({mode: "ids", report_ids: ids.slice(i, i + 10)})});
+      const text = await res.text();
+      let j; try { j = JSON.parse(text); } catch (_) { throw new Error(`HTTP ${res.status}: ${text.slice(0, 120)}`); }
+      if (!res.ok || j.status !== "ok") throw new Error(j.message || res.status);
+      (j.archived || []).forEach(id => done.add(id));
+      failed += (j.failed || []).length;
+    }
+    $("rp-msg").textContent = `Archived ${done.size}` + (failed ? `, ${failed} failed` : "");
+  } catch (e) {
+    $("rp-msg").textContent = `Archive stopped after ${done.size}: ` + e.message;
+  }
+  REPORTS = REPORTS.filter(r => !done.has(r.report_id));
+  refreshOptions(); render();
+}
 
-        statusEl.textContent = "Archiving...";
-        try {
-            const res = await fetch("/api/archive_reports", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload)
-            });
-            const data = await res.json();
-            if (!res.ok || data.status !== "ok") {
-                statusEl.textContent = `Error: ${data.message || res.status}`;
-                return;
-            }
-            const archivedCount = (data.archived || []).length;
-            const failedCount = (data.failed || []).length;
-            statusEl.textContent = `Archived ${archivedCount} report(s).` +
-                (failedCount ? ` ${failedCount} failed -- see server log.` : "");
-            if (archivedCount) {
-                setTimeout(() => location.reload(), 1200);
-            }
-        } catch (err) {
-            console.error(err);
-            statusEl.textContent = "Request failed.";
-        }
-    });
-});
+["f-sys", "f-harch", "f-host", "f-flag", "f-tagk", "f-tagv", "f-parent", "f-test"].forEach(id => $(id).addEventListener("change", () => { refreshOptions(); render(); }));
+$("f-text").addEventListener("input", render);
+$("f-failed").addEventListener("change", () => { refreshOptions(); render(); });
+$("btn-all").onclick = () => archive(0);
+$("btn-keep").onclick = () => archive(1);
+refreshOptions(); render();
 </script>
 {% endblock %}

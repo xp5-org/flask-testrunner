@@ -8,6 +8,7 @@ import threading
 
 import appstate
 import apphelpers
+import hostflags
 import test_runner
 import runsession
 import apphelpers as testid
@@ -18,6 +19,18 @@ from dbhelper import db
 class RunBusyError(Exception):
     """Raised when a run is requested while another is still in progress."""
     pass
+
+
+class HostPolicyError(Exception):
+    """Raised when this host's role flags (see hostflags.py) refuse a test."""
+    pass
+
+
+def _check_host_policy(test_id: str) -> None:
+    tags = apphelpers.testfile_registry.get(test_id, {}).get("tags", [])
+    reason = hostflags.check_test_allowed(tags)
+    if reason:
+        raise HostPolicyError(f"{test_id}: {reason}")
 
 
 def is_busy() -> bool:
@@ -127,6 +140,7 @@ def launch_run(test_id: str, options: dict = None) -> str:
     # no-op, so this only ever helps.
     ensure_registry()
     test_id = testid.resolve(test_id, apphelpers.testfile_registry.keys()) or test_id
+    _check_host_policy(test_id)
 
     run_id = _new_run_id(test_id)
     run_registry.create(run_id, test_id)
@@ -161,6 +175,7 @@ def launch_batch(container: str, mode: str, items: list) -> str:
     for item in items:
         t, extra, label = item if isinstance(item, tuple) else (item, {}, None)
         t = testid.resolve(t, apphelpers.testfile_registry.keys()) or t
+        _check_host_policy(t)
         resolved.append((t, extra or {}, label or t))
     batch_id = _new_batch_id(container)
     batch_registry.create(batch_id, container, mode, [label for _, _, label in resolved])

@@ -43,12 +43,15 @@
       overflow-x: auto;
     }
     hr { margin: 40px 0; }
+    body.failed-only [data-status="PASS"] { display: none; }
+    #fo-bar { margin: 8px 0; }
   </style>
 </head>
 <body>
 
 <h1>Test Report: {{testlist_name}}</h1>
 {{build_banner}}
+<div id="fo-bar"><label><input type="checkbox" id="fo-toggle"> Show only failed (hide PASS rows and their detailed output)</label></div>
 <table>
   <tr><th>Test Name</th><th>Duration (s)</th><th>Result</th></tr>
   {{summary_rows}}
@@ -62,5 +65,14 @@
 <h2>Detailed Output</h2>
 {{detail_sections}}
 
+<script>
+(function(){
+  var t = document.getElementById("fo-toggle"), K = "report:failed-only";
+  function apply(){ document.body.classList.toggle("failed-only", t.checked);
+    try { localStorage.setItem(K, t.checked ? "1" : ""); } catch (e) {} }
+  try { t.checked = !!localStorage.getItem(K); } catch (e) {}
+  t.addEventListener("change", apply); apply();
+})();
+</script>
 </body>
 </html>

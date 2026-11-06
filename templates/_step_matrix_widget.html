@@ -1,5 +1,7 @@
 <div id="stepmatrix-float">
+  <div id="stepmatrix-panel" style="display:none"></div>
   <span id="stepmatrix-dot"></span>
+  <span id="stepmatrix-host"></span>
   <span id="stepmatrix-label">Idle</span>
   <span id="stepmatrix-ctl" style="display:none">
     <button type="button" data-cmd="resume" class="sm-go" title="continue automatically">Resume</button>
@@ -8,9 +10,11 @@
     <button type="button" data-cmd="run_to" title="run until the selected pending step (click a row in the step matrix), or pick a step number">Run to…</button>
     <button type="button" data-cmd="pause" title="suspend before the next step">Pause</button>
     <button type="button" data-cmd="stop" class="sm-stop" title="skip the rest, run teardown steps">Stop</button>
-    <button type="button" data-cmd="abandon" title="skip everything left, including teardown, and leave instances running">Abandon</button>
+    <button type="button" data-cmd="abandon" title="stop, run teardown, and discard this run: no report is saved (Stop keeps the results)">Abandon</button>
     <span id="stepmatrix-timer"></span>
   </span>
+  <button type="button" id="stepmatrix-edit" style="display:none" title="Edit the testlist running on this host">Edit &#9998;</button>
+  <button type="button" id="stepmatrix-cluster" style="display:none" title="what every runner host is doing, and the queue"></button>
   <button type="button" id="stepmatrix-expand" title="Open step matrix in a new tab">Matrix &#10530;</button>
 </div>
 <style>
@@ -23,7 +27,10 @@
   box-shadow:0 1px 4px rgba(0,0,0,.25); color:#111;
 }
 #stepmatrix-float.suspended{ border-color:#7b3fa0; background:#f8f2fc; }
+#stepmatrix-float.remote{ border-color:#c77e1d; }
 #stepmatrix-dot{width:8px;height:8px;border-radius:50%;background:#888;flex:none;}
+#stepmatrix-host{font-weight:700;color:#444;white-space:nowrap;}
+#stepmatrix-host:empty{display:none;}
 #stepmatrix-label{white-space:nowrap;max-width:46vw;overflow:hidden;text-overflow:ellipsis;}
 #stepmatrix-float.suspended #stepmatrix-label{color:#7b3fa0;font-weight:700;}
 #stepmatrix-ctl{display:inline-flex;gap:4px;align-items:center;}
@@ -35,7 +42,28 @@
 #stepmatrix-float button.sm-go{ background:#28a745; border-color:#1e7e34; color:#fff; }
 #stepmatrix-float button.sm-stop{ background:#dc3545; border-color:#b02a37; color:#fff; }
 #stepmatrix-float button:disabled{opacity:.4; cursor:default;}
+#stepmatrix-float #stepmatrix-cluster.active{ background:#fff4e0; border-color:#c77e1d; }
 #stepmatrix-timer{color:#666; margin-left:4px;}
+#stepmatrix-panel{
+  position:absolute; right:-1px; bottom:calc(100% + 6px);
+  width:min(640px, calc(100vw - 28px)); max-height:60vh; overflow-x:hidden; overflow-y:auto;
+  background:#fff; border:1px solid #999; border-radius:4px;
+  box-shadow:0 1px 6px rgba(0,0,0,.25); padding:6px 10px;
+}
+#stepmatrix-panel h4{ margin:6px 0 3px; font-size:11px; color:#777; text-transform:uppercase; letter-spacing:.04em; }
+#stepmatrix-panel table{ border-collapse:collapse; width:100%; }
+#stepmatrix-panel td{ padding:2px 8px 2px 0; vertical-align:top; }
+#stepmatrix-panel td.h{ font-weight:700; white-space:nowrap; }
+#stepmatrix-panel tr.here td{ background:#fff8e6; }
+#stepmatrix-panel .muted{ color:#888; }
+#stepmatrix-panel .st-running{ color:#c77e1d; } #stepmatrix-panel .st-suspended{ color:#7b3fa0; font-weight:700; }
+#stepmatrix-panel .st-idle{ color:#2e7d46; } #stepmatrix-panel .st-offline{ color:#b02a1a; }
+#stepmatrix-panel .st-stale{ color:#c77700; font-weight:700; }
+#stepmatrix-panel tr.err td{ color:#b02a1a; } #stepmatrix-panel tr.err td.muted{ color:#888; }
+#stepmatrix-panel tr.err td.r{ min-width:200px; white-space:normal; overflow-wrap:anywhere; }
+#stepmatrix-panel .err-head{ display:flex; justify-content:space-between; align-items:center; }
+#stepmatrix-panel .err-head button{ font-size:11px; padding:0 6px; }
+#stepmatrix-panel button{ padding:0 6px !important; }
 </style>
 <script>
 (function(){
@@ -47,38 +75,136 @@
   // the Resume/Step/Retry/Pause/Stop buttons: each is enabled only when the
   // session lists it in allowed_commands, so the widget never offers a
   // command the engine would refuse.
+  //
+  // /api/v1/cluster/activity adds every OTHER runner host: when this host
+  // is idle the label shows who is running this page's tests instead, and
+  // the cluster button opens every host's run (with its batch) and the
+  // queue. Those runs are read-only here -- they're driven from their own
+  // host's page -- except that a queued/running run can be cancelled.
   var lastTestId = window.__DEFAULT_TEST_ID__ || null;
+  var container  = window.__CONTAINER_ID__ || null;
+  // Tests of this page's container share its package (dir) prefix.
+  var pkg = lastTestId && lastTestId.indexOf(".") > 0 ? lastTestId.slice(0, lastTestId.lastIndexOf(".") + 1) : null;
   var float = document.getElementById("stepmatrix-float");
   var dot   = document.getElementById("stepmatrix-dot");
+  var hostEl = document.getElementById("stepmatrix-host");
   var label = document.getElementById("stepmatrix-label");
   var ctl   = document.getElementById("stepmatrix-ctl");
   var timer = document.getElementById("stepmatrix-timer");
   var btn   = document.getElementById("stepmatrix-expand");
+  var ebtn  = document.getElementById("stepmatrix-edit");
+  var cbtn  = document.getElementById("stepmatrix-cluster");
+  var panel = document.getElementById("stepmatrix-panel");
   var REASON = {breakpoint:"breakpoint", step:"single-step", fault:"FAULT", run_to:"run-to",
                 user:"paused", draft_invalid:"draft invalid"};
-  var session = null, pollTimer = null;
+  var remoteTarget = null;   // {host, run_id} while the bar shows another host's run
+  var session = null, pollTimer = null, local = {}, cluster = null, panelOpen = false, panelHtml = "";
+  // Most recent dispatch/queue failures (GET /api/v1/cluster/errors, level
+  // error, not yet acknowledged on /cluster/errors), refreshed every
+  // ERR_EVERY ms -- not on every activity poll.
+  var errs = [], errsAt = 0, ERR_EVERY = 10000;
   btn.disabled = !lastTestId;
   // On the matrix page itself the expand button would open this same page.
   if (window.__MATRIX_PAGE__) btn.style.display = "none";
 
-  function render(data){
+  function esc(s){
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){
+      return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; });
+  }
+  function short(t){ return String(t || "").split(".").pop().replace(/^__testlist__/, ""); }
+  function dur(s){
+    s = Math.max(0, Math.round(s || 0));
+    var m = Math.floor(s / 60);
+    return m >= 60 ? Math.floor(m / 60) + "h" + String(m % 60).padStart(2, "0") + "m"
+                   : m + "m" + String(s % 60).padStart(2, "0") + "s";
+  }
+  function relevant(testId, batchContainer){
+    if (container && batchContainer) return batchContainer === container;
+    if (pkg && testId) return testId.indexOf(pkg) === 0;
+    return true;   // a page with no container: everything is relevant
+  }
+  // "batch 3/10 (all)" for a local batch, from runs/current or a heartbeat.
+  function localBatchText(b){
+    if (!b) return "";
+    var n = (b.index != null && b.index >= 0 ? b.index + 1 : (b.results || []).length || b.done || 0);
+    var total = b.total != null ? b.total : (b.items || []).length;
+    return "batch " + n + "/" + total + " (" + b.mode + ")"
+         + ((b.stop_requested) ? " stopping" : "");
+  }
+  // What a host is doing, one line; `live` is a heartbeat's live brief.
+  function liveText(live, now){
+    if (!live) return "";
+    var s = live.session, t = short(live.test_id), step;
+    if (s && s.state === "suspended"){
+      step = "SUSPENDED (" + (REASON[s.reason] || s.reason) + ") before " + s.next_ordinal + "/" + s.total;
+    } else if (s && s.running_step){
+      step = "step " + s.running_step.ordinal + "/" + s.total + " " + (s.running_step.title || "");
+    } else {
+      step = (live.step || "") + (live.step_name ? " " + live.step_name : "");
+    }
+    return t + " · " + step
+         + (live.started_at ? " · " + dur(now - live.started_at) : "")
+         + (live.batch ? " · " + localBatchText(live.batch) : "");
+  }
+  function distItem(host){
+    // The dist/run batch item a host is running, joined for its label.
+    if (!cluster || !host.item) return null;
+    for (var i = 0; i < cluster.batches.length; i++){
+      var b = cluster.batches[i];
+      if (b.batch_id !== host.item.batch_id) continue;
+      for (var j = 0; j < b.items.length; j++)
+        if (b.items[j].idx === host.item.idx) return {batch: b, item: b.items[j]};
+    }
+    return null;
+  }
+  function batchText(b){
+    var c = b.counts || {}, fin = b.total - (c.pending || 0) - (c.assigned || 0) - (c.running || 0);
+    return b.kind === "run" ? "queued run" : (b.kind === "batch" ? "batch " + (b.mode || "") + " " : "dist batch ") + fin + "/" + b.total;
+  }
+
+  // True while the user has text selected anywhere in the widget: re-rendering
+  // replaces the DOM nodes and drops the selection, so copy/paste would be
+  // interrupted by the next poll. The poll keeps fetching; the redraw waits.
+  function selectionHeld(){
+    var sel = window.getSelection && window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+    var n = sel.getRangeAt(0).commonAncestorContainer;
+    return float.contains(n.nodeType === 1 ? n : n.parentNode);
+  }
+
+  function render(force){
+    if (!force && selectionHeld()) return;
+    var data = local;
     session = data.session || null;
     var busy = !!data.step && data.step !== "Idle" && data.step !== "Done";
+    var batch = data.batch && data.batch.status === "running" ? data.batch : null;
     if (busy && data.testname){ lastTestId = data.testname; }
     var suspended = !!(session && session.state === "suspended");
+    var now = cluster ? cluster.now : Date.now() / 1000;
+    var remote = [];   // other hosts that are running something
+    if (cluster){
+      cluster.hosts.forEach(function(h){
+        if (h.host !== cluster.me && h.state !== "idle" && h.live) remote.push(h);
+      });
+    }
+    var shown = null;
+    remoteTarget = null;
     float.classList.toggle("suspended", suspended);
-    dot.style.background = suspended ? "#7b3fa0" : busy ? "#c77e1d" : "#2e7d46";
+    hostEl.textContent = data.host || (cluster && cluster.me) || "";
+    hostEl.title = "this host";
+    hostEl.onclick = null; hostEl.style.cursor = "";
     if (session){
       var where = session.next_ordinal + "/" + session.total
                 + (session.next_title ? " " + session.next_title : "");
-      label.textContent = suspended
+      label.textContent = (suspended
         ? "SUSPENDED (" + (REASON[session.reason] || session.reason) + ") before " + where
         : session.running_step
           ? "RUNNING step " + session.running_step.ordinal + "/" + session.total + " "
             + session.running_step.title + " · " + Math.floor(session.running_step.elapsed) + "s"
             + (session.mode === "step" ? " (single-step)" : "")
           : "RUNNING " + (session.mode === "step" ? "single-step " : "") + (data.step || "")
-            + " — " + (data.testid || data.testname || "");
+            + " — " + (data.testid || data.testname || ""))
+        + (batch ? " · " + localBatchText(batch) : "");
       label.title = session.module;
       var allowed = session.allowed_commands || [];
       ctl.querySelectorAll("button[data-cmd]").forEach(function(b){
@@ -88,12 +214,175 @@
       timer.textContent = (suspended && left != null)
         ? Math.floor(left / 60) + ":" + String(Math.floor(left % 60)).padStart(2, "0") : "";
       ctl.style.display = "";
-    } else {
-      label.textContent = busy ? (data.step + " — " + (data.testid || data.testname)) : "Idle";
-      label.title = "";
+    } else if (busy || batch){
+      label.textContent = busy ? (data.step + " — " + (data.testid || data.testname)
+                                  + (batch ? " · " + localBatchText(batch) : ""))
+                               : localBatchText(batch) + " — preparing next item";
+      label.title = data.testname || "";
       ctl.style.display = "none";
+    } else {
+      // Idle here: show who is running this page's tests, if anyone.
+      remote.forEach(function(h){
+        if (!shown && relevant(h.live.test_id, h.live.batch && h.live.batch.container)) shown = h;
+      });
+      if (shown){
+        var di = distItem(shown);
+        hostEl.textContent = shown.host;
+        // Its live view / suspend / step are that host's: open its page.
+        var page = shown.url ? shown.url + (container ? "/test/" + encodeURIComponent(container) : "/") : null;
+        hostEl.title = "running on " + shown.host + " -- control it from that host's page"
+          + (page ? " (click: " + page + ")" : " (no URL known for it -- set one on the Instances page)");
+        hostEl.style.cursor = page ? "pointer" : "";
+        hostEl.onclick = page ? function(){ window.open(page, "_blank"); } : null;
+        label.textContent = (shown.live.session && shown.live.session.state === "suspended" ? "" : "RUNNING ")
+          + liveText(shown.live, now) + (di ? " · " + batchText(di.batch) : "");
+        label.title = shown.live.test_id || "";
+      } else {
+        label.textContent = "Idle";
+        label.title = "";
+      }
+      if (shown && shown.live.run_id){
+        // Pause / Resume / Stop reach the other host through the cluster control channel (~3 s).
+        var rsus = !!(shown.live.session && shown.live.session.state === "suspended");
+        remoteTarget = {host: shown.host, run_id: shown.live.run_id};
+        ctl.querySelectorAll("button[data-cmd]").forEach(function(b){
+          var c = b.dataset.cmd;
+          b.disabled = !(c === "stop" || (c === "resume" && rsus) || (c === "pause" && !rsus));
+        });
+        timer.textContent = "";
+        ctl.style.display = "";
+      } else ctl.style.display = "none";
     }
+    // Only a run on THIS host: its testlist source is on this machine.
+    var editId = (session && session.module) || ((busy || batch) && data.testname) || null;
+    ebtn.style.display = editId ? "" : "none";
+    ebtn.dataset.test = editId || "";
+    float.classList.toggle("remote", !!shown);
+    dot.style.background = suspended ? "#7b3fa0"
+      : (busy || batch) ? "#c77e1d"
+      : shown ? (shown.live.session && shown.live.session.state === "suspended" ? "#7b3fa0" : "#c77e1d")
+      : "#2e7d46";
+    renderCluster(remote, now);
     btn.disabled = !lastTestId;
+  }
+
+  function renderCluster(remote, now){
+    if (!cluster){ cbtn.style.display = "none"; return; }
+    var queued = 0, mineQueued = 0;
+    cluster.batches.forEach(function(b){
+      b.items.forEach(function(i){
+        if (i.state === "pending" || i.state === "assigned"){
+          queued++; if (relevant(i.test_id, b.container)) mineQueued++;
+        }
+      });
+    });
+    cluster.waiting.forEach(function(r){
+      queued += r.items.length;
+      r.items.forEach(function(i){ if (relevant(i.test_id, r.container)) mineQueued++; });
+    });
+    var parts = [];
+    if (remote.length) parts.push(remote.length + " host" + (remote.length > 1 ? "s" : "") + " busy");
+    if (queued) parts.push(queued + " queued" + (container && mineQueued !== queued ? " (" + mineQueued + " here)" : ""));
+    var recentErr = errs.filter(function(e){ return now - e.ts < 3600; }).length;
+    var stale = cluster.hosts.filter(function(h){ return h.stale_code; }).length;
+    if (recentErr) parts.push("⚠ " + recentErr + " fail" + (recentErr > 1 ? "s" : "") + " (1h)");
+    if (stale) parts.push("⚠ " + stale + " stale");
+    cbtn.textContent = "⇄ " + (parts.join(" · ") || cluster.hosts.length + " hosts") + (panelOpen ? " ▾" : " ▴");
+    cbtn.classList.toggle("active", !!(remote.length || queued));
+    cbtn.style.display = cluster.hosts.length > 1 || queued || recentErr || stale ? "" : "none";
+    if (!panelOpen){ panel.style.display = "none"; return; }
+
+    var rows = cluster.hosts.map(function(h){
+      var di = distItem(h), state, what = "";
+      if (h.state === "idle"){ state = '<span class="st-idle">idle</span>'; }
+      else if (!h.live){ state = '<span class="st-running">' + esc(h.state) + '</span>'; }
+      else {
+        var sus = h.live.session && h.live.session.state === "suspended";
+        state = '<span class="' + (sus ? "st-suspended" : "st-running") + '">' + (sus ? "suspended" : "running") + '</span>';
+        what = esc(liveText(h.live, now));
+        if (di) what += ' <span class="muted">· ' + esc(batchText(di.batch))
+                      + (di.batch.requested_by ? " from " + esc(di.batch.requested_by) : "") + '</span>'
+                      + (di.batch.kind === "run" || di.batch.kind === "batch" ? ' <button type="button" data-stop="' + esc(di.batch.batch_id)
+                         + '" data-container="' + esc(di.batch.container) + '" title="stop this dispatched run (teardown runs)">Stop</button>' : "");
+        else if (h.live.batch) what += ' <span class="muted">(local batch)</span>';
+        if (h.live.run_id){
+          var hb = function(cmd, label, tip){
+            return ' <button type="button" data-hostcmd="' + cmd + '" data-host="' + esc(h.host)
+              + '" data-run="' + esc(h.live.run_id) + '" title="' + tip + '">' + label + '</button>'; };
+          // Every live run on every host gets Pause/Resume and Stop, full stop --
+          // no branching on batch kind to decide whether these are offered.
+          what += (sus ? hb("resume", "Resume", "resume this run on " + esc(h.host))
+                       : hb("pause", "Pause", "suspend this run at the next step boundary on " + esc(h.host)))
+                + hb("stop", "Stop", "stop this run on " + esc(h.host) + " (teardown runs)");
+        }
+      }
+      var here = h.live && relevant(h.live.test_id, h.live.batch && h.live.batch.container) && h.state !== "idle";
+      return '<tr class="' + (here && container ? "here" : "") + '"><td class="h">'
+        + (h.url && h.host !== cluster.me ? '<a href="' + esc(h.url) + (container ? "/test/" + encodeURIComponent(container) : "/")
+                     + '" target="_blank" title="open this host\'s page (' + esc(h.url) + ')">' + esc(h.host) + '</a>' : esc(h.host))
+        + (h.host === cluster.me ? ' <span class="muted">(this)</span>' : "")
+        + (h.host === cluster.manager ? ' <span class="muted" title="queue manager">★</span>' : "")
+        + (h.priority ? ' <span class="muted" title="priority group: filled before other hosts">prio</span>' : "")
+        + (h.stale_code ? ' <span class="st-stale" title="not running the manager\'s app code ('
+                          + esc(h.code_fp || "no fingerprint: old app.py") + ' vs ' + esc(cluster.code_fp)
+                          + '): restart app.py on this host">stale code</span>' : "")
+        + '</td><td>' + state + '</td><td>' + what + '</td></tr>';
+    }).join("");
+
+    var q = [];
+    cluster.waiting.forEach(function(r){
+      r.items.forEach(function(i){
+        q.push({b: r, i: i, st: "waiting for a manager" + (cluster.manager ? "" : " (none up)")});
+      });
+    });
+    // Why a pending item isn't running: a pinned one only ever runs on its own
+    // host (a run POSTed from that host's loopback, or with "host" set), so it
+    // waits for it even while other hosts sit idle; an unpinned one moves to
+    // whichever host frees up first.
+    function pendingWhy(i){
+      if (i.state !== "pending") return i.state;
+      var h = (cluster.hosts || []).filter(function(x){ return x.host === i.host; })[0];
+      var hs = !h ? "offline" : (h.state === "running" ? "busy" : h.state);
+      return i.manager_only ? "pending · manager-only, waits for " + i.host + " (" + hs + "), won't move to an idle host"
+           : i.pinned ? "pending · pinned to " + i.host + " (" + hs + "), won't move to an idle host"
+           : i.avoid_manager ? "pending · avoids the manager" + (cluster.manager ? " (" + cluster.manager + ")" : "")
+                               + " while other hosts are up; planned " + i.host + " (" + hs + ")"
+                      : "pending · waiting for an idle host (planned " + i.host + ")";
+    }
+    cluster.batches.forEach(function(b){
+      b.items.forEach(function(i){ if (i.state !== "running") q.push({b: b, i: i, st: pendingWhy(i)}); });
+    });
+    var qrows = q.map(function(x){
+      var here = relevant(x.i.test_id, x.b.container);
+      // Offered even if the batch was already cancelled: an item that was running at
+      // the time and got requeued after its host was lost is pending again.
+      var cancel = (x.b.kind === "run" || x.b.kind === "batch")
+        ? ' <button type="button" data-cancel="' + esc(x.b.batch_id) + '" data-container="' + esc(x.b.container) + '">Cancel</button>' : "";
+      return '<tr class="' + (here && container ? "here" : "") + '"><td>' + esc(x.i.label || short(x.i.test_id))
+        + '</td><td class="h">→ ' + esc(x.i.host) + (x.i.moved_from ? ' <span class="muted">(was ' + esc(x.i.moved_from) + ')</span>' : "")
+        + '</td><td class="muted">' + esc(x.st) + " · " + esc(x.b.kind === "run" ? "run" : (x.b.kind === "batch" ? "batch " : "dist ") + x.b.container)
+        + (x.b.requested_by ? " from " + esc(x.b.requested_by) : "") + '</td><td>' + cancel + '</td></tr>';
+    }).join("");
+    var html = '<h4>Hosts' + (cluster.manager ? ' <span class="muted">· manager ' + esc(cluster.manager) + '</span>'
+                                                     : ' <span class="st-offline">· no queue manager up</span>') + '</h4>'
+      + '<table>' + (rows || '<tr><td class="muted">no live hosts</td></tr>') + '</table>'
+      + '<div class="err-head"><h4>Queue</h4>' + (q.length
+          ? '<button type="button" id="stepmatrix-cancelall" title="drop every queued (not yet started) run; running ones are left alone">Cancel all queued</button>' : "")
+      + '</div><table>' + (qrows || '<tr><td class="muted">nothing queued</td></tr>') + '</table>'
+      + '<div class="err-head"><h4>Recent fails</h4>'
+      + '<button type="button" onclick="window.open(\'/cluster/errors\', \'_blank\')" title="the full dispatch / queue error log, every host">All errors ⤢</button></div>'
+      + '<table>' + (errs.map(function(e){
+          var ago = dur(now - e.ts);
+          return '<tr class="err"><td class="muted" title="' + esc(new Date(e.ts * 1000).toLocaleString()) + '">' + ago + ' ago</td>'
+            + '<td class="h">' + esc(e.host) + '</td>'
+            + '<td title="' + esc(e.test_id || "") + '">' + esc(e.label || short(e.test_id) || "—") + '</td>'
+            + '<td class="muted">' + esc(e.phase) + '</td>'
+            + '<td class="r" title="' + esc(e.reason) + '">' + esc(e.reason) + '</td>'
+            + '<td>' + (e.report ? '<a href="' + esc(e.report) + '" target="_blank">report</a>' : "") + '</td></tr>';
+        }).join("") || '<tr><td class="muted">none logged</td></tr>') + '</table>';
+    // Unchanged markup is not rewritten, so an untouched panel keeps its scroll and focus.
+    if (html !== panelHtml){ panel.innerHTML = html; panelHtml = html; }
+    panel.style.display = "";
   }
 
   async function poll(){
@@ -101,21 +390,94 @@
     try{
       var res  = await fetch("/api/v1/runs/current");
       var body = await res.json();
-      render(body.data || {});
+      local = body.data || {};
     } catch (e){
+      local = {};
       dot.style.background = "#888";
       label.textContent = "?";
     }
-    pollTimer = setTimeout(poll, session ? 1500 : 3000);
+    try{
+      var cres = await fetch("/api/v1/cluster/activity");
+      cluster = cres.ok ? (await cres.json()).data : null;
+    } catch (e){ cluster = null; }
+    if (Date.now() - errsAt > ERR_EVERY){
+      errsAt = Date.now();
+      try{
+        var eres = await fetch("/api/v1/cluster/errors?level=error&acked=0&limit=3");
+        errs = eres.ok ? (await eres.json()).data.entries : errs;
+      } catch (e){}
+    }
+    render();
+    var active = session || (cluster && (cluster.batches.length || cluster.waiting.length));
+    pollTimer = setTimeout(poll, active ? 1500 : 3000);
   }
+
+  cbtn.addEventListener("click", function(){ panelOpen = !panelOpen; render(true); });
+  window.addEventListener("cluster:dispatched", function(){ panelOpen = true; setTimeout(poll, 250); });
+
+  ebtn.addEventListener("click", function(){
+    if (ebtn.dataset.test) window.open("/testbuilder/" + ebtn.dataset.test, "_blank");
+  });
+
+  panel.addEventListener("click", async function(e){
+    if (e.target.id === "stepmatrix-cancelall"){
+      if (!confirm("Cancel EVERY queued run on all hosts (anything not yet started)? Runs already in progress keep going.")) return;
+      e.target.disabled = true;
+      try{
+        var r = await fetch("/api/v1/cluster/queue/cancel-all", {method: "POST"});
+        var j = await r.json();
+        if (!r.ok) alert((j.error && j.error.message) || r.status);
+      } catch (err){ alert(err); }
+      setTimeout(poll, 250);
+      return;
+    }
+    var hc = e.target.closest("button[data-hostcmd]");
+    if (hc){
+      if (hc.dataset.hostcmd === "stop" && !confirm("Stop the run on " + hc.dataset.host + "? It skips the rest and runs teardown.")) return;
+      hc.disabled = true;
+      try{
+        var hr = await fetch("/api/v1/cluster/hosts/" + encodeURIComponent(hc.dataset.host) + "/control", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({command: hc.dataset.hostcmd, run_id: hc.dataset.run})});
+        if (!hr.ok) alert(((await hr.json()).error || {}).message || hr.status);
+      } catch (err){ alert(err); }
+      setTimeout(poll, 600);
+      return;
+    }
+    var b = e.target.closest("button[data-cancel], button[data-stop]");
+    if (!b) return;
+    var stop = !!b.dataset.stop, bid = b.dataset.stop || b.dataset.cancel;
+    if (!confirm(stop ? "Stop this dispatched run? Its host skips the rest and runs teardown."
+                      : "Cancel this queued run?")) return;
+    b.disabled = true;
+    try{
+      await fetch("/api/v1/containers/" + encodeURIComponent(b.dataset.container) + "/dist-runs/"
+                  + encodeURIComponent(bid) + "/cancel", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({stop_running: stop})});
+    } catch (err){ alert(err); }
+    setTimeout(poll, 250);
+  });
 
   ctl.addEventListener("click", async function(e){
     var b = e.target.closest("button[data-cmd]");
-    if (!b || !session) return;
+    if (!b || !(session || remoteTarget)) return;
     var cmd = b.dataset.cmd;
     var payload = {command: cmd};
+    if (remoteTarget){
+      if (cmd === "stop" && !confirm("Stop the run on " + remoteTarget.host + "? It skips the rest and runs teardown.")) return;
+      b.disabled = true;
+      try{
+        var rr = await fetch("/api/v1/cluster/hosts/" + encodeURIComponent(remoteTarget.host) + "/control", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({command: cmd, run_id: remoteTarget.run_id})});
+        if (!rr.ok) alert(((await rr.json()).error || {}).message || rr.status);
+      } catch (err){ alert(err); }
+      setTimeout(poll, 600);
+      return;
+    }
     if (cmd === "stop" && !confirm("Stop: skip the remaining steps and run teardown steps?")) return;
-    if (cmd === "abandon" && !confirm("Abandon: skip everything left, including teardown, and leave the instances running?")) return;
+    if (cmd === "abandon" && !confirm("Abandon: stop, run teardown, and discard this run? No report will be saved. (Use Stop to keep the results.)")) return;
     if (cmd === "run_to"){
       // The matrix page offers the row you clicked; anywhere else (or with no
       // row picked) ask for a step number, numbered like the report.

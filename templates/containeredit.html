@@ -37,8 +37,8 @@
 .ce-card { background: #fff; border: 1px solid #ddd; border-radius: 5px; padding: 15px; }
 #ce-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
 #ce-status { font-size: 0.8rem; color: #666; }
-#ce-status.error { color: #721c24; }
-#ce-status.saved { color: #155724; }
+#ce-status.error, #ce-pl-status.error { color: #721c24; }
+#ce-status.saved, #ce-pl-status.saved { color: #155724; }
 #ce-frame {
     width: 100%; height: 78vh; border: 1px solid #ddd; border-radius: 5px;
     background: #fff;
@@ -48,6 +48,21 @@
     font-size: 0.8rem; color: #666;
 }
 .ce-dirty { color: #c77700; font-weight: 600; }
+.ce-preset { border: 1px solid #e0e0e0; border-radius: 4px; padding: 8px; margin-top: 8px; }
+.ce-preset .archs { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; font-size: 0.78rem; }
+.ce-preset .archs label { display: flex; align-items: center; gap: 4px; }
+/* Demo playlists: everything wraps inside the 420px form column, nothing is clipped. */
+.ce-pl button { padding: 3px 8px; font-size: 0.78rem; }
+.ce-pl-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 0.85rem; }
+.ce-pl-head .ce-pl-del { margin-left: auto; }
+.ce-pl-head input[type=text] { flex: 1 1 100%; }
+.ce-pl-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 6px;
+             margin: 6px 0 0 12px; padding-top: 6px; border-top: 1px solid #eee; font-size: 0.8rem; }
+.ce-pl-row .ce-pl-name { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+.ce-pl-row .ce-pl-name .hint { display: block; margin-top: 1px; }
+.ce-pl-row .ce-pl-btns { display: flex; gap: 4px; margin-left: auto; }
+.ce-pl-add { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0 12px; }
+#ce-form .ce-pl-add select { flex: 1 1 200px; min-width: 0; width: auto; }
 </style>
 
 <h1>Container Editor</h1>
@@ -122,11 +137,106 @@
                 <input type="checkbox" id="ce-ab-testing">
                 <label for="ce-ab-testing">A &amp; B — pick two builds; every non-tool variant gets Run A / Run B, plus a batch that runs them all on both (implies the tracker)</label>
             </div>
+            <div class="check" style="margin-top:6px;">
+                <input type="checkbox" id="ce-ab-follow-latest">
+                <label for="ce-ab-follow-latest">Always run the newest build — every A/B slot runs the newest build in its list; pins are refused and the existing ones are cleared</label>
+            </div>
+            <div class="check" style="margin-top:6px;">
+                <input type="checkbox" id="ce-tool-registry">
+                <label for="ce-tool-registry">Tool registry — table of the guest-side tools (e.g. SERTEST.EXE and its floppy) built by <code>tool_build</code> testlists; other testlists use the newest as <code>{tool_name}</code></label>
+            </div>
             <div class="hint">
                 A tool registers a build when it passes and its CONFIG names
                 <code>build_output</code> (the CONFIG key of the file it made,
                 e.g. <code>box_binary</code>) and <code>build_repo</code>. An
                 A/B run points that same key at the chosen build's snapshot.
+            </div>
+        </div>
+
+        <div class="field" id="ce-slots-field">
+            <label class="field-label">Build slots (pins)</label>
+            <div id="ce-slots"></div>
+            <button type="button" id="ce-slots-add" style="margin-top:6px;background:#6c757d;">+ new pin</button>
+            <div class="hint">
+                Named build lanes a build can be pinned into (default <code>A</code>, <code>B</code>).
+                Every A/B toggle on this container's testlists offers one button per
+                lane listed here, up to {{ max_slots }}. 1-4 letters/digits, starting
+                with a letter, each unique (e.g. <code>A</code>, <code>B</code>, <code>C</code>).
+                Removing a lane doesn't touch any build already pinned to it — the
+                pin just stops being reachable from the UI until the lane comes back.
+                The second box is an optional nickname (e.g. "Current fixes") shown
+                next to the pill wherever that slot appears — the pin picker above
+                and each report's build line — so it's easy to tell slots apart at
+                a glance; it never changes what the slot letter resolves to.
+            </div>
+        </div>
+
+        <div class="field">
+            <label class="field-label">Hosts</label>
+            <div class="check">
+                <input type="checkbox" id="ce-host-arch-gating">
+                <label for="ce-host-arch-gating">Host arch gating — refuse to start a test on a host that lacks its <code>host_flag</code> (no run, no report, no status change)</label>
+            </div>
+            <div class="hint">
+                A child's CONFIG names at most one <code>host_flag</code>:
+                <code>WIN_PHY</code>, <code>APPLE_SILICON</code>,
+                <code>LINUX_PHY</code> (own kernel, can insmod) or
+                <code>FREEBSD</code>, <code>OPENSOLARIS</code> or
+                <code>LINUX_VIRT</code> (any Linux incl. docker, FreeBSD or OpenSolaris).
+                No flag runs anywhere. Each host's flags are on the Instances tab.
+            </div>
+            <div class="check" style="margin-top:6px;">
+                <input type="checkbox" id="ce-distributed-batch">
+                <label for="ce-distributed-batch">Distributed batch — a Batch Preview button that plans this container's tests across every live runner host by <code>host_flag</code>, then queues it on RUN, with a live per-host status panel</label>
+            </div>
+        </div>
+
+        <div class="field">
+            <label class="field-label">Batch Preview presets</label>
+            <div id="ce-presets"></div>
+            <div class="hint">
+                Extra buttons beside the all-hosts one on the container page
+                (<code>RUN ALL | preset 1 | preset 2</code>). Each plans the same
+                batch but only onto live hosts of the ticked arch types — e.g.
+                <code>LINUX_VIRT</code> alone is the docker runners, since a
+                LINUX_PHY/FREEBSD host is its own type here even though it also
+                provides the LINUX_VIRT flag. A test's own <code>host_flag</code>
+                still has to be met, or it is left out. Needs Distributed batch on;
+                an unticked preset keeps its settings but shows no button.
+            </div>
+        </div>
+
+        <div class="field">
+            <label class="field-label" for="ce-status-by-platform">A/B status columns</label>
+            <select id="ce-status-by-platform">
+                <option value="latest">latest per slot — newest run, whatever system it ran on</option>
+                <option value="platform">split by system — one line per system type (lin / win / mac / bsd) in each Status A / B cell</option>
+            </select>
+            <div class="hint">
+                Split stacks one line per system type inside each test's
+                Status A / Status B cells, with that system's newest result,
+                for each system this container has A/B runs on. Needs A &amp; B enabled
+                above.
+            </div>
+            <div class="check" style="margin-top:6px;">
+                <input type="checkbox" id="ce-status-hide-unreported">
+                <label for="ce-status-hide-unreported">Leave a system blank when a test has no runs on it (a Linux-only test shows no win / mac / bsd lines)</label>
+            </div>
+        </div>
+
+        <div class="field" id="ce-pl">
+            <label class="field-label">Demo playlists</label>
+            <div id="ce-pl-list"></div>
+            <div style="margin-top:6px;">
+                <button type="button" id="ce-pl-new" style="background:#6c757d;">New playlist</button>
+                <button type="button" id="ce-pl-save">Save</button>
+                <span id="ce-pl-status" style="font-size:0.8rem;"></span>
+            </div>
+            <div class="hint">
+                Named lists of testlists (<code>demo_playlists</code>). A playlist with
+                "Show in Play demo" ticked gets its own table in the container page's Play demo
+                section, with Play / Run buttons per build slot and a host dropdown. Rows play in
+                the order listed here; a <code>vm_matrix</code> testlist plays its default VM config.
             </div>
         </div>
 
@@ -169,6 +279,61 @@ const el = id => document.getElementById(id);
 let current  = null;  // container id being edited
 let saved    = null;  // last known on-disk values, for Revert / dirty check
 let computed = [];    // keys this stub builds in Python -- never written back
+const ARCH_TYPES  = {{ arch_types | tojson }};
+const MAX_PRESETS = {{ max_presets | tojson }};
+const MAX_SLOTS     = {{ max_slots | tojson }};
+const DEFAULT_SLOTS = {{ default_slots | tojson }};
+
+function buildPresetRows() {
+    const box = el("ce-presets");
+    box.innerHTML = "";
+    for (let n = 0; n < MAX_PRESETS; n++) {
+        const row = document.createElement("div");
+        row.className = "ce-preset";
+        row.innerHTML =
+            `<div class="check"><input type="checkbox" id="ce-preset-${n}-on">` +
+            `<label for="ce-preset-${n}-on">Button ${n + 1}</label>` +
+            `<input type="text" id="ce-preset-${n}-label" placeholder="label, e.g. Docker only" style="flex:1;"></div>` +
+            `<div class="archs">` + ARCH_TYPES.map(a =>
+                `<label><input type="checkbox" data-preset="${n}" value="${a}">${a}</label>`).join("") +
+            `</div>`;
+        box.appendChild(row);
+    }
+    box.querySelectorAll("input").forEach(i => {
+        ["input", "change"].forEach(ev => i.addEventListener(ev, () => {
+            el("ce-dirty").textContent = isDirty() ? "unsaved changes" : "";
+        }));
+    });
+}
+
+function presetValues() {
+    // Only rows with a label or an arch ticked are kept; an untouched row is
+    // no preset at all rather than an empty one the API would refuse.
+    const out = [];
+    for (let n = 0; n < MAX_PRESETS; n++) {
+        const label = el(`ce-preset-${n}-label`).value.trim();
+        const archs = Array.from(document.querySelectorAll(`#ce-presets input[data-preset="${n}"]:checked`))
+                           .map(i => i.value);
+        if (!label && !archs.length) continue;
+        out.push({label, archs, enabled: el(`ce-preset-${n}-on`).checked});
+    }
+    return out;
+}
+
+function setPresets(presets) {
+    for (let n = 0; n < MAX_PRESETS; n++) {
+        const p = (presets || [])[n] || {};
+        el(`ce-preset-${n}-on`).checked = p.label ? p.enabled !== false : false;
+        el(`ce-preset-${n}-label`).value = p.label || "";
+        document.querySelectorAll(`#ce-presets input[data-preset="${n}"]`).forEach(i => {
+            i.checked = (p.archs || []).includes(i.value);
+        });
+    }
+}
+
+function setPresetsDisabled(disabled) {
+    el("ce-presets").querySelectorAll("input").forEach(i => { i.disabled = disabled; });
+}
 
 function formValues() {
     return {
@@ -179,7 +344,167 @@ function formValues() {
         batch_run_tools:  el("ce-batch-tools").checked,
         build_tracker:    el("ce-build-tracker").checked,
         ab_testing:       el("ce-ab-testing").checked,
+        ab_follow_latest: el("ce-ab-follow-latest").checked,
+        tool_registry:    el("ce-tool-registry").checked,
+        status_by_platform: el("ce-status-by-platform").value === "platform",
+        status_hide_unreported: el("ce-status-hide-unreported").checked,
+        host_arch_gating: el("ce-host-arch-gating").checked,
+        distributed_batch: el("ce-distributed-batch").checked,
+        build_slots:      slotNames.slice(),
+        slot_labels:      labelsValue(),
+        batch_presets:    presetValues(),
+        demo_playlists:   playlists.map(p => ({ name: p.name, tests: p.tests.slice(), shown: p.shown })),
     };
+}
+
+let slotNames     = [];  // build_slots being edited: ["A", "B", ...]
+let slotLabelVals = [];  // nickname per slotNames[i], "" if none
+let slotsLocked   = false; // build_slots is computed in the stub
+
+function labelsValue() {
+    // {slot: nickname}, empty ones dropped -- a slot with no nickname isn't in the object at all.
+    const out = {};
+    slotNames.forEach((name, i) => {
+        const v = (slotLabelVals[i] || "").trim();
+        if (v) out[name] = v;
+    });
+    return out;
+}
+
+function nextSlotName() {
+    for (let c = 65; c <= 90; c++) {
+        const letter = String.fromCharCode(c);
+        if (!slotNames.includes(letter)) return letter;
+    }
+    for (let n = 1; ; n++) {
+        const name = "S" + n;
+        if (!slotNames.includes(name)) return name;
+    }
+}
+
+function slotRender() {
+    const box = el("ce-slots");
+    box.innerHTML = "";
+    slotNames.forEach((name, i) => {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;gap:6px;margin-bottom:4px;";
+        const input = document.createElement("input");
+        input.type = "text";
+        input.value = name;
+        input.maxLength = 4;
+        input.style.width = "70px";
+        input.disabled = slotsLocked;
+        input.addEventListener("input", () => {
+            slotNames[i] = input.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4);
+            if (input.value !== slotNames[i]) input.value = slotNames[i];
+            el("ce-dirty").textContent = isDirty() ? "unsaved changes" : "";
+        });
+        const nick = document.createElement("input");
+        nick.type = "text";
+        nick.value = slotLabelVals[i] || "";
+        nick.placeholder = "nickname, e.g. Current fixes";
+        nick.style.flex = "1";
+        nick.disabled = slotsLocked;
+        nick.addEventListener("input", () => {
+            slotLabelVals[i] = nick.value;
+            el("ce-dirty").textContent = isDirty() ? "unsaved changes" : "";
+        });
+        const rm = plButton("Remove", () => { slotNames.splice(i, 1); slotLabelVals.splice(i, 1); slotRender(); });
+        rm.disabled = slotsLocked;
+        row.append(input, nick, rm);
+        box.appendChild(row);
+    });
+    if (!slotNames.length) box.innerHTML = `<div class="hint">none — resolves to the default ${DEFAULT_SLOTS.join("/")}</div>`;
+    el("ce-slots-add").disabled = slotsLocked || slotNames.length >= MAX_SLOTS;
+    el("ce-dirty").textContent = isDirty() ? "unsaved changes" : "";
+}
+
+let playlists = [];   // demo_playlists being edited: [{name, tests: [testlist id], shown}]
+let plChoices = [];   // [{test, function}] every testlist of the container
+let plLocked = false; // demo_playlists is computed in the stub
+
+function plButton(text, onclick) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    b.style.background = "#6c757d";
+    b.disabled = plLocked;
+    b.addEventListener("click", onclick);
+    return b;
+}
+
+function plRender() {
+    const list = el("ce-pl-list");
+    list.innerHTML = "";
+    playlists.forEach((p, i) => {
+        const box = document.createElement("div");
+        box.className = "ce-preset ce-pl";
+        const head = document.createElement("div");
+        head.className = "ce-pl-head";
+        const shown = document.createElement("input");
+        shown.type = "checkbox";
+        shown.id = `ce-pl-${i}-shown`;
+        shown.checked = p.shown;
+        shown.disabled = plLocked;
+        shown.addEventListener("change", () => { p.shown = shown.checked; plRender(); });
+        const lbl = document.createElement("label");
+        lbl.htmlFor = shown.id;
+        lbl.textContent = "Show in Play demo";
+        const name = document.createElement("input");
+        name.type = "text";
+        name.value = p.name;
+        name.placeholder = "playlist name, e.g. RMM demos";
+        name.disabled = plLocked;
+        name.addEventListener("input", () => { p.name = name.value; el("ce-dirty").textContent = isDirty() ? "unsaved changes" : ""; });
+        const del = plButton("Delete playlist", () => { playlists.splice(i, 1); plRender(); });
+        del.className = "ce-pl-del";
+        head.append(shown, lbl, del, name);
+        box.appendChild(head);
+
+        p.tests.forEach((t, n) => {
+            const row = document.createElement("div");
+            row.className = "ce-pl-row";
+            const label = document.createElement("div");
+            label.className = "ce-pl-name";
+            const code = document.createElement("code");
+            code.textContent = `${n + 1}. ${t}`;
+            const fn = (plChoices.find(c => c.test === t) || {}).function;
+            const note = document.createElement("span");
+            note.className = "hint";
+            note.textContent = fn || "";
+            label.append(code, note);
+            const btns = document.createElement("div");
+            btns.className = "ce-pl-btns";
+            const move = (d) => { const j = n + d; [p.tests[n], p.tests[j]] = [p.tests[j], p.tests[n]]; plRender(); };
+            const up = plButton("↑", () => move(-1));
+            up.disabled = plLocked || n === 0;
+            const down = plButton("↓", () => move(1));
+            down.disabled = plLocked || n === p.tests.length - 1;
+            const rm = plButton("Remove", () => { p.tests.splice(n, 1); plRender(); });
+            btns.append(up, down, rm);
+            row.append(label, btns);
+            box.appendChild(row);
+        });
+
+        const addRow = document.createElement("div");
+        addRow.className = "ce-pl-add";
+        const pick = document.createElement("select");
+        pick.disabled = plLocked;
+        plChoices.filter(c => !p.tests.includes(c.test)).forEach(c => {
+            const o = document.createElement("option");
+            o.value = c.test;
+            o.textContent = c.function ? `${c.test} — ${c.function}` : c.test;
+            pick.appendChild(o);
+        });
+        const add = plButton("Add testlist", () => { if (pick.value) { p.tests.push(pick.value); plRender(); } });
+        add.disabled = plLocked || !pick.options.length;
+        addRow.append(pick, add);
+        box.appendChild(addRow);
+        list.appendChild(box);
+    });
+    if (!playlists.length) list.innerHTML = '<div class="hint">none</div>';
+    el("ce-pl-new").disabled = plLocked;
+    el("ce-dirty").textContent = isDirty() ? "unsaved changes" : "";
 }
 
 function setForm(values) {
@@ -190,18 +515,32 @@ function setForm(values) {
     el("ce-batch-tools").checked     = !!values.batch_run_tools;
     el("ce-build-tracker").checked   = !!values.build_tracker;
     el("ce-ab-testing").checked      = !!values.ab_testing;
+    el("ce-ab-follow-latest").checked = !!values.ab_follow_latest;
+    el("ce-tool-registry").checked   = !!values.tool_registry;
+    el("ce-status-by-platform").value = values.status_by_platform ? "platform" : "latest";
+    el("ce-status-hide-unreported").checked = !!values.status_hide_unreported;
+    el("ce-host-arch-gating").checked = !!values.host_arch_gating;
+    el("ce-distributed-batch").checked = !!values.distributed_batch;
+    slotNames = (values.build_slots && values.build_slots.length) ? values.build_slots.slice() : DEFAULT_SLOTS.slice();
+    slotLabelVals = slotNames.map(name => (values.slot_labels || {})[name] || "");
+    slotRender();
+    setPresets(values.batch_presets);
+    playlists = (values.demo_playlists || []).map(p => ({ name: p.name, tests: p.tests.slice(), shown: p.shown }));
+    plRender();
 }
 
 function isDirty() {
     if (!saved) return false;
     const now = formValues();
-    return Object.keys(now).some(k => now[k] !== saved[k]);
+    return Object.keys(now).some(k => JSON.stringify(now[k]) !== JSON.stringify(saved[k]));
 }
 
 function previewUrl() {
     // ?view= pins the layout, so the preview shows the choice in the form
     // rather than whatever this browser last looked at that container in.
-    return `/test/${encodeURIComponent(current)}?view=${encodeURIComponent(el("ce-view").value)}`;
+    return `/test/${encodeURIComponent(current)}?view=${encodeURIComponent(el("ce-view").value)}` +
+           `&status=${encodeURIComponent(el("ce-status-by-platform").value)}` +
+           `&hide_unreported=${el("ce-status-hide-unreported").checked ? 1 : 0}`;
 }
 
 function refreshPreview() {
@@ -214,9 +553,11 @@ function refreshPreview() {
 }
 
 function setStatus(text, cls) {
-    const s = el("ce-status");
-    s.textContent = text;
-    s.className = cls || "";
+    // Mirrored beside the playlists' own Save, which is far from the bottom one.
+    for (const s of [el("ce-status"), el("ce-pl-status")]) {
+        s.textContent = text;
+        s.className = cls || "";
+    }
 }
 
 async function loadContainerList() {
@@ -270,7 +611,24 @@ async function loadContainer(cid) {
             batch_run_tools:  !!parent.batch_run_tools,
             build_tracker:    !!parent.build_tracker,
             ab_testing:       !!parent.ab_testing,
+            ab_follow_latest: !!parent.ab_follow_latest,
+            tool_registry:    !!parent.tool_registry,
+            status_by_platform: !!parent.status_by_platform,
+            status_hide_unreported: parent.status_hide_unreported !== false,
+            host_arch_gating: !!parent.host_arch_gating,
+            distributed_batch: !!parent.distributed_batch,
+            build_slots:      (parent.build_slots && parent.build_slots.length) ? parent.build_slots.slice() : DEFAULT_SLOTS.slice(),
+            slot_labels:      parent.slot_labels || {},
+            batch_presets:    [],
+            demo_playlists:   (parent.demo_playlists || []).map(p => ({ name: p.name || "", tests: p.tests || [], shown: p.shown !== false })),
         };
+        plChoices = data.child_tests || [];
+        plLocked = (data.computed_keys || []).includes("demo_playlists");
+        // Round-trip through the form so saved compares equal to an
+        // untouched form (same key order, same filtering of empty rows).
+        setPresets(parent.batch_presets || []);
+        saved.batch_presets = presetValues();
+        saved.slot_labels = labelsValue();
         setForm(saved);
 
         el("ce-identity").innerHTML =
@@ -292,6 +650,15 @@ async function loadContainer(cid) {
         el("ce-batch-tools").disabled = computed.includes("batch_run_tools");
         el("ce-build-tracker").disabled = computed.includes("build_tracker");
         el("ce-ab-testing").disabled  = computed.includes("ab_testing");
+        el("ce-ab-follow-latest").disabled = computed.includes("ab_follow_latest");
+        el("ce-tool-registry").disabled = computed.includes("tool_registry");
+        el("ce-status-by-platform").disabled = computed.includes("status_by_platform");
+        el("ce-status-hide-unreported").disabled = computed.includes("status_hide_unreported");
+        el("ce-host-arch-gating").disabled = computed.includes("host_arch_gating");
+        el("ce-distributed-batch").disabled = computed.includes("distributed_batch");
+        slotsLocked = computed.includes("build_slots");
+        slotRender();
+        setPresetsDisabled(computed.includes("batch_presets"));
 
         setStatus("");
         refreshPreview();
@@ -312,6 +679,19 @@ async function save() {
         // that refusal would block saving the keys that ARE editable.
         const payload = formValues();
         computed.forEach(k => delete payload[k]);
+        // No presets before or after: leave the stub without the key at all.
+        if (!payload.batch_presets.length && !(saved && saved.batch_presets.length))
+            delete payload.batch_presets;
+        // Still just the default A/B lanes before and after: don't freeze that
+        // default into the stub as a literal.
+        if (JSON.stringify(payload.build_slots) === JSON.stringify(DEFAULT_SLOTS) &&
+            saved && JSON.stringify(saved.build_slots) === JSON.stringify(DEFAULT_SLOTS))
+            delete payload.build_slots;
+        // No nicknames before or after: leave the stub without the key at all.
+        if (!Object.keys(payload.slot_labels).length && !(saved && Object.keys(saved.slot_labels || {}).length))
+            delete payload.slot_labels;
+        if (!payload.demo_playlists.length && !(saved && saved.demo_playlists.length))
+            delete payload.demo_playlists;
 
         const res = await fetch(`/api/v1/containers/${encodeURIComponent(current)}/parent`, {
             method: "PUT",
@@ -334,11 +714,14 @@ async function save() {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
+    buildPresetRows();
     const cid = await loadContainerList();
     el("ce-container").addEventListener("change", e => loadContainer(e.target.value));
     el("ce-view").addEventListener("change", refreshPreview);
+    el("ce-status-by-platform").addEventListener("change", refreshPreview);
     ["ce-description", "ce-batch-all", "ce-batch-failed", "ce-batch-tools",
-     "ce-build-tracker", "ce-ab-testing"].forEach(id => {
+     "ce-build-tracker", "ce-ab-testing", "ce-status-by-platform",
+     "ce-host-arch-gating", "ce-distributed-batch"].forEach(id => {
         el(id).addEventListener("input", () => {
             el("ce-dirty").textContent = isDirty() ? "unsaved changes" : "";
         });
@@ -346,11 +729,25 @@ document.addEventListener("DOMContentLoaded", async () => {
             el("ce-dirty").textContent = isDirty() ? "unsaved changes" : "";
         });
     });
+    el("ce-slots-add").addEventListener("click", () => {
+        if (slotNames.length >= MAX_SLOTS) return;
+        slotNames.push(nextSlotName());
+        slotLabelVals.push("");
+        slotRender();
+    });
+    el("ce-pl-new").addEventListener("click", () => {
+        playlists.push({ name: `Playlist ${playlists.length + 1}`, tests: [], shown: true });
+        plRender();
+    });
     el("ce-save").addEventListener("click", save);
+    el("ce-pl-save").addEventListener("click", save);
+    window.addEventListener("beforeunload", e => { if (isDirty()) { e.preventDefault(); e.returnValue = ""; } });
     el("ce-revert").addEventListener("click", () => {
         if (saved) { setForm(saved); refreshPreview(); setStatus(""); }
     });
     await loadContainer(cid);
+    // Linked from the container page's "Edit playlists": the form is long, so jump to that field.
+    if (location.hash === "#ce-pl") el("ce-pl").scrollIntoView();
 });
 </script>
 {% endblock %}

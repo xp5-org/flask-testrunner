@@ -1,19 +1,36 @@
 import ast
 import copy
 import os
+import time
+import re
 
 from flask import Blueprint, jsonify, request, redirect, url_for
 from werkzeug.exceptions import HTTPException
 
 import apphelpers
 import stepplan
+import cascade
+import vmconfig
 import test_runner
 import dispatchhelper
 import runhelper
 import runsession
 import drafthelper
 import buildhelper
+import projecthelper
+import githelper
+import composehelper
+import hostflags
+import resultstore
+import clusterhelper
+import clusterhub
+import clusterremote
+import grouphelper
+import errorlog
+import queuelog
+import snapstore
 import apphelpers as testid
+import dbhelper
 from dbhelper import db
 from appstate import progress_state, process_registry, run_registry, batch_registry
 from repair_config import repair_config, apply_step_param_fixes
@@ -21,8 +38,9 @@ from step_validator import validate_config_steps, format_results_text, has_block
 from newprojecthelper import (copybuildtest, update_config_in_file,
                              parent_literal_keys, update_parent_in_file)
 
-TESTLIST_ROOT       = "/testsrc/sourcedir"
-TESTSRC_HELPERDIR   = "/testsrc/pyhelpers"
+import testsrcpaths
+TESTLIST_ROOT       = testsrcpaths.SOURCEDIR
+TESTSRC_HELPERDIR   = testsrcpaths.PYHELPERS
 
 api_v1 = Blueprint("api_v1", __name__, url_prefix="/api/v1")
 
@@ -47,15 +65,21 @@ def _uniform_error(e):
     return err("internal_error", str(e), 500)
 
 
-# One definition, shared with the run path -- see runhelper.ensure_registry.
+# shared with runhelper.ensure_registry
 _ensure_registry = runhelper.ensure_registry
+
+
+_slug_cache = [None, None]  # [frozenset of modules, build_index result]
 
 
 def _slug_maps():
     """(slug -> module, module -> slug) for the current registry."""
     _ensure_registry()
     with apphelpers.registry_lock:
-        return testid.build_index(apphelpers.testfile_registry.keys())
+        key = frozenset(apphelpers.testfile_registry)
+        if _slug_cache[0] != key:
+            _slug_cache[:] = [key, testid.build_index(key)]
+        return _slug_cache[1]
 
 
 def _resolve(test_id):
@@ -85,9 +109,23 @@ def _full_path(test_id):
     return p if (p and os.path.exists(p)) else None
 
 
-def _extract_config(full_path):
-    """handling for config with broken steps
-    """
+_config_cache = {}  # full_path -> ((mtime_ns, size), CONFIG)
+
+
+def _extract_config(full_path, shared=False):
+    """CONFIG tolerant of broken steps. Cached per file (mtime, size): a computed CONFIG is exec'd under registry_lock, which stalls every other request and run start while it runs.
+    shared=True returns the cached dict itself (no copy) for read-only callers."""
+    st = os.stat(full_path)
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _config_cache.get(full_path)
+    if hit and hit[0] == key:
+        return hit[1] if shared else copy.deepcopy(hit[1])
+    cfg = _parse_config(full_path)
+    _config_cache[full_path] = (key, copy.deepcopy(cfg))
+    return cfg
+
+
+def _parse_config(full_path):
     with open(full_path, "r", encoding="utf-8") as f:
         tree = ast.parse(f.read())
     for node in ast.walk(tree):
@@ -108,13 +146,7 @@ def _extract_config(full_path):
 
 
 def _raw_config(test_id):
-    """read config as is on disk
-
-    Deliberately UNexpanded: this is what the editor loads and what gets
-    written back, so it must stay the literal the file holds -- template and
-    matrix references included. Anything that needs the steps that actually
-    run wants _expanded_config() instead.
-    """
+    """CONFIG as on disk, UNexpanded (references kept); what the editor loads and writes back. Use _expanded_config() for the steps that run."""
     full_path = _full_path(test_id)
     if not full_path:
         return None
@@ -122,16 +154,52 @@ def _raw_config(test_id):
 
 
 def _expanded_config(test_id, strict=False):
-    """CONFIG with plan references resolved -- the steps that actually run.
-
-    Returns (config, notes). Non-strict by default: a read should still show
-    the test, with the broken reference visible as an unresolved step, rather
-    than 500 on a typo in a template id.
-    """
+    """CONFIG with plan references resolved -> (config, notes). Non-strict: a broken reference shows as an unresolved step."""
     cfg = _raw_config(test_id)
     if cfg is None:
         return None, []
+    vm_cfg = _vm_cell_config(test_id, cfg)
+    if vm_cfg is not cfg:
+        # CONFIG expanded on the default VM config cell ({"use": "vm_boot"})
+        expanded, notes = stepplan.resolve_config(vm_cfg, _full_path(test_id), strict=strict)
+        return {**cfg, "steps": expanded["steps"]}, notes
     return stepplan.resolve_config(cfg, _full_path(test_id), strict=strict)
+
+
+def _vm_cell_config(test_id, cfg):
+    """vm_matrix testlist's CONFIG with its default VM config cell applied; `cfg` itself if none/bad."""
+    if not cascade.is_vm_matrix(cfg):
+        return cfg
+    full_path = _full_path(test_id)
+    try:
+        out, vid = vmconfig.apply(cfg, os.path.dirname(os.path.abspath(full_path)))
+    except (vmconfig.VmConfigError, OSError, TypeError):
+        return cfg
+    return out if vid else cfg
+
+
+def _vm_template_summary(test_id):
+    """vm_boot template (default VM config cell) as editor plan template, or None."""
+    cfg = _raw_config(test_id)
+    if cfg is None:
+        return None
+    applied = _vm_cell_config(test_id, cfg)
+    tpl = vmconfig.template(applied)
+    if not tpl:
+        return None
+    module = (applied.get(vmconfig.INFO_KEY) or {}).get("module") or ""
+    container = os.path.basename(os.path.dirname(os.path.abspath(_full_path(test_id))))
+    return {
+        "vm_test": (container.replace("_", "-") + "." +
+                    module.replace("__testlist__", "", 1).replace("_", "-")),
+        "label": tpl["label"],
+        "description": tpl["description"],
+        "params": sorted(tpl["params"]),
+        "step_count": len(tpl["steps"]),
+        "step_ids": [s.get("id") for s in tpl["steps"]],
+        "overridable": {s.get("id") or str(i): s.get("overridable")
+                        for i, s in enumerate(tpl["steps"], 1)},
+    }
 
 
 def _plan_summary(test_id):
@@ -143,6 +211,10 @@ def _plan_summary(test_id):
         plan = stepplan.load_plan(os.path.dirname(os.path.abspath(full_path)))
     except stepplan.PlanError as e:
         return {"error": str(e)}
+    vm_tpl = _vm_template_summary(test_id)
+    if vm_tpl:
+        plan = dict(plan or {})
+        plan["templates"] = {**(plan.get("templates") or {}), vmconfig.TEMPLATE_ID: vm_tpl}
     if not plan:
         return None
     return {
@@ -159,23 +231,20 @@ def _plan_summary(test_id):
                 },
             }
             for tid, t in (plan.get("templates") or {}).items()
-        },
+            if tid != vmconfig.TEMPLATE_ID
+        } | ({vmconfig.TEMPLATE_ID: vm_tpl} if vm_tpl else {}),
         "matrices": {
             mid: {
                 "label": (m or {}).get("label") or mid,
                 "description": (m or {}).get("description"),
                 "axes": (m or {}).get("axes"),
-                # None when the plan defines only the cell shape and each
-                # use site brings its own cells.
+                # None when the plan defines no cells (each use site brings its own)
                 "cell_count": (len(stepplan.matrix_cells({"matrix": mid}, plan))
                                if ((m or {}).get("axes") or (m or {}).get("cells"))
                                else None),
                 "step_count": len((m or {}).get("steps") or []),
                 "step_ids": [s.get("id") for s in ((m or {}).get("steps") or [])],
-                # Per-step, so the editor's grid can put one column under each
-                # (step, param) pair rather than one column per param name --
-                # two steps of a cell can both take "successphrase" and mean
-                # entirely different things.
+                # per (step, param) pair
                 "overridable": {
                     s.get("id") or str(i): s.get("overridable")
                     for i, s in enumerate(((m or {}).get("steps") or []), 1)
@@ -184,15 +253,7 @@ def _plan_summary(test_id):
                     c for s in ((m or {}).get("steps") or [])
                     for c in (s.get("overridable") or [])
                 }),
-                # The plan's own cells, so the editor's matrix grid has
-                # something to render for a use site that -- as almost every
-                # real one does -- brings none of its own ({"matrix": mid}
-                # alone). Without this the grid has no row data at all: it
-                # would build its "cell ci" columns against an empty list and
-                # render zero rows, even though the matrix plainly runs N
-                # cells. Explicit block-level cells still take priority
-                # client-side, matching stepplan._matrix_spec's "an explicit
-                # block.cells replaces the plan's, it doesn't merge" rule.
+                # plan's own cells; explicit block.cells win client-side
                 "cells": (m or {}).get("cells"),
             }
             for mid, m in (plan.get("matrices") or {}).items()
@@ -214,6 +275,7 @@ def _test_links(test_id):
         "artifacts": f"{base}/artifacts",
         "reports":   f"{base}/reports",
         "matrix":    f"{base}/matrix",
+        "cells":     f"{base}/cells",
         "run":       "/api/v1/runs",
     }
 
@@ -224,14 +286,9 @@ def _dispatch_and_schemas():
     return dispatch, schemas
 
 
-
-
-
-# api discovery , needs a lot of improvement. probably should look at swagger or some other package
-
 @api_v1.route("", strict_slashes=False)
 def index():
-    """info about api. need to make this dynamic at some point and not a generated list of garbage"""
+    """API index."""
     data = {
         "name":         "flask-testrunner API",
         "version":      "v1",
@@ -341,8 +398,7 @@ def index():
 
 @api_v1.route("/actions")
 def actions():
-    """Catalog of step actions (dispatch functions) + their param schemas —
-    the vocabulary needed to author a step's `action` and `param`."""
+    """Catalog of step actions (dispatch functions) and their param schemas."""
     dispatch, schemas = _dispatch_and_schemas()
     catalog = []
     for name in sorted(dispatch):
@@ -355,19 +411,25 @@ def actions():
     return ok({"actions": catalog, "helper_dir": TESTSRC_HELPERDIR})
 
 
+@api_v1.route("/tools")
+def list_tools():
+    """Host executables the testlists' build steps invoke, where each resolves on THIS host, and which tests use it.
+    ?missing=1 keeps only the ones not found here."""
+    import toolaudit
+    tests = list_tests()[0].get_json()["data"]["tests"]
+    tools = toolaudit.audit_tests(tests)
+    only_missing = request.args.get("missing") in ("1", "true")
+    return ok({"host": os.uname().nodename,
+               "tools": [{"tool": k, **v} for k, v in sorted(tools.items())
+                         if v["missing"] or not only_missing]})
 
 
 @api_v1.route("/tests")
 def list_tests():
     test_runner.reload_tests()
-    # Hold the lock across the reload and the read so a concurrent reload
-    # (e.g. a background run's runhelper.ensure_registry) can't clear/rebuild
-    # the registry out from under this iteration.
     with apphelpers.registry_lock:
         _, mod_to_slug = _slug_maps()
-        # One query for every container's latest status, grouped here --
-        # a query (and a fresh sqlite connection) per testlist was 300 round
-        # trips to a database that lives on NFS.
+        # one query for all containers' latest status
         status_by_parent = {}
         for r in db.get_latest_namedteststatus():
             status_by_parent.setdefault(r["testparentname"], {})[r["types"]] = r["status"]
@@ -377,7 +439,6 @@ def list_tests():
 
             slug = mod_to_slug.get(modname, modname)
             system = info.get("system")
-            #group clients by key
             result.append({
                 "id":            slug,
                 "module":        modname,
@@ -409,8 +470,7 @@ def list_tests():
 
 @api_v1.route("/config-schema")
 def config_schema():
-    """list available config actions for the instance type
-    """
+    """Config actions available for the instance type."""
     _ensure_registry()
     with apphelpers.registry_lock:
         known_types = sorted({
@@ -426,7 +486,6 @@ def config_schema():
             info["id"] for info in apphelpers.testfile_registry.values() if info.get("id")
         })
 
-    # need to organize this
     data = {
         "summary": "Fields of the CONFIG dict in a __testlist__*.py file.",
         "containers": {
@@ -520,6 +579,68 @@ def config_schema():
              "controls": "Handle the emulator instance is stored under in the "
                          "run context; helpers read it back by this name.",
              "example": "qemu1 | dosbox1 | box86_1"},
+            {"key": "floppyA_type", "required": False, "type": "string",
+             "controls": "86Box floppy drive A (fdd_01_type) for test_start_86box. "
+                         "Where filled in it overrides 86box.cfg; empty leaves the cfg alone.",
+             "info": "86Box only. One of 35_2hd (1.44M), 35_2dd (720K), 525_2hd (1.2M), 525_2dd (360K).",
+             "example": "35_2hd"},
+            {"key": "floppyA_image", "required": False, "type": "string",
+             "controls": "Image mounted in floppy drive A (fdd_01_fn). Must exist and its byte "
+                         "length must fit the type, or test_start_86box fails.",
+             "info": "86Box only. Takes {tokens} like any CONFIG value.",
+             "example": "/testsrc/images/dos622_simple.img"},
+            {"key": "floppyA_size", "required": False, "type": "string",
+             "controls": "Size label for floppy drive A: 1.44M, 720K, 1.2M or 360K. Picks the type "
+                         "when floppyA_type is blank; otherwise it must agree with it or the step fails.",
+             "info": "86Box only. The emulator has no size field; the size follows the drive type.",
+             "example": "1.44M"},
+            {"key": "floppyB_type", "required": False, "type": "string",
+             "controls": "86Box floppy drive B (fdd_02_type) for test_start_86box. "
+                         "Where filled in it overrides 86box.cfg; empty leaves the cfg alone.",
+             "info": "86Box only. One of 35_2hd (1.44M), 35_2dd (720K), 525_2hd (1.2M), 525_2dd (360K).",
+             "example": "35_2hd"},
+            {"key": "floppyB_image", "required": False, "type": "string",
+             "controls": "Image mounted in floppy drive B (fdd_02_fn). Must exist and its byte "
+                         "length must fit the type, or test_start_86box fails.",
+             "info": "86Box only. Takes {tokens} like any CONFIG value.",
+             "example": "/testsrc/images/dos622_simple.img"},
+            {"key": "floppyB_size", "required": False, "type": "string",
+             "controls": "Size label for floppy drive B: 1.44M, 720K, 1.2M or 360K. Picks the type "
+                         "when floppyB_type is blank; otherwise it must agree with it or the step fails.",
+             "info": "86Box only. The emulator has no size field; the size follows the drive type.",
+             "example": "1.44M"},
+            {"key": "snapshots", "required": False, "type": "bool",
+             "controls": "Global switch for the QEMU snapshot timeline. Off "
+                         "(default): every snap point is a no-op -- a step's "
+                         "\"snap\" checkbox, test_qemu_snap, and "
+                         "test_qemu_rollback (which then warns). On: the guest "
+                         "is savevm'd at those points and a suspended live run "
+                         "can roll back/forward to them (control goto_snap).",
+             "info": "QEMU only. Every writable disk must be qcow2 (attach "
+                       "qcow2 overlays, not raw images) or savevm refuses. "
+                       "Control-only, so the live run's switch can also be "
+                       "flipped mid-run (control command 'snapshots').",
+             "example": True},
+            {"key": "reset_snaps_on_start", "required": False, "type": "bool",
+             "controls": "With snapshots on, a Play normally RESUMES at the "
+                         "last saved snapshot (boot steps run with loadvm, the "
+                         "steps up to that snapshot are skipped). On: the saved "
+                         "snapshots are moved to <testlist>_snapsarchive/<run_id>/ "
+                         "and the run starts fresh from step 1.",
+             "info": "Batch runs always start fresh (and archive). See "
+                       "snapstore.py and GET /api/v1/tests/<id>/snaps.",
+             "example": False},
+            {"key": "snap_registry", "required": False, "type": "object",
+             "controls": "Written by the runner, not by hand: the persistent "
+                         "snapshot registry (every snapshot's id/tag, the step "
+                         "that took it, the store disks). Cleared when the set "
+                         "is archived.",
+             "example": {}},
+            {"key": "snapshot_every_step", "required": False, "type": "bool",
+             "controls": "With snapshots on, snap after EVERY passing step "
+                         "that has a running QEMU (teardown excepted), as if "
+                         "each had its \"snap\" checkbox ticked.",
+             "example": False},
         ],
         "file_rules": {
             "location": "Anywhere under /testsrc/sourcedir/.",
@@ -575,9 +696,6 @@ def config_schema():
 
 @api_v1.route("/failed-loads")
 def failed_loads():
-    # No rescan: the page that asks for this also fetches /tests, which does
-    # the disk check. This only needs the last reload's result, and a reload
-    # only if a run has emptied the registry since.
     test_runner.ensure_loaded()
     return ok({"failed": test_runner.failed_loads,
                "warnings": apphelpers.registry_warnings()})
@@ -593,8 +711,6 @@ def get_test(test_id):
         return err("not_found", f"No config file on disk for: {test_id}", 404)
     expanded, notes = _expanded_config(test_id)
 
-    # DB rows are keyed by module dot-path, so look them up with the resolved
-    # name even when the caller addressed the test by slug.
     modname = _resolve(test_id)
     artifacts = db.get_latest_build_artifacts(modname)
     if not artifacts:
@@ -620,10 +736,7 @@ def get_test(test_id):
         "description":   cfg.get("description", "") or "",
         "tags":          cfg.get("tags", []) or [],
         "config":        cfg,
-        # Both forms, always: "config"/"steps" is what the file holds and what
-        # a PUT writes back; "steps_expanded" is what the runner will actually
-        # execute once plan references are resolved. They are the same list
-        # for a testlist that uses no templates.
+        # config/steps: as in the file (PUT writes back); steps_expanded: as the runner executes
         "steps_expanded": expanded.get("steps", []) if expanded else [],
         "expansion_notes": notes,
         "plan":          _plan_summary(test_id),
@@ -663,7 +776,8 @@ def test_steps(test_id):
     full_path = _full_path(test_id)
     if not full_path:
         return err("not_found", f"No config file on disk for: {test_id}", 404)
-    updates = {**build_config, "steps": steps}
+    updates = {k: v for k, v in {**build_config, "steps": steps}.items()
+               if k != snapstore.REGISTRY_KEY}
     update_config_in_file(full_path, updates)
     return ok({"id": test_id, "steps": steps, "written_to": full_path},
               links=_test_links(test_id))
@@ -677,17 +791,12 @@ def validate_test(test_id):
 
     expansion_notes = []
     if config is None:
-        # Validate the on-disk CONFIG, expanded: the steps that will actually
-        # run are the ones worth validating, and a reference entry has no
-        # action for the step validator to check at all.
         full_path = _full_path(test_id)
         if not full_path:
             return err("not_found", f"No config file on disk for: {test_id}", 404)
         config = _extract_config(full_path)
         config, expansion_notes = stepplan.resolve_config(config, full_path, strict=False)
     elif stepplan.has_references(config):
-        # A posted config (the testbuilder validating unsaved edits) can carry
-        # references too -- expand against the container the test lives in.
         config, expansion_notes = stepplan.resolve_config(
             config, _full_path(test_id), strict=False)
 
@@ -706,13 +815,73 @@ def validate_test(test_id):
 def test_artifacts(test_id):
     if not _meta(test_id):
         return err("not_found", f"Unknown test: {test_id}", 404)
-    # The DB is keyed by module dot-path
     artifacts = db.get_latest_build_artifacts(_resolve(test_id) or test_id)
     if not artifacts:
         cfg = _raw_config(test_id)
         artifacts = db.extract_build_artifacts(cfg) if cfg else []
     return ok({"id": test_id, "artifacts": artifacts},
               links=_test_links(test_id))
+
+
+def _flag_arg(name):
+    return snapstore.flag(request.args.get(name, "0"))
+
+
+def _report_link(test_id, run_id):
+    """The HTML report a snapshot set belongs to, if that run wrote one."""
+    if not run_id:
+        return None
+    path = os.path.join(test_runner.REPORT_DIR, run_id, f"{_slug(_resolve(test_id) or test_id)}.html")
+    return f"/reports/{run_id}/{os.path.basename(path)}" if os.path.isfile(path) else None
+
+
+@api_v1.route("/tests/<path:test_id>/snaps")
+def test_snaps(test_id):
+    """Testlist's LIVE snapshot store (CONFIG["snap_registry"] + <testlist>_snapscurrent/): snapshots with step, tag, per-disk sizes.
+    ?changed=1 only snapshots differing from the previous; ?verify=1 adds sha256 per disk (slow).
+    """
+    if not _meta(test_id):
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    full = _full_path_reloading(test_id)
+    if not full:
+        return err("not_found", f"No config file on disk for: {test_id}", 404)
+    reg = snapstore.read_registry(full) or {}
+    data = snapstore.describe(reg, changed_only=_flag_arg("changed"), verify=_flag_arg("verify"))
+    cfg = _raw_config(test_id) or {}
+    data.update(id=test_id, testlist=snapstore.testlist_name(full),
+                current_dir=snapstore.current_dir(full),
+                archive_dir=snapstore.archive_root(full),
+                snapshots_enabled=snapstore.flag(cfg.get("snapshots", False)),
+                reset_snaps_on_start=snapstore.flag(cfg.get(snapstore.RESET_KEY, False)),
+                resumable=bool(reg.get("snaps")) and all(r["present"] for r in data["snaps"][-1:]),
+                report=_report_link(test_id, reg.get("run_id")))
+    return ok(data, links={**_test_links(test_id),
+                           "archive": f"/api/v1/tests/{test_id}/snaps/archive"})
+
+
+@api_v1.route("/tests/<path:test_id>/snaps/archive")
+def test_snaps_archive(test_id):
+    """Earlier snapshot sets, newest first (<testlist>_snapsarchive/<run_id>/); same table as /snaps; ?changed=1 ?verify=1 ?run_id= picks one."""
+    if not _meta(test_id):
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    full = _full_path_reloading(test_id)
+    if not full:
+        return err("not_found", f"No config file on disk for: {test_id}", 404)
+    want = request.args.get("run_id")
+    sets = []
+    for a in snapstore.list_archive(full):
+        if want and a["run_id"] != want:
+            continue
+        reg = a["registry"] or {}
+        table = snapstore.describe(reg, changed_only=_flag_arg("changed"), verify=_flag_arg("verify"))
+        sets.append({"run_id": a["run_id"], "dir": a["dir"],
+                     "archived_at": reg.get("archived_at"),
+                     "archived_by_run": reg.get("archived_by_run"),
+                     "reason": reg.get("archive_reason"),
+                     "report": _report_link(test_id, reg.get("run_id") or a["run_id"]),
+                     **table})
+    return ok({"id": test_id, "archive_dir": snapstore.archive_root(full),
+               "count": len(sets), "sets": sets}, links=_test_links(test_id))
 
 
 @api_v1.route("/tests/<path:test_id>/reports")
@@ -731,11 +900,318 @@ def test_reports(test_id):
     return ok({"id": test_id, "reports": reports}, links=_test_links(test_id))
 
 
+def _report_slots(container=None):
+    return buildhelper.container_slots(container) + (buildhelper.HOST_SLOT, "plain")
+
+
+def _want_slot(modname):
+    """(slot, error response) from ?slot=A|B|HOST|plain; "" when not given."""
+    want = (request.args.get("slot") or "").strip()
+    want = want.lower() if want.lower() == "plain" else want.upper()
+    allowed = _report_slots(_container_of(modname)[0])
+    if want and want not in allowed:
+        return None, err("bad_request", f"'slot' must be one of {', '.join(allowed)}", 400)
+    return want, None
+
+
+def _report_when(report_path):
+    """'YYYY-MM-DD HH:MM:SS' from a report's run dir (20261007_165826_...), or None."""
+    import re
+    m = re.search(r"(?:^|[/\\])(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", report_path or "")
+    return "{}-{}-{} {}:{}:{}".format(*m.groups()) if m else None
+
+
+def _report_info(report_id, report, slot, h):
+    """Report view "viewing ..." info; `h` = db.get_report_hosts_by_test_id() entry."""
+    path = report.get("path") or ""
+    return {"report_id": report_id, "slot": slot, "arch": h.get("host_arch"),
+            "host": h.get("host") or report.get("host"), "status": h.get("status"),
+            "when": _report_when(path), "run_id": os.path.dirname(path),
+            "report_url": f"/reports/{path}" if path else None}
+
+
+def _latest_report(test_id):
+    """(report_id, report json, info, error response) for the report view: newest report, or ?slot=A|B|plain (run_build.slot) and/or ?arch=APPLE_SILICON|LINUX_VIRT|... (report.host_arch)."""
+    modname = _resolve(test_id) or test_id
+    want, e = _want_slot(modname)
+    if e:
+        return None, None, None, e
+    want_arch = (request.args.get("arch") or "").strip().upper()
+    want_id = request.args.get("report", type=int)
+    slots = buildhelper.report_slots(modname)
+    hosts = db.get_report_hosts_by_test_id(modname)
+    for r in db.get_reports_by_test_id(modname):
+        rid = r["report_id"]
+        slot, h = slots.get(rid), hosts.get(rid) or {}
+        if want_id:
+            # ?report=<id> pins one report; slot/arch don't filter it
+            if rid != want_id:
+                continue
+        elif want and (slot or "plain") != want:
+            continue
+        elif want_arch and (h.get("host_arch") or "").upper() != want_arch:
+            continue
+        report = db.get_report_json(rid)
+        if report:
+            report["path"] = (report.get("path") or "").replace("\\", "/")
+            return rid, report, _report_info(rid, report, slot, h), None
+        break
+    if want_id:
+        return None, None, None, err("no_report", f"report #{want_id} is not a report of this test", 404)
+    what = {"": "", "plain": " plain-run"}.get(want, f" slot {want}")
+    if want_arch:
+        what += f" {want_arch}"
+    return None, None, None, err("no_report", f"this test has no{what} report yet", 404)
+
+
+def _report_executed(report):
+    """Run's session.json "executed" rows (one per report step, same order); [] if no session.json. Carry plan uid/plan_pos and retry-replaced rows."""
+    import json
+    path = os.path.join(os.path.dirname(__file__), "reports",
+                        os.path.dirname(report.get("path") or ""), "session.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("executed") or []
+    except (OSError, ValueError):
+        return []
+
+
+def _report_plan_maps(executed):
+    """(by_uid, by_pos): plan step uid / 1-based plan position -> report step ordinal that is its result (retried/manual rows excluded)."""
+    by_uid, by_pos = {}, {}
+    for r in executed:
+        if r.get("manual") or r.get("superseded_by"):
+            continue
+        if r.get("uid"):
+            by_uid[r["uid"]] = r["ordinal"]
+        if r.get("plan_pos"):
+            by_pos[r["plan_pos"]] = r["ordinal"]
+    return by_uid, by_pos
+
+
+def _uid_ordinal(by_uid, uid):
+    """Report step for plan uid ("e9:s4"); else the first step with the same template step id ("...:s4")."""
+    if uid in by_uid:
+        return by_uid[uid]
+    tail = ":" + uid.rsplit(":", 1)[-1] if ":" in uid else None
+    return next((o for u, o in by_uid.items() if tail and u.endswith(tail)), None)
+
+
+def _ran(status):
+    return status not in ("", "SKIPPED")
+
+
+@api_v1.route("/tests/<path:test_id>/reports/arches")
+def test_report_arches(test_id):
+    """Host arches (report.host_arch) with reports: [{arch, report_id, status, host, when}], newest per arch. ?slot=A|B|... filters.
+    `latest` = slot's newest report on any arch (null: none); `slots` = {slot ("plain" for none): newest report_id}. Reports without arch not listed.
+    """
+    if not _meta(test_id):
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    modname = _resolve(test_id) or test_id
+    want, e = _want_slot(modname)
+    if e:
+        return e
+    slots = buildhelper.report_slots(modname)
+    hosts = db.get_report_hosts_by_test_id(modname)
+    seen, out, by_slot, latest = set(), [], {}, None
+    for r in db.get_reports_by_test_id(modname):
+        rid = r["report_id"]
+        slot, h = slots.get(rid) or "plain", hosts.get(rid) or {}
+        by_slot.setdefault(slot, rid)
+        if want and slot != want:
+            continue
+        row = {"arch": h.get("host_arch"), "report_id": rid, "status": h.get("status"),
+               "host": h.get("host"), "when": _report_when(r["filepath"])}
+        if latest is None:
+            latest = row
+        if row["arch"] and row["arch"] not in seen:
+            seen.add(row["arch"])
+            out.append(row)
+    return ok({"id": test_id, "slot": want or None, "arches": out, "latest": latest,
+               "slots": by_slot}, links=_test_links(test_id))
+
+
+@api_v1.route("/tests/<path:test_id>/reports/latest/steps")
+def test_latest_report_steps(test_id):
+    """Per-step verdicts of the LATEST report: {step (1-based report numbering): status, duration, output (capped)}.
+    ?slot=A|B (Run/Build A|B) | plain; ?arch=<...>; combinable.
+    """
+    if not _meta(test_id):
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    report_id, report, info, e = _latest_report(test_id)
+    if e:
+        return e
+    steps = {}
+    for res in report["results"]:
+        text = res.get("output") or res.get("stdout") or ""
+        steps[res["index"]] = {"status": (res.get("status") or "").upper(),
+                               "duration": res.get("duration"),
+                               "name": res.get("name"),
+                               "output": text[:6000]}
+    by_uid, by_pos = _report_plan_maps(_report_executed(report))
+    return ok({"id": test_id, **info, "steps": steps, "by_uid": by_uid, "by_pos": by_pos},
+              links=_test_links(test_id))
+
+
+@api_v1.route("/tests/<path:test_id>/reports/recent")
+def test_recent_reports(test_id):
+    """Newest reports of the test (?limit= default 30): [{report_id, slot, arch, host, status, when}]; ?slot= ?arch= as /reports/latest/steps."""
+    if not _meta(test_id):
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    modname = _resolve(test_id) or test_id
+    want, e = _want_slot(modname)
+    if e:
+        return e
+    want_arch = (request.args.get("arch") or "").strip().upper()
+    limit = max(1, min(request.args.get("limit", 30, type=int), 200))
+    slots = buildhelper.report_slots(modname)
+    hosts = db.get_report_hosts_by_test_id(modname)
+    out = []
+    for r in db.get_reports_by_test_id(modname):
+        rid = r["report_id"]
+        slot, h = slots.get(rid), hosts.get(rid) or {}
+        if want and (slot or "plain") != want:
+            continue
+        if want_arch and (h.get("host_arch") or "").upper() != want_arch:
+            continue
+        out.append({"report_id": rid, "slot": slot, "arch": h.get("host_arch"),
+                    "host": h.get("host"), "status": h.get("status"),
+                    "when": _report_when(r["filepath"])})
+        if len(out) >= limit:
+            break
+    return ok({"id": test_id, "reports": out}, links=_test_links(test_id))
+
+
+@api_v1.route("/tests/<path:test_id>/reports/latest/screenshot")
+def test_latest_report_screenshot(test_id):
+    """Screen the LATEST report saw at ?step=N (1-based); falls back to the nearest earlier screenshot step (exact=false). ?instance= picks an emulator; ?slot= as /reports/latest/steps.
+    Returns a url under /reports/; 404 'no_screenshot' if none.
+    """
+    import re
+    if not _meta(test_id):
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    step = request.args.get("step", type=int)
+    if not step or step < 1:
+        return err("bad_request", "need ?step=<1-based step number>", 400)
+    want_inst = request.args.get("instance")
+    report_id, report, info, e = _latest_report(test_id)
+    if e:
+        return e
+    run_dir = os.path.dirname(report["path"])
+    shots = {}
+    for res in report["results"]:
+        files = []
+        for f in res["screenshots"]:
+            m = re.match(r"screenshot-([^-]+)-\d+(?:-\d+)?\.(png|gif)$", f)
+            if m and (not want_inst or m.group(1) == want_inst):
+                files.append((m.group(2) != "png", m.group(1), f))
+        if files:
+            shots[res["index"]] = sorted(files)
+    status = next(((res.get("status") or "").upper() for res in report["results"]
+                   if res["index"] == step), "")
+    if not _ran(status) and step not in shots:
+        # step never ran in this report: say so; ?uid= names the newest report where it ran
+        ran_in = _newest_report_where_ran(_resolve(test_id) or test_id,
+                                          request.args.get("uid"), report_id)
+        return jsonify({"error": {
+            "code": "not_run", "ran_in": ran_in,
+            "message": f"step {step} did not run in report #{report_id}"
+                       + (f" ({status})" if status else " (not reached)")}}), 404
+    hit = max((i for i in shots if i <= step), default=None)
+    if hit is None:
+        return err("no_screenshot", f"latest report ({run_dir}) has no screenshot at or before step {step}", 404)
+    _, inst, fname = shots[hit][0]
+    return ok({"id": test_id, **info,
+               "step": step, "step_status": status, "shot_step": hit, "exact": hit == step,
+               "instance": inst, "url": f"/reports/{run_dir}/{fname}",
+               "steps_with_shots": sorted(shots)},
+              links=_test_links(test_id))
+
+
+def _newest_report_where_ran(modname, uid, before_id, scan=40):
+    """{report_id, step, status, when} of the newest report (not `before_id`, same ?slot=/?arch=) whose run executed plan step `uid`, or None; scans the newest `scan` reports."""
+    if not uid:
+        return None
+    want = (request.args.get("slot") or "").strip()
+    want = want.lower() if want.lower() == "plain" else want.upper()
+    want_arch = (request.args.get("arch") or "").strip().upper()
+    slots = buildhelper.report_slots(modname)
+    hosts = db.get_report_hosts_by_test_id(modname)
+    for r in db.get_reports_by_test_id(modname)[:scan]:
+        rid = r["report_id"]
+        if rid == before_id:
+            continue
+        slot, h = slots.get(rid), hosts.get(rid) or {}
+        if want and (slot or "plain") != want:
+            continue
+        if want_arch and (h.get("host_arch") or "").upper() != want_arch:
+            continue
+        rep = db.get_report_json(rid)
+        if not rep:
+            continue
+        by_uid, _ = _report_plan_maps(_report_executed(rep))
+        o = _uid_ordinal(by_uid, uid)
+        st = next(((x.get("status") or "").upper() for x in rep["results"] if x["index"] == o), "")
+        if o and _ran(st):
+            return {"report_id": rid, "step": o, "status": st, "when": _report_when(r["filepath"])}
+    return None
+
+
+@api_v1.route("/tests/<path:test_id>/ab")
+def test_ab(test_id):
+    """A/B setup for the testbuilder toggle.
+    kind: "variant" (consumes a tracked build lane: Run A / Run B, POST /runs "build") | "build_tool" (Build A / Build B) | null (no A/B).
+    slots: {"A": {"ok", "error"?, "builds": [build brief per lane]}, "B": ...} (container build_slots in order; resolved on THIS host; ok false with reason if POST /runs would refuse).
+    """
+    modname = _resolve(test_id)
+    if not modname:
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    container, meta = _container_of(modname)
+    kind, lanes, slots = None, [], {}
+    if meta.get("is_tool"):
+        if meta.get("build_tool"):
+            kind = "build_tool"
+            inputs = buildhelper.get_build_inputs(container)
+            slots = {s: {"ok": True, "builds": [], "input": inputs.get(s) or {}}
+                     for s in buildhelper.container_slots(container)}
+    else:
+        cfg, full_path = _variant_config(modname, meta)
+        lanes = buildhelper.variant_lanes(container, cfg or {}, full_path)
+        if lanes:
+            kind = "variant"
+            state = buildhelper.lane_state(container)
+
+            def brief(bid):
+                b = buildhelper.get_build(bid) or {}
+                key = b.get("output_key")
+                return {"id": bid, "num": b.get("num"), "ref": b.get("ref"), "lane": buildhelper.lane_label(key), "output_key": key,
+                        "label": b.get("label"), "source": b.get("source"),
+                        "platform": b.get("platform"), "filename": b.get("filename"),
+                        "git_branch": b.get("git_branch"), "git_sha": b.get("git_sha"),
+                        "git_dirty": bool(b.get("git_dirty")), "git_subject": b.get("git_subject"),
+                        "created_at": b.get("created_at"),
+                        "pinned": bool(state.get(key, {}).get(slot, {}).get("pinned"))}
+            for slot in buildhelper.container_slots(container):
+                if not any((lane.get(slot) or {}).get("build") for lane in state.values()):
+                    slots[slot] = {"ok": False, "builds": [],
+                                   "error": f"nothing pinned/registered in slot {slot} (container page)"}
+                    continue
+                try:
+                    o = _build_override_for(modname, slot=slot)
+                    slots[slot] = {"ok": True, "builds": [brief(b) for b in o["builds"].values()]}
+                except buildhelper.BuildError as e:
+                    slots[slot] = {"ok": False, "error": str(e), "builds": []}
+    return ok({"id": test_id, "module": modname, "container": container, "kind": kind,
+               "platform": buildhelper.host_platform(),
+               "lanes": {k: buildhelper.lane_label(k) for k in lanes}, "slots": slots},
+              links={**_test_links(test_id),
+                     "container_ab": f"/api/v1/containers/{container}/ab"})
+
+
 @api_v1.route("/tests", methods=["POST"])
 def clone_test():
-    """clone an existing test into a new one. options are parent (new subdir, new testname) 
-    or new variant (same parent dir, same parent name, but different built-type button label)
-    """
+    """Clone a test: new parent (new subdir, new testname) or new variant (same parent dir and name, different button label)."""
     import importlib
 
     body       = request.get_json(silent=True) or {}
@@ -788,12 +1264,6 @@ def clone_test():
     return ok(data, links=links, status=201)
 
 
-
-
-
-
-# test runs , routes
-
 @api_v1.route("/runs", methods=["GET", "POST"])
 def runs():
     if request.method == "GET":
@@ -803,17 +1273,89 @@ def runs():
         }, links={"reports": "/api/v1/reports"})
 
     body    = request.get_json(silent=True) or {}
+    if body.get("cells") is not None:
+        return _post_runs_cells(body)
+    return _post_run(body)
+
+
+def _cell_ids(test_id, sel):
+    """Cell ids a POST /runs "cells" selects: "all", a list of ids, or a filter {"tags_all"/"tags_any"/"where"} over a vm_matrix test's VM configs."""
+    full_path = _full_path(test_id)
+    cfg = _raw_config(test_id) or {}
+    all_cells = [c for c, _ in cascade.cells(cfg, cascade.parent_for(full_path),
+                                              os.path.dirname(full_path))]
+    if not all_cells:
+        raise ValueError("this testlist has no cells (no cascade, no vm_matrix)")
+    if sel == "all":
+        return all_cells
+    if isinstance(sel, list):
+        bad = [c for c in sel if c not in all_cells]
+        if bad:
+            raise ValueError(f"not cells of this testlist: {', '.join(map(str, bad))} "
+                             f"(cells: {', '.join(all_cells)})")
+        return [str(c) for c in sel]
+    if isinstance(sel, dict) and cascade.is_vm_matrix(cfg):
+        entries, _ = vmconfig.scan(os.path.dirname(full_path))
+        return [c for c in all_cells
+                if vmconfig.matches(entries[vmconfig.split_cell(c)[0]], sel.get("where"), sel.get("tags_all"),
+                                    sel.get("tags_any"), sel.get("exclude"))]
+    raise ValueError('"cells" is "all", a list of cell ids, or (vm_matrix) a '
+                     '{"tags_all", "tags_any", "where", "exclude"} filter')
+
+
+def _post_runs_cells(body):
+    """POST /runs with "cells": one queued run per cell, same options each."""
+    test_id = body.get("test")
+    if not test_id or not _meta(test_id):
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    if body.get("cell") is not None:
+        return err("bad_request", "give 'cell' or 'cells', not both", 400)
+    try:
+        ids = _cell_ids(test_id, body["cells"])
+    except (cascade.CascadeError, apphelpers.ParentError, ValueError) as e:
+        return err("bad_request", f"cells: {e}", 400)
+    if not ids:
+        return err("bad_request", "cells: the filter selects no cells", 400)
+    queued, failed = [], []
+    for cell in ids:
+        resp, status = _post_run({**{k: v for k, v in body.items() if k != "cells"}, "cell": cell})
+        payload = resp.get_json() or {}
+        if status < 300:
+            queued.append({"cell": cell, **(payload.get("data") or {})})
+        else:
+            failed.append({"cell": cell, "status": status, "error": payload.get("error")})
+    return ok({"test": test_id, "cells": ids, "queued": queued, "failed": failed},
+              status=202 if queued else 400)
+
+
+def _vm_default_slot(container):
+    """Slot a VM config boots when none is named: the container's first slot if it does A/B, else None."""
+    _, cdir = _container_dir(container)
+    try:
+        parent = (apphelpers.load_parent(cdir) if cdir else None) or {}
+    except apphelpers.ParentError:
+        return None
+    slots = list(buildhelper.container_slots(container))
+    return slots[0] if parent.get("ab_testing") and slots else None
+
+
+def _post_run(body):
     test_id = body.get("test")
     if not test_id:
         return err("bad_request", "POST body must contain 'test' (a test id)", 400)
     if not _meta(test_id):
         return err("not_found", f"Unknown test: {test_id}", 404)
 
-    # convert dopath to module slug name
     modname = _resolve(test_id)
 
-    # Interactive-run knobs; all optional, CONFIG supplies the defaults
-    # (on_fault, suspend_timeout, suspend_timeout_action) -- see runsession.
+    meta0 = _meta(modname) or {}
+    if (body.get("build") is None and body.get("build_id") is None
+            and (meta0.get("vm_config") or meta0.get("vm_matrix"))):
+        slot = _vm_default_slot(_container_of(modname)[0])
+        if slot:
+            body = {**body, "build": slot}
+
+    # optional knobs: on_fault, suspend_timeout, suspend_timeout_action (defaults from CONFIG)
     options = {}
     for key, allowed in (("source", ("lkg", "draft")),
                          ("mode", runsession.MODES),
@@ -831,14 +1373,44 @@ def runs():
             return err("bad_request", "'suspend_timeout' is minutes (0 = never)", 400)
     if options.get("source") == "draft" and not drafthelper.load(_full_path_reloading(test_id) or ""):
         return err("not_found", f"{test_id} has no draft to run", 404)
+    # "cell": run one cell of the testlist cascade (cascade.py)
+    if body.get("cell") is not None:
+        try:
+            cfg = _raw_config(test_id)
+            cascade.apply(cfg or {}, cascade.parent_for(_full_path(test_id)), str(body["cell"]),
+                          container_dir=os.path.dirname(_full_path(test_id)))
+        except (cascade.CascadeError, apphelpers.ParentError, ValueError) as e:
+            return err("bad_request", f"cell: {e}", 400)
+        options["cell"] = str(body["cell"])
 
-    # A/B: "build": "A"|"B" runs against the container's selected build for
-    # that slot, "build_id" against a specific registered build. Resolved
-    # now, so a refusal is a 400 here rather than a run that dies at step 0.
-    # A build_tool runs the OTHER direction: "Build A"/"Build B" merges slot
-    # A/B's own input overrides onto its CONFIG and, once it passes, drops
-    # the result straight into that slot -- it doesn't consume an existing
-    # build, so build_id has no meaning for it.
+    # "host": name pins | none/"any": manager plans | "manager": lease holder | "avoid-manager": any non-manager worker (default for tools)
+    target = str(body.get("host") or "").strip()
+    avoid_manager = target.lower() in ("avoid-manager", "avoid_manager")
+    manager_only = target.lower() in ("manager", "manager-only", "manager_only")
+    if avoid_manager or target.lower() in ("any", "*"):
+        target = ""
+    elif manager_only:
+        target = clusterhelper.manager_host() or clusterhelper.me()
+    try:
+        archs = [hostflags.normalize_arch(body["arch"])] if body.get("arch") else None
+    except ValueError as e:
+        return err("bad_request", str(e), 400)
+    flag = hostflags.required_flag(modname)
+    runs_here = hostflags.is_worker() and not (flag and flag not in hostflags.host_flags())
+    meta_ = _meta(modname) or {}
+    if (not target and "any" != str(body.get("host") or "").strip().lower()
+            and (meta_.get("is_tool") or meta_.get("avoid_manager"))):
+        avoid_manager = True
+    # watched testlist with no host: manager
+    if not str(body.get("host") or "").strip() and meta_.get("watched"):
+        manager_only = True
+        target = clusterhelper.manager_host() or clusterhelper.me()
+    if archs or not (clusterhelper.manager_host() is None and runs_here
+            and target in ("", clusterhelper.me()) and not runhelper.is_busy()):
+        return _dispatch_run(modname, flag, target, body, options, avoid_manager, manager_only,
+                             archs)
+
+    # "build": "A"|"B" = container's selected build for the slot; "build_id" = registered build; build_tool "Build A"/"Build B" ignores build_id
     if body.get("build") is not None or body.get("build_id") is not None:
         meta = _meta(modname) or {}
         if meta.get("is_tool"):
@@ -848,9 +1420,10 @@ def runs():
             if body.get("build_id") is not None:
                 return err("bad_request", "build_id doesn't apply to a build_tool run", 400)
             slot = (body.get("build") or "").strip().upper()
-            if slot not in buildhelper.SLOTS:
+            allowed = buildhelper.container_slots(_container_of(modname)[0])
+            if slot not in allowed:
                 return err("bad_request",
-                           f"'build' must be one of {', '.join(buildhelper.SLOTS)}", 400)
+                           f"'build' must be one of {', '.join(allowed)}", 400)
             options["build_input_slot"] = slot
         else:
             try:
@@ -863,23 +1436,315 @@ def runs():
         run_id = runhelper.launch_run(modname, options)
     except runhelper.RunBusyError as e:
         return err("run_in_progress", str(e), 409)
+    except runhelper.HostArchError as e:
+        return err("host_arch_unsupported", str(e), 409)
 
     return ok(
         {"run_id": run_id, "status": "running",
-         "test": _slug(modname), "module": modname},
+         "test": _slug(modname), "module": modname,
+         "host": clusterhelper.me(), "me": clusterhelper.me(), "manager": None},
         links={"self": f"/api/v1/runs/{run_id}",
                "test": f"/api/v1/tests/{_slug(modname)}"},
         status=202,
     )
 
 
+def _dispatch_run(modname, flag, target, body, options, avoid_manager=False,
+                  manager_only=False, archs=None):
+    """POST /runs through the queue manager (clusterhelper.dispatch); stays interactive on its host; run options travel with it."""
+    container, meta = _container_of(modname)
+    run_options = {**options, "interactive": True}
+    slot, resolve, platform = None, None, None
+    if body.get("build") is not None or body.get("build_id") is not None:
+        if meta.get("is_tool"):
+            if not meta.get("build_tool"):
+                return err("bad_request",
+                           "this tool has no configurable input; it isn't A/B built", 400)
+            if body.get("build_id") is not None:
+                return err("bad_request", "build_id doesn't apply to a build_tool run", 400)
+            tslot = (body.get("build") or "").strip().upper()
+            allowed = buildhelper.container_slots(_container_of(modname)[0])
+            if tslot not in allowed:
+                return err("bad_request",
+                           f"'build' must be one of {', '.join(allowed)}", 400)
+            run_options["build_input_slot"] = tslot
+        elif body.get("build_id") is not None:
+            try:
+                build = buildhelper.get_build_ref(container, body["build_id"]) or {}
+                platform = build.get("platform")
+                run_options["build_override"] = _build_override_for(
+                    modname, build_id=body["build_id"], platform=platform, local=False)
+            except (buildhelper.BuildError, ValueError, TypeError) as e:
+                return err("bad_request", str(e), 400)
+        else:
+            slot = str(body.get("build")).strip().upper()
+
+            def resolve(m, s, platform):
+                try:
+                    return _build_override_for(m, slot=s, platform=platform, local=False), None
+                except buildhelper.BuildError as e:
+                    return None, f"{platform}: {e}"
+    label = (_slug(modname) + (f" [{slot}]" if slot else "")
+             + (f" [{options['cell']}]" if options.get("cell") else ""))
+    try:
+        batch_id, host = clusterhelper.dispatch(
+            container, modname, label, flag or None, slot=slot, resolve=resolve,
+            host=target or None, run_options=run_options, platform=platform,
+            avoid_manager=avoid_manager, manager_only=manager_only, archs=archs)
+    except ValueError as e:
+        why = (f"needs a {flag} host; this host ({clusterhelper.me()}) provides "
+               f"{', '.join(hostflags.host_flags()) or 'no flags'}. "
+               if flag and flag not in hostflags.host_flags() else
+               f"this host ({clusterhelper.me()}) is manager-only. " if not hostflags.is_worker() else "")
+        return err("host_arch_unsupported", f"{why}Not queued: {e}", 409)
+    return ok(
+        # run_id: queued handle; GET /runs/<it> follows to the real run
+        {"dispatched": True, "batch_id": batch_id, "run_id": batch_id,
+         "host": host, "status": "queued",
+         "test": _slug(modname), "module": modname, "container": container,
+         "me": clusterhelper.me(), "manager": clusterhelper.manager_host()},
+        links={"activity": "/api/v1/cluster/activity",
+               "cancel": f"/api/v1/containers/{container}/dist-runs/{batch_id}/cancel"},
+        status=202,
+    )
+
+
+# ---- distributed test groups -- see helpers/grouphelper.py and /testsrc/distributed_test_groups.md
+
+def _group_rpc(op, **kw):
+    """Run a group operation on the manager (in-process or over HTTP) as an API response."""
+    try:
+        return ok(grouphelper.call(op, **kw))
+    except KeyError as e:
+        return err("not_found", str(e.args[0]), 404)
+    except ValueError as e:
+        return err("bad_request", str(e), 400)
+    except OSError as e:
+        return err("manager_unreachable", str(e), 503)
+
+
+@api_v1.route("/groups/_rpc", methods=["POST"])
+def groups_rpc():
+    """Manager only: {"op", "args"} from a member step or a non-manager API host (grouphelper.call)."""
+    if not clusterhub.HUB.active:
+        return err("not_manager", "this host does not hold the manager lease", 409)
+    body = request.get_json(silent=True) or {}
+    if body.get("op") not in grouphelper.OPS or not isinstance(body.get("args") or {}, dict):
+        return err("bad_request", "unknown op", 400)
+    try:
+        return ok(grouphelper.OPS[body["op"]](**(body.get("args") or {})))
+    except KeyError as e:
+        return err("not_found", str(e.args[0]), 404)
+    except (ValueError, TypeError) as e:
+        return err("bad_request", str(e), 400)
+
+
+@api_v1.route("/groups", methods=["GET", "POST"])
+def groups_collection():
+    """GET ?container=&limit=: recent groups. POST {test, members?, size?, host_flag?, hosts?, <timeouts>}: queue one group of the testlist's CONFIG["group"]."""
+    if request.method == "GET":
+        return _group_rpc("list", container=request.args.get("container"),
+                          limit=int(request.args.get("limit", 20)))
+    _ensure_registry()
+    body = request.get_json(silent=True) or {}
+    if not body.get("test"):
+        return err("bad_request", "POST body must contain 'test' (a test id)", 400)
+    modname = _resolve(body["test"])
+    if not modname or not _meta(modname):
+        return err("not_found", f"Unknown test: {body['test']}", 404)
+    cfg = _raw_config(body["test"]) or {}
+    spec = cfg.get("group") or {}
+    if not isinstance(spec, dict):
+        return err("bad_request", 'CONFIG["group"] must be an object', 400)
+    try:
+        members = grouphelper.parse_members(spec, body)
+        timeouts = grouphelper.timeouts_of(spec, body)
+        flag = hostflags.normalize(body.get("host_flag") or spec.get("host_flag") or cfg.get("host_flag"))
+        hosts = body.get("hosts") or spec.get("hosts") or None
+        if hosts is not None and not (isinstance(hosts, list) and all(isinstance(h, str) for h in hosts)):
+            raise ValueError('"hosts" is a list of host names')
+        for m in members:
+            if m["cell"] or m["set"]:
+                cfg_m, _ = cascade.apply(cfg, cascade.parent_for(_full_path(body["test"])), m["cell"],
+                                         container_dir=os.path.dirname(_full_path(body["test"])))
+                grouphelper.apply_member(cfg_m, {"id": "x", "member": m["name"], "index": 0,
+                                                 "names": [m["name"]], "set": m["set"]})
+        container = _container_of(modname)[0]
+        gid, planned = grouphelper.submit(container, modname, _slug(modname), members, flag, timeouts, hosts)
+    except (ValueError, cascade.CascadeError, apphelpers.ParentError) as e:
+        return err("bad_request", str(e), 400)
+    clusterhelper._wake.set()
+    return ok({"group_id": gid, "batch_id": gid, "status": "queued", "planned_hosts": planned,
+               "timeouts": timeouts, "test": _slug(modname), "container": container,
+               "manager": clusterhelper.manager_host()},
+              links={"self": f"/api/v1/groups/{gid}", "cancel": f"/api/v1/groups/{gid}/cancel",
+                     "report": f"/api/v1/batches/{gid}"}, status=202)
+
+
+@api_v1.route("/groups/<gid>")
+def group_status(gid):
+    """Phase (queued|setup|go|done|aborted), members (host, state, status, run_id), barriers with who arrived and what they published, abort reason, merged results."""
+    return _group_rpc("status", gid=gid)
+
+
+@api_v1.route("/groups/<gid>/results")
+def group_results(gid):
+    """Merged outcome: {outcome pass|fail|None while running, results: [{member, host, status, run_id, error, report}]}."""
+    try:
+        g = grouphelper.call("status", gid=gid)
+    except KeyError as e:
+        return err("not_found", str(e.args[0]), 404)
+    except OSError as e:
+        return err("manager_unreachable", str(e), 503)
+    return ok({"group_id": gid, "phase": g["phase"], "outcome": g["outcome"], "abort": g["abort"],
+               "results": g["results"]})
+
+
+@api_v1.route("/groups/<gid>/cancel", methods=["POST"])
+def group_cancel(gid):
+    """Abort the group now: waiting members fail at their wait step (teardown runs), running ones are stopped at once. {"reason"?}."""
+    body = request.get_json(silent=True) or {}
+    clusterhelper._wake.set()
+    return _group_rpc("abort", gid=gid, reason=str(body.get("reason") or "cancelled via API"),
+                      by="api", stop_now=True)
+
+
+@api_v1.route("/groups/<gid>/members/<member>/ready", methods=["POST"])
+def group_member_ready(gid, member):
+    """Member reports ready ({"data"?: published to peers}) = arrive at barrier "ready"; non-blocking. Used by test_group_ready."""
+    body = request.get_json(silent=True) or {}
+    return _group_rpc("arrive", gid=gid, member=member, barrier=grouphelper.READY, ok=True,
+                      data=body.get("data"))
+
+
+@api_v1.route("/groups/<gid>/members/<member>/fail", methods=["POST"])
+def group_member_fail(gid, member):
+    """Member reports failure ({"reason", "barrier"?}): the group aborts."""
+    body = request.get_json(silent=True) or {}
+    return _group_rpc("arrive", gid=gid, member=member, barrier=body.get("barrier") or grouphelper.READY,
+                      ok=False, error=str(body.get("reason") or ""))
+
+
+@api_v1.route("/groups/<gid>/members/<member>/barriers/<name>", methods=["GET", "POST"])
+def group_member_barrier(gid, member, name):
+    """POST {"data"?}: arrive at barrier <name>. GET ?wait=<s, max 25>: its state (waiting|released|aborted), blocking until it changes; released carries peers {member: {host, data}}. The go signal is the release of "ready"."""
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        return _group_rpc("arrive", gid=gid, member=member, barrier=name, ok=True, data=body.get("data"))
+    return _group_rpc("poll", gid=gid, member=member, barrier=name,
+                      wait=float(request.args.get("wait", 0)))
+
+
+@api_v1.route("/cluster/activity")
+def cluster_activity():
+    """What every live host is running and everything queued, cluster-wide."""
+    return ok(clusterhelper.activity())
+
+
+@api_v1.route("/cluster/hosts/<host>/control", methods=["POST"])
+def cluster_host_control(host):
+    """Pause/resume/stop the run on ANY host (queued dispatch or a run started on that host's own page).
+    Body: {"command": pause|resume|stop, "run_id": the host's live run (from /cluster/activity hosts[].live.run_id)}.
+    The host applies it within one cluster tick (~3 s); this host's own run is applied at once."""
+    body = request.get_json(silent=True) or {}
+    if not body.get("run_id"):
+        return err("bad_request", "body needs 'run_id'", 400)
+    if host not in clusterhelper.live_workers() and host != clusterhelper.me():
+        return err("not_found", f"No live host {host}", 404)
+    try:
+        applied = clusterhelper.control(host, body["run_id"], body.get("command"))
+    except ValueError as e:
+        return err("bad_request", str(e), 400)
+    except OSError as e:
+        return err("write_failed", f"{type(e).__name__}: {e}", 500)
+    return ok({"host": host, "run_id": body["run_id"], "command": body["command"],
+               "state": "applied" if host == clusterhelper.me() and applied else
+                        "dropped" if host == clusterhelper.me() else "requested"})
+
+
+@api_v1.route("/cluster/stop-now", methods=["POST"])
+def cluster_stop_now():
+    """Stop this host's live run immediately (HTTP push from the manager / UI host; no stop file to poll).
+    Body: {"key": batch__idx of a queued item} or {"run_id": any live run}. stopped=false: nothing here matched."""
+    body = request.get_json(silent=True) or {}
+    if not (body.get("key") or body.get("run_id")):
+        return err("bad_request", "body needs 'key' or 'run_id'", 400)
+    return ok({"stopped": bool(clusterhelper.stop_now(body.get("run_id"), body.get("key")))})
+
+
+@api_v1.route("/cluster/errors")
+def cluster_errors():
+    """Dispatch/queue error log (errorlog.py), all hosts, newest first.
+    ?since=<epoch s> &host= &test=<substring> &level=error|warn &phase= &batch= &limit= (default 100, max 2000) &acked=0|1 &cleared=1.
+    stale_hosts: live hosts not running the manager's app code.
+    """
+    a = request.args
+    try:
+        since = float(a["since"]) if a.get("since") else None
+        limit = max(1, min(int(a.get("limit") or 100), 2000))
+    except ValueError:
+        return err("bad_request", "since must be epoch seconds and limit an integer", 400)
+    acked = {"0": False, "1": True}.get(a.get("acked") or "")
+    entries = errorlog.read(since=since, host=a.get("host") or None, test=a.get("test") or None,
+                            level=a.get("level") or None, phase=a.get("phase") or None,
+                            batch_id=a.get("batch") or None, limit=limit,
+                            acked=acked, cleared=a.get("cleared") == "1")
+    act = clusterhelper.activity()
+    return ok({"entries": entries, "count": len(entries),
+               "cleared_before": errorlog.ack_state()[1] or None, "me": act["me"],
+               "manager": act["manager"], "code_fp": act["code_fp"],
+               "disk_code_fp": act["disk_code_fp"],
+               "stale_hosts": [{"host": h["host"], "code_fp": h["code_fp"]}
+                               for h in act["hosts"] if h["stale_code"]]},
+              links={"self": "/api/v1/cluster/errors", "page": "/cluster/errors"})
+
+
+@api_v1.route("/cluster/queuelogs")
+def cluster_queuelogs():
+    """Dispatch log (queuelog.py): one record per queued run in a final state, all hosts, newest queued first
+    (queued_from, client_ip, queue_wait_s, worker_s, finished_at, report_landed_at).
+    ?since=<epoch s> &host=<worker> &queued_from= &client_ip= &test=<substring> &status=pass,fail,... &batch= &limit= (default 100, max 2000).
+    """
+    a = request.args
+    try:
+        since = float(a["since"]) if a.get("since") else None
+        limit = max(1, min(int(a.get("limit") or 100), 2000))
+    except ValueError:
+        return err("bad_request", "since must be epoch seconds and limit an integer", 400)
+    entries = queuelog.read(since=since, host=a.get("host") or None, test=a.get("test") or None,
+                            status=a.get("status") or None, batch_id=a.get("batch") or None,
+                            client_ip=a.get("client_ip") or None,
+                            queued_from=a.get("queued_from") or None, limit=limit)
+    return ok({"entries": entries, "count": len(entries), "me": clusterhelper.me(),
+               "manager": clusterhelper.manager_host()},
+              links={"self": "/api/v1/cluster/queuelogs"})
+
+
+@api_v1.route("/cluster/errors/ack", methods=["POST"])
+def cluster_errors_ack():
+    """{"ids": [entry id, ...], "acked": true|false}: (un)acknowledge error log entries, cluster-wide."""
+    body = request.get_json(silent=True) or {}
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not ids:
+        return err("bad_request", "ids must be a non-empty list of entry ids", 400)
+    n = errorlog.acknowledge(ids, acked=body.get("acked", True) is not False)
+    return ok({"updated": n})
+
+
+@api_v1.route("/cluster/errors/clear", methods=["POST"])
+def cluster_errors_clear():
+    """{"before": <epoch s>} (default now): hide entries up to then; ?cleared=1 still shows them."""
+    body = request.get_json(silent=True) or {}
+    try:
+        before = errorlog.clear(body.get("before"))
+    except (TypeError, ValueError):
+        return err("bad_request", "before must be epoch seconds", 400)
+    return ok({"cleared_before": before})
+
+
 @api_v1.route("/runs/current")
 def runs_current():
-    # live_results mirrors test_runner.run_tests' own `results` list, written
-    # in step order as the active run completes each step -- populate_sqlite()
-    # (and so /api/v1/tests/<id>/matrix's report-backed status) only lands
-    # once, at the very end of the run, so this is the only per-step PASS/
-    # FAIL/SKIPPED signal available while a run is still in flight.
+    # live_results: test_runner.run_tests results, appended per step
     live_results = [
         {"index": i, "name": r[0], "status": r[1], "duration": r[5]}
         for i, r in enumerate(progress_state.live_results, start=1)
@@ -895,6 +1760,7 @@ def runs_current():
         "batch":        batch_registry.current(),
         "live_results": live_results,
         "session":      _session_brief(runsession.sessions.current()),
+        "host":         clusterhelper.me(),
     })
 
 
@@ -908,6 +1774,9 @@ def stop_current_run():
 def run_status(run_id):
     row = run_registry.get(run_id)
     if not row:
+        queued = _queued_run_status(run_id)
+        if queued:
+            return queued
         return err("not_found", f"Unknown run: {run_id}", 404)
 
     links = {"self": f"/api/v1/runs/{run_id}",
@@ -925,7 +1794,43 @@ def run_status(run_id):
     return ok(row, links=links)
 
 
-# interactive run sessions
+def _queued_run_status(batch_id):
+    """GET /runs/<id> for a queued run's handle (its one-item batch id): "running" while queued/running, then "done"/"error"; the real run row once started here, else batch state and report once merged."""
+    b = clusterhelper.get_batch(batch_id)
+    waiting = b is None
+    if waiting:
+        b = clusterhelper.get_request(batch_id)
+    if not b or len(b.get("items") or []) != 1:
+        return None
+    item = b["items"][0]
+    state = "waiting" if waiting else item.get("state")
+    real = item.get("run_id")
+    links = {"self": f"/api/v1/runs/{batch_id}", "batch": f"/api/v1/batches/{batch_id}"}
+    if real and run_registry.get(real):
+        resp = run_status(real)
+        data = resp[0].get_json() if isinstance(resp, tuple) else resp.get_json()
+        row = dict(data.get("data") or {})
+        links.update(data.get("links") or {})
+        if row.get("status") != "running" and not row.get("report_id"):
+            merged = resultstore.report_for_run(real)
+            if merged:
+                row["report_id"], row["report_path"] = merged
+                links["report"] = f"/api/v1/reports/{merged[0]}"
+    else:
+        row = {"run_id": real, "test_id": item.get("test_id")}
+        if state in clusterhelper.FINAL:
+            row["status"] = "done" if state == "pass" else "error"
+            row["error"] = item.get("error") or (None if state in ("pass", "fail") else state)
+            merged = resultstore.report_for_run(real) if real else None
+            if merged:
+                row["report_id"], row["report_path"] = merged
+                links["report"] = f"/api/v1/reports/{merged[0]}"
+        else:
+            row["status"] = "running"
+    row.update(queued_run=batch_id, queue_state=state, host=item.get("host"),
+               manager=clusterhelper.manager_host())
+    return ok(row, links=links)
+
 
 def _session_brief(session):
     if session is None:
@@ -934,7 +1839,6 @@ def _session_brief(session):
     brief = {k: snap[k] for k in ("run_id", "module", "state", "reason", "mode",
                                    "on_fault", "cursor", "suspend_seconds_left",
                                    "allowed_commands", "follows_draft")}
-    # numbered the way the report numbers it (execution order)
     brief["next_ordinal"] = len(snap["executed"]) + 1
     brief["next_title"] = (snap["next"] or {}).get("title")
     brief["total"] = len(snap["executed"]) + len(snap["pending"])
@@ -956,8 +1860,7 @@ def _session_links(run_id):
 
 @api_v1.route("/runs/<run_id>/session")
 def run_session(run_id):
-    """Full state of an interactive run: what ran, what is pending (with
-    stable uids), why it is suspended, what may be done next."""
+    """Interactive run state: what ran, what is pending (stable uids), why suspended, what may be done next."""
     session = _session_for(run_id)
     if session is None:
         return err("not_found", f"No session for run: {run_id}", 404)
@@ -966,10 +1869,11 @@ def run_session(run_id):
 
 @api_v1.route("/runs/<run_id>/control", methods=["POST"])
 def run_control(run_id):
-    """Body: {"command": step|resume|pause|run_to|retry|stop|abandon|
-    continue_in_memory|set_timeout, ...args}. run_to takes "uid" or "pos";
-    set_timeout takes "minutes" (0 = never) and optional "action"
-    (stop|abandon). Returns the session snapshot after the command is queued.
+    """Body: {"command": step|resume|pause|run_to|retry|stop|abandon|continue_in_memory|set_timeout|goto_snap|seek|timeline|snapshots, ...args}
+    step/resume/run_to/retry may answer 409 "timeline_choice": re-send with "timeline": reform|fork, optional "sync_guest": true. timeline takes "mode": reform|fork|view|live.
+    run_to, seek: "uid" or "pos". set_timeout: "minutes" (0 = never), optional "action" (stop|abandon).
+    goto_snap: "snap" (timeline id), optional "steps" (default true; false = guest only), "land" (auto|on|after).
+    snapshots: "enabled" and/or "every_step" (bools). Returns the session snapshot after the command is queued.
     """
     session = _session_for(run_id)
     if session is None:
@@ -979,14 +1883,12 @@ def run_control(run_id):
     if not command:
         return err("bad_request", "body must contain 'command'", 400)
     if command == "stop" and session is runsession.sessions.current():
-        # The real stop, same as /runs/current/stop: flag the session AND
-        # kill the run's processes, so a step blocked in a long wait (a 70s
-        # OCR poll) ends now instead of the stop queueing behind it. The
-        # session then skips what's left and runs the teardown steps.
         runhelper.request_stop()
         return ok(session.snapshot(), links=_session_links(session.run_id))
     try:
         snap = session.control(command, **body)
+    except runsession.TimelineChoiceNeeded as e:
+        return err("timeline_choice", str(e), 409)
     except runsession.SessionError as e:
         return err("bad_state", str(e), 409)
     return ok(snap, links=_session_links(session.run_id))
@@ -994,15 +1896,9 @@ def run_control(run_id):
 
 @api_v1.route("/runs/<run_id>/adhoc", methods=["POST"])
 def run_adhoc(run_id):
-    """Run ONE step now, inside a suspended run, and return its result.
-
-    Body: {"step": {action, param, title?}, "record": false}
-    This is how the live viewer's "send keys" works for every emulator: it
-    builds a real test_sendcommand and runs it through the same dispatch
-    path a testlist step takes (not a host-side stand-in).
-    record=true also inserts the step into the draft right after the last
-    executed step, and the run counts it as executed there -- so what was
-    done by hand is replayed next run, and Step does not repeat it now.
+    """Run ONE step now inside a suspended run -> its result.
+    Body: {"step": {action, param, title?}, "record": false}; runs a real test_sendcommand through the dispatch path.
+    record=true inserts the step into the draft after the last executed step and counts it as executed.
     """
     session = _session_for(run_id)
     if session is None:
@@ -1051,10 +1947,7 @@ def run_adhoc(run_id):
 # live-edit drafts (last-known-good = the .py file; draft = the working copy)
 
 def _full_path_reloading(test_id):
-    """_full_path, reloading the registry once on a miss: run_testfile()
-    leaves only the module it ran registered, without __full_path__, so the
-    first draft call after any run would otherwise 404 (same workaround
-    test_matrix uses)."""
+    """_full_path, reloading the registry once on a miss (run_testfile() leaves only the module it ran)."""
     full_path = _full_path(test_id)
     if not full_path:
         test_runner.reload_tests()
@@ -1063,10 +1956,7 @@ def _full_path_reloading(test_id):
 
 
 def _draft_context(test_id):
-    """(full_path, modname, lkg_steps, config, plan, session) for draft routes.
-
-    While a run of this test is live, edits map through the config and plan
-    that run STARTED with, and are checked against what it has frozen."""
+    """(full_path, modname, lkg_steps, config, plan, session) for draft routes; during a live run, edits map through the config/plan it started with and are checked against its frozen region."""
     full_path = _full_path_reloading(test_id)
     if not full_path:
         return None
@@ -1109,10 +1999,7 @@ def _draft_err(e):
 
 @api_v1.route("/tests/<path:test_id>/draft", methods=["GET", "PUT", "DELETE"])
 def test_draft(test_id):
-    """GET: the draft (steps, expanded steps with uids, whether the LKG moved
-    under it, live-run freeze info). PUT {steps, expected_revision?, note?}:
-    save a new revision -- always saved, even if it touches frozen steps (the
-    live run ignores those and reports it). DELETE: discard the draft."""
+    """GET: draft (steps, expanded steps with uids, whether the LKG moved, live-run freeze info). PUT {steps, expected_revision?, note?}: save a new revision (frozen-step edits are saved but ignored by the live run). DELETE: discard."""
     ctx = _draft_context(test_id)
     if ctx is None:
         return err("not_found", f"No config file on disk for: {test_id}", 404)
@@ -1149,11 +2036,7 @@ def test_draft(test_id):
 
 @api_v1.route("/tests/<path:test_id>/draft/ops", methods=["POST"])
 def test_draft_ops(test_id):
-    """Edit the draft by EXPANDED-step uid -- the ids the session and the
-    matrix show. Body: {"ops": [...], "expected_revision"?, "note"?}; see
-    drafthelper.apply_ops for the op list. Creates the draft from the
-    last-known-good (or from the steps the live run started with) if none
-    exists. An op on a step the live run has frozen is refused (409)."""
+    """Edit the draft by EXPANDED-step uid. Body: {"ops": [...], "expected_revision"?, "note"?} (drafthelper.apply_ops). Creates the draft from the LKG (or the live run's starting steps) if none. Ops on frozen steps: 409."""
     ctx = _draft_context(test_id)
     if ctx is None:
         return err("not_found", f"No config file on disk for: {test_id}", 404)
@@ -1211,8 +2094,7 @@ def test_draft_revisions(test_id):
 
 @api_v1.route("/tests/<path:test_id>/draft/revert", methods=["POST"])
 def test_draft_revert(test_id):
-    """Body: {revision, expected_revision?}. Saves that revision's steps as a
-    NEW revision -- nothing in the history is lost by reverting."""
+    """Body: {revision, expected_revision?}. Saves that revision's steps as a NEW revision."""
     ctx = _draft_context(test_id)
     if ctx is None:
         return err("not_found", f"No config file on disk for: {test_id}", 404)
@@ -1235,9 +2117,7 @@ def _test_is_running(modname):
 
 @api_v1.route("/tests/<path:test_id>/draft/activate", methods=["POST"])
 def test_draft_activate(test_id):
-    """Body: {"active": true|false}. Which version a plain Run of this test
-    uses and the offline editor edits: the draft (true) or the .py (false).
-    Refused while this test is running -- the run already chose."""
+    """Body: {"active": true|false}: which version a plain Run and the offline editor use (draft true / .py false). Refused while the test is running."""
     full_path = _full_path_reloading(test_id)
     if not full_path:
         return err("not_found", f"No config file on disk for: {test_id}", 404)
@@ -1256,9 +2136,9 @@ def test_draft_activate(test_id):
 
 @api_v1.route("/tests/<path:test_id>/draft/promote", methods=["POST"])
 def test_draft_promote(test_id):
-    """Write the draft's steps into the .py file (the new last-known-good) and
-    drop the draft. Body: {expected_revision?}. Refused while a run of this
-    test is live -- the run is still reading the draft."""
+    """Write the draft's steps into the .py (new LKG) and drop the draft. Body: {expected_revision?, force?, allow_flatten?}.
+    409 "refs_dropped": draft holds a .py reference as plain steps (allow_flatten: true overrides). 409 "lkg_changed": .py edited after the fork (force: true overrides). Refused while a run is live.
+    """
     ctx = _draft_context(test_id)
     if ctx is None:
         return err("not_found", f"No config file on disk for: {test_id}", 404)
@@ -1267,7 +2147,13 @@ def test_draft_promote(test_id):
         return err("conflict", f"run {session.run_id} of this test is still live", 409)
     body = request.get_json(silent=True) or {}
     try:
-        doc = drafthelper.promote(full_path, expected_revision=body.get("expected_revision"))
+        doc = drafthelper.promote(full_path, expected_revision=body.get("expected_revision"),
+                                  lkg_steps=lkg, force=bool(body.get("force")),
+                                  allow_flatten=bool(body.get("allow_flatten")))
+    except drafthelper.DraftLkgChanged as e:
+        return err("lkg_changed", str(e), 409)
+    except drafthelper.DraftRefsDropped as e:
+        return err("refs_dropped", str(e), 409)
     except drafthelper.DraftError as e:
         return _draft_err(e)
     test_runner.reload_tests()
@@ -1277,17 +2163,9 @@ def test_draft_promote(test_id):
 
 @api_v1.route("/tests/<path:test_id>/ocr-preview", methods=["POST"])
 def test_ocr_preview(test_id):
-    """Preview an OCR step against the live instance: one pass of the step's
-    own OCR code (dispatch_functions.ocr_preview), no waiting.
-
-    Body: {"param": {...}} -- the step's params as the editor holds them,
-    {tokens} and all (unsaved edits welcome); or {"uid": U} to preview a
-    step of the live run / draft as stored. Tokens resolve against the
-    CONFIG the live run started with.
-
-    Only while no step is executing: a run of this test that is SUSPENDED,
-    or instances this test left up after its run ended. While a step runs
-    the instance belongs to it -- a concurrent screen grab would race it.
+    """One OCR pass of a step against the live instance (dispatch_functions.ocr_preview), no waiting.
+    Body: {"param": {...}} (editor params, {tokens} allowed) or {"uid": U} (live run / draft step). Tokens resolve against the live run's CONFIG.
+    Only while no step is executing: run SUSPENDED, or instances left up after the run ended.
     """
     modname = _resolve(test_id) or test_id
     body = request.get_json(silent=True) or {}
@@ -1352,9 +2230,7 @@ def test_ocr_preview(test_id):
 
 
 def _failed_container_children(children):
-    """module names whose latest run had a FAIL/ERROR status for
-    at least one of their test types 
-    """
+    """Module names whose latest run had a FAIL/ERROR for at least one test type."""
     with apphelpers.registry_lock:
         meta        = apphelpers.testfile_registry[children[0]]
         human_label = meta["id"]
@@ -1382,11 +2258,7 @@ def _failed_container_children(children):
 
 
 def _container_dir(container):
-    """(children, directory) for a container id, or (None, None) if unknown.
-
-    Every child of a container lives in the same directory -- that is what
-    makes them children -- so the first one's location is the container's.
-    """
+    """(children, directory) for a container id, or (None, None)."""
     with apphelpers.registry_lock:
         children = testid.resolve_container(container, apphelpers.testfile_registry)
         if not children:
@@ -1399,14 +2271,7 @@ def _container_dir(container):
 
 @api_v1.route("/containers/<path:container>/parent", methods=["GET", "PUT"])
 def container_parent(container):
-    """Read or edit the optional keys of a container's __testparent__.py.
-
-    Only the optional keys are writable here. name/archtype/platform are the
-    container's identity: every child repeats the name in CONFIG['parent']
-    and fails to load if it stops matching, and the pair (name, archtype)
-    IS the container id this URL and all of its status history are keyed by.
-    Renaming a container is a multi-file edit, not a form field.
-    """
+    """Read/edit the optional keys of a container's __testparent__.py. name/archtype/platform (container identity) are not writable."""
     _ensure_registry()
     children, dirpath = _container_dir(container)
     if children is None:
@@ -1428,13 +2293,64 @@ def container_parent(container):
             desc = body["description"]
             if desc is not None and not isinstance(desc, str):
                 return err("bad_request", "description must be a string", 400)
-            # An emptied textarea means "drop the description", not a
-            # container whose blurb is the empty string.
             updates["description"] = desc or None
         for key in ("batch_run_all", "batch_run_failed", "batch_run_tools",
-                    "build_tracker", "ab_testing"):
+                    "build_tracker", "ab_testing", "tool_registry", "status_by_platform",
+                    "status_hide_unreported", "host_arch_gating", "distributed_batch",
+                    "ab_follow_latest"):
             if key in body:
                 updates[key] = bool(body[key])
+        if "collapsed_sections" in body:
+            raw = body["collapsed_sections"]
+            if raw is None:
+                raw = []
+            if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+                return err("bad_request", "collapsed_sections must be a list of section ids", 400)
+            updates["collapsed_sections"] = sorted(set(raw)) or None
+        if "batch_presets" in body:
+            try:
+                updates["batch_presets"] = _clean_batch_presets(body["batch_presets"])
+            except ValueError as e:
+                return err("bad_request", str(e), 400)
+        if "build_slots" in body:
+            raw = body["build_slots"]
+            if isinstance(raw, str):
+                raw = [x for x in re.split(r"[,\s]+", raw) if x]
+            if raw in (None, [], ()):
+                updates["build_slots"] = None
+            else:
+                slots = buildhelper.parse_slots(raw)
+                if not slots:
+                    return err("bad_request",
+                               "build_slots must be 1-%d distinct names of 1-4 letters/digits "
+                               "starting with a letter, e.g. [\"A\", \"B\", \"C\"]"
+                               % buildhelper.MAX_SLOTS, 400)
+                updates["build_slots"] = list(slots)
+        if "slot_labels" in body:
+            raw = body["slot_labels"]
+            if raw in (None, {}):
+                updates["slot_labels"] = None
+            elif not isinstance(raw, dict):
+                return err("bad_request", "slot_labels must be an object of {slot: nickname}", 400)
+            else:
+                cleaned = {}
+                for s, v in raw.items():
+                    s = str(s).strip().upper()
+                    if not buildhelper._SLOT_RE.match(s):
+                        return err("bad_request", f"slot_labels key {s!r} is not a valid slot name", 400)
+                    if v is None:
+                        continue
+                    if not isinstance(v, str):
+                        return err("bad_request", f"slot_labels[{s!r}] must be a string", 400)
+                    v = v.strip()
+                    if v:
+                        cleaned[s] = v
+                updates["slot_labels"] = cleaned or None
+        if "demo_playlists" in body:
+            try:
+                updates["demo_playlists"] = _clean_demo_playlists(body["demo_playlists"], children)
+            except ValueError as e:
+                return err("bad_request", str(e), 400)
         if "view" in body:
             view = str(body["view"] or "").strip().lower()
             if view not in apphelpers.CONTAINER_VIEWS:
@@ -1449,6 +2365,9 @@ def container_parent(container):
             except ValueError as e:
                 return err("bad_request", str(e), 400)
             test_runner.reload_tests()
+            # following latest: drop the stored pins too, so turning it off later doesn't revive stale ones
+            if updates.get("ab_follow_latest"):
+                buildhelper.unpin_all(container)
 
     try:
         parent = apphelpers.load_parent(dirpath) or {}
@@ -1462,13 +2381,13 @@ def container_parent(container):
         "stub": os.path.join(os.path.relpath(dirpath, apphelpers.TESTSRC_BASE),
                              apphelpers.TESTPARENT_FILE),
         "children": children,
+        "child_tests": [{"test": _slug(m), "function": (apphelpers.testfile_registry.get(m) or {}).get("function") or ""}
+                        for m in children],
         "parent": {k: parent.get(k) for k in
                    apphelpers.REQUIRED_PARENT_KEYS + apphelpers.OPTIONAL_PARENT_KEYS},
         "view": apphelpers.parent_view(parent),
         "views": list(apphelpers.CONTAINER_VIEWS),
         "editable_keys": list(apphelpers.OPTIONAL_PARENT_KEYS),
-        # Keys a stub computes in Python rather than writing as a literal --
-        # the form shows them read-only instead of freezing the expression.
         "computed_keys": sorted(computed),
     }, links={"container": f"/test/{container}",
               "batch-runs": f"/api/v1/containers/{container}/batch-runs"})
@@ -1476,13 +2395,7 @@ def container_parent(container):
 
 @api_v1.route("/containers/<path:container>/plan", methods=["GET", "PUT"])
 def container_plan(container):
-    """Read or write a container's __testplan__.py -- its shared step plan.
-
-    GET returns the whole PLAN plus, for each template and matrix, which
-    testlists in the container currently reference it. That back-reference is
-    the thing to look at before editing a template: changing a boot sequence
-    here changes it for every test that boots.
-    """
+    """Read/write a container's __testplan__.py. GET: whole PLAN plus, per template and matrix, the testlists referencing it."""
     _ensure_registry()
     children, dirpath = _container_dir(container)
     if children is None:
@@ -1542,22 +2455,15 @@ def _plan_usage(children):
 
 
 def _write_plan(dirpath, plan):
-    """Write a PLAN dict into the container's __testplan__.py.
-
-    Validated by loading it back before it is trusted: a plan that does not
-    parse would break every testlist in the container at once, and finding
-    that out at run time is far too late.
-    """
+    """Write a PLAN dict into __testplan__.py, validated by loading it back."""
     stepplan._validate_plan(plan, stepplan.plan_path(dirpath))
     path = stepplan.plan_path(dirpath)
     if not os.path.exists(path):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(_NEW_PLAN_STUB)
-    # Same AST-span rewriter the testlists use, pointed at PLAN instead of
-    # CONFIG, so a hand-written docstring or helper above PLAN survives.
     update_config_in_file(path, dict(plan), dict_name="PLAN")
     stepplan.clear_plan_cache()
-    stepplan.load_plan(dirpath)          # raises if what we wrote is broken
+    stepplan.load_plan(dirpath)
     return True
 
 
@@ -1579,18 +2485,9 @@ PLAN = {
 
 @api_v1.route("/tests/<path:test_id>/promote", methods=["POST"])
 def promote_steps(test_id):
-    """Lift a run of steps out of a testlist into a container template.
-
-    Body: {"from": 1, "to": 12, "template_id": "boot_dos_pair", "label": ...,
-           "overridable": {"<step_id>": [...]}, "dry_run": false}
-
-    `from`/`to` are 1-based positions in the testlist's ON-DISK steps (what
-    the editor shows as its unexpanded list), inclusive. The steps move to the
-    container's plan and are replaced by a single {"use": ...} entry, so the
-    expansion is the same list in the same order -- promoting is a refactor,
-    not a change to what the test does. That is checked here, not assumed:
-    the expansion is compared against the original steps before anything is
-    written, and a mismatch is refused.
+    """Lift steps out of a testlist into a container template.
+    Body: {"from": 1, "to": 12, "template_id": "boot_dos_pair", "label": ..., "overridable": {"<step_id>": [...]}, "dry_run": false}
+    from/to: 1-based inclusive positions in the ON-DISK steps; replaced by one {"use": ...} entry. The expansion is compared to the original before writing; a mismatch is refused.
     """
     meta = _meta(test_id)
     if not meta:
@@ -1659,17 +2556,14 @@ def promote_steps(test_id):
             use_entry[key] = seen.pop()
     new_steps = steps[:start - 1] + [use_entry] + steps[end:]
 
-    # Prove the refactor before writing it: the new list must expand to the
-    # same steps the old one did, ignoring only the group/phase labels the
-    # reference now supplies. Both sides are EXPANDED -- the testlist may
-    # already hold other references, so the on-disk entries are not the steps
-    # and comparing against them would be comparing 46 entries with 173 steps.
+    # new list must expand to the same steps as the old (group/phase labels ignored); only steps are written back
+    vm_cfg = _vm_cell_config(test_id, cfg)
     try:
         old_plan = stepplan.load_plan(dirpath)
-        before, _ = stepplan.expand_steps(cfg, old_plan, strict=True)
+        before, _ = stepplan.expand_steps(vm_cfg, old_plan, strict=True)
     except stepplan.PlanError as e:
         return err("bad_request", f"this testlist does not expand cleanly today: {e}", 400)
-    expanded, notes = stepplan.expand_steps({**cfg, "steps": new_steps}, plan, strict=False)
+    expanded, notes = stepplan.expand_steps({**vm_cfg, "steps": new_steps}, plan, strict=False)
     for s in before + expanded:
         s.pop(stepplan.ORIGIN_KEY, None)
     if not _same_steps(expanded, before):
@@ -1703,14 +2597,8 @@ def _same_steps(a, b):
 
 @api_v1.route("/tests/<path:test_id>/flatten", methods=["POST"])
 def flatten_steps(test_id):
-    """Break a template/matrix reference out into plain steps in this testlist.
-
-    Body: {"position": 3, "dry_run": false} -- 1-based into the on-disk steps.
-
-    The inverse of promote, and the escape hatch that makes templates safe to
-    adopt: a testlist that needs to diverge from its template takes its own
-    copy and stops tracking it, without touching the template or any other
-    testlist using it.
+    """Break a template/matrix reference out into plain steps in this testlist (inverse of promote).
+    Body: {"position": 3, "dry_run": false} (1-based into the on-disk steps).
     """
     meta = _meta(test_id)
     if not meta:
@@ -1726,11 +2614,12 @@ def flatten_steps(test_id):
 
     cfg = _extract_config(full_path)
     dirpath = os.path.dirname(os.path.abspath(full_path))
+    vm_cfg = _vm_cell_config(test_id, cfg)
     try:
         plan = stepplan.load_plan(dirpath)
-        before, _ = stepplan.expand_steps(cfg, plan, strict=True)
+        before, _ = stepplan.expand_steps(vm_cfg, plan, strict=True)
         new_steps = stepplan.flatten_reference(cfg, plan, position)
-        after, _  = stepplan.expand_steps({**cfg, "steps": new_steps}, plan, strict=True)
+        after, _  = stepplan.expand_steps({**vm_cfg, "steps": new_steps}, plan, strict=True)
     except stepplan.PlanError as e:
         return err("bad_request", str(e), 400)
 
@@ -1751,17 +2640,288 @@ def flatten_steps(test_id):
                "step_count": len(new_steps)}, links=_test_links(test_id))
 
 
+@api_v1.route("/tests/<path:test_id>/use", methods=["POST"])
+def use_template(test_id):
+    """Insert a reference to an EXISTING container template. Body: {"template_id": "ndiags_steps", "position": 9, "with": {...}?}; position = 1-based on-disk index (len+1 = end). Checked to expand (default VM config cell) before writing."""
+    meta = _meta(test_id)
+    if not meta:
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    full_path = _full_path(test_id)
+    if not full_path:
+        return err("not_found", f"No config file on disk for: {test_id}", 404)
+
+    body = request.get_json(silent=True) or {}
+    tid = (body.get("template_id") or "").strip()
+    position = body.get("position")
+    with_ = body.get("with") or {}
+    if not tid:
+        return err("bad_request", "'template_id' is required", 400)
+    if not isinstance(with_, dict):
+        return err("bad_request", "'with' must be an object", 400)
+
+    cfg = _extract_config(full_path)
+    steps = list(cfg.get("steps") or [])
+    if not isinstance(position, int) or not 1 <= position <= len(steps) + 1:
+        return err("bad_request", f"'position' must be 1..{len(steps) + 1}", 400)
+    entry = {"use": tid}
+    if with_:
+        entry["with"] = with_
+    new_steps = steps[:position - 1] + [entry] + steps[position - 1:]
+
+    dirpath = os.path.dirname(os.path.abspath(full_path))
+    vm_cfg = _vm_cell_config(test_id, {**cfg, "steps": new_steps})
+    try:
+        plan = stepplan.load_plan(dirpath)
+        expanded, _ = stepplan.expand_steps(vm_cfg, plan, strict=True)
+    except stepplan.PlanError as e:
+        return err("bad_request", str(e), 400)
+
+    update_config_in_file(full_path, {"steps": new_steps})
+    test_runner.reload_tests()
+    return ok({"id": test_id, "position": position, "entry": entry,
+               "step_count": len(expanded)}, links=_test_links(test_id))
+
+
+def _clean_batch_presets(raw):
+    """Validate a PUT's batch_presets; None (drop the key) when empty."""
+    if raw in (None, []):
+        return None
+    if not isinstance(raw, list) or len(raw) > apphelpers.MAX_BATCH_PRESETS:
+        raise ValueError("batch_presets must be a list of at most %d presets"
+                         % apphelpers.MAX_BATCH_PRESETS)
+    out = []
+    for n, p in enumerate(raw, 1):
+        if not isinstance(p, dict):
+            raise ValueError(f"batch preset {n} must be an object")
+        label = str(p.get("label") or "").strip()
+        archs = sorted({hostflags.normalize_arch(a) for a in (p.get("archs") or [])})
+        if not label:
+            raise ValueError(f"batch preset {n} needs a label")
+        if not archs:
+            raise ValueError(f"batch preset {n} ({label}) needs at least one host arch")
+        out.append({"label": label, "archs": archs, "enabled": bool(p.get("enabled", True))})
+    return out
+
+
+def _clean_demo_playlists(raw, children):
+    """Validate a PUT's demo_playlists: [{name, tests: [testlist id, ...], shown}]; None (drop the key) when empty."""
+    if raw in (None, []):
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("demo_playlists must be a list of playlists")
+    out, names = [], set()
+    for n, p in enumerate(raw, 1):
+        if not isinstance(p, dict):
+            raise ValueError(f"demo playlist {n} must be an object")
+        name = str(p.get("name") or "").strip()
+        if not name:
+            raise ValueError(f"demo playlist {n} needs a name")
+        if name.lower() in names:
+            raise ValueError(f"demo playlist name {name!r} is used twice")
+        names.add(name.lower())
+        tests = p.get("tests") or []
+        if not isinstance(tests, list) or not all(isinstance(x, str) for x in tests):
+            raise ValueError(f"demo playlist {name!r}: tests must be a list of testlist ids")
+        slugs = []
+        for x in tests:
+            mod = _resolve(x.strip())
+            if mod not in children:
+                raise ValueError(f"demo playlist {name!r}: {x!r} is not a testlist of this container")
+            if _slug(mod) not in slugs:
+                slugs.append(_slug(mod))
+        out.append({"name": name, "tests": slugs, "shown": bool(p.get("shown", True))})
+    return out
+
+
+def _demo_playlists(cdir, children):
+    """PARENT demo_playlists for the container page: each test with the one cell it plays
+    (its vm_matrix default, else a plain run "") and that cell's newest result."""
+    try:
+        raw = (apphelpers.load_parent(cdir) or {}).get("demo_playlists") or []
+    except apphelpers.ParentError:
+        return []
+    out = []
+    for p in raw:
+        if not isinstance(p, dict):
+            continue
+        rows = []
+        for t in p.get("tests") or []:
+            mod = _resolve(t)
+            meta = apphelpers.testfile_registry.get(mod) or {}
+            if mod not in children or not meta.get("__full_path__"):
+                rows.append({"test": t, "error": "not a testlist of this container"})
+                continue
+            cfg = _extract_config(meta["__full_path__"]) or {}
+            cell = (cfg.get("vm_matrix") or {}).get("default") or "" if meta.get("vm_matrix") else ""
+            latest = db.get_latest_by_cell(mod, [cell, ""])
+            rows.append({"test": _slug(mod), "function": cfg.get("function"),
+                         "cell": cell, "latest": latest.get(cell) or latest.get(""),
+                         "watched": bool(meta.get("watched"))})
+        out.append({"name": p.get("name") or "", "shown": p.get("shown", True) is not False, "tests": rows})
+    return out
+
+
+@api_v1.route("/containers/<path:container>/dist-preview", methods=["POST"])
+def container_dist_preview(container):
+    """Plan a distributed batch without queuing: host per test (by host_flag), counts and estimated time per host. {"mode": "all"|"failed"|"ab", "ab_order": ...} -> plan_id for dist-runs.
+    "ab": every variant against slot A and/or B (ab_order "a", "b", or "interleave"/"grouped" for both); slots resolve per target host platform.
+    """
+    _ensure_registry()
+    body = request.get_json(silent=True) or {}
+    mode = body.get("mode", "all")
+    if mode not in ("all", "failed", "ab"):
+        return err("bad_request", "mode must be 'all', 'failed' or 'ab'", 400)
+    ab_order = body.get("ab_order", "interleave")
+    if mode == "ab" and not _ab_order_ok(container, ab_order):
+        return err("bad_request",
+                   "ab_order must be one of %s" % ", ".join(buildhelper.AB_ORDERS), 400)
+    with apphelpers.registry_lock:
+        children = testid.resolve_container(container, apphelpers.testfile_registry)
+        if not children:
+            return err("not_found", f"Unknown container: {container}", 404)
+        # "preset": index into container batch_presets; omitted: every host
+        preset = None
+        if body.get("preset") is not None:
+            _, dirpath = _container_dir(container)
+            try:
+                parent = apphelpers.load_parent(dirpath) if dirpath else None
+            except apphelpers.ParentError:
+                parent = None
+            presets = dict(apphelpers.batch_presets(parent))
+            try:
+                preset = presets[int(body["preset"])]
+            except (KeyError, ValueError, TypeError):
+                return err("bad_request", f"no enabled batch preset {body['preset']!r}", 400)
+        if mode in ("all", "ab"):
+            items = [m for m in children
+                     if not apphelpers.testfile_registry[m].get("batch_exclude")
+                     and not apphelpers.testfile_registry[m].get("is_tool")
+                     and not apphelpers.testfile_registry[m].get("vm_config")]
+        else:
+            items = [m for m in _failed_container_children(children)
+                     if apphelpers.testfile_registry[m].get("run_group_batch", True)]
+    if not items:
+        return err("bad_request", "No tests to run for this batch", 400)
+    if mode == "ab":
+        slots = _ab_slots(container, ab_order)
+        tests = [(m, f"{_slug(m)} [{s}]", hostflags.required_flag(m), s)
+                 for m in items for s in slots]
+    else:
+        tests = [(m, _slug(m), hostflags.required_flag(m), None) for m in items]
+    resolved = {}
+
+    def resolve(m, slot, platform):
+        key = (m, slot, platform)
+        if key not in resolved:
+            try:
+                resolved[key] = (_build_override_for(m, slot=slot, platform=platform,
+                                                     local=False), None)
+            except buildhelper.BuildError as e:
+                resolved[key] = (None, f"{platform}: {e}")
+        return resolved[key]
+
+    with apphelpers.registry_lock:
+        avoid = {m for m in items if apphelpers.testfile_registry.get(m, {}).get("avoid_manager")}
+    p = clusterhelper.plan(tests, resolve=resolve, archs=preset and preset["archs"],
+                           avoid_tests=avoid)
+    plan_id = clusterhelper.save_plan(container, p)
+    return ok({"plan_id": plan_id, "mode": mode, "ab_order": ab_order if mode == "ab" else None,
+               "preset": preset,
+               "manager": clusterhelper.manager_host(),
+               "default_est_seconds": clusterhelper.DEFAULT_EST, **p})
+
+
+@api_v1.route("/containers/<path:container>/dist-runs", methods=["POST"])
+def container_dist_runs(container):
+    """Queue a previewed plan: {"plan_id": ...} from dist-preview."""
+    body = request.get_json(silent=True) or {}
+    try:
+        batch_id = clusterhelper.submit(body.get("plan_id") or "", container)
+    except ValueError as e:
+        return err("bad_request", str(e), 400)
+    return ok({"batch_id": batch_id, "manager": clusterhelper.manager_host()},
+              links={"status": f"/api/v1/containers/{container}/dist-status"}, status=202)
+
+
+@api_v1.route("/containers/<path:container>/dist-status")
+def container_dist_status(container):
+    """Every live worker and this container's latest distributed batch."""
+    return ok(clusterhelper.status(container))
+
+
+@api_v1.route("/containers/<path:container>/dist-runs/<batch_id>/cancel", methods=["POST"])
+def container_dist_cancel(container, batch_id):
+    """Drop not-yet-started items; running ones finish unless {"stop_running": true}."""
+    body = request.get_json(silent=True) or {}
+    clusterhelper.cancel(batch_id, stop_running=bool(body.get("stop_running")))
+    return ok({"batch_id": batch_id, "cancel": "requested"})
+
+
+@api_v1.route("/cluster/queue/cancel-all", methods=["POST"])
+def cluster_queue_cancel_all():
+    """Abandon everything queued, cluster-wide: every run/batch not yet started is dropped; running items finish."""
+    act = clusterhelper.activity()
+    ids = []
+    for b in list(act["batches"]) + list(act["waiting"]):
+        if b["batch_id"] not in ids:
+            ids.append(b["batch_id"])
+    for bid in ids:
+        clusterhelper.cancel(bid, stop_running=False)
+    return ok({"cancel": "requested", "batches": ids})
+
+
+def _vmconfigs_distributed(container, items, ab_order):
+    """Check VM Configs: spread every VM config over all live LINUX_VIRT workers (dist plan), off the manager while other workers are up."""
+    slots = _ab_slots(container, ab_order) if ab_order else [None]
+    tests = [(m, f"{_slug(m)} [{s}]" if s else _slug(m),
+              hostflags.required_flag(m) or "LINUX_VIRT", s)
+             for m in items for s in slots]
+    resolved = {}
+
+    def resolve(m, slot, platform):
+        key = (m, slot, platform)
+        if key not in resolved:
+            try:
+                resolved[key] = (_build_override_for(m, slot=slot, platform=platform,
+                                                     local=False), None)
+            except buildhelper.BuildError as e:
+                resolved[key] = (None, f"{platform}: {e}")
+        return resolved[key]
+
+    p = clusterhelper.plan(tests, resolve=resolve, avoid_manager=True)
+    try:
+        batch_id = clusterhelper.submit(clusterhelper.save_plan(container, p), container)
+    except ValueError as e:
+        return err("host_arch_unsupported", f"Batch not queued: {e}", 409)
+    import batchreport
+    used = sorted({i["host"] for i in p["items"]})
+    return ok(
+        {"batch_id": batch_id, "status": "queued", "dispatched": True,
+         "host": f"{len(used)} LINUX_VIRT hosts", "hosts": used,
+         "me": clusterhelper.me(), "manager": clusterhelper.manager_host(),
+         "mode": "vmconfigs", "count": len(p["items"]), "container": container,
+         "unplaced": p["unplaced"]},
+        links={"self": f"/api/v1/batches/{batch_id}",
+               "report": batchreport.url_for(batch_id),
+               "cancel": f"/api/v1/containers/{container}/dist-runs/{batch_id}/cancel"},
+        status=202)
+
+
 @api_v1.route("/containers/<path:container>/batch-runs", methods=["POST"])
 def container_batch_runs(container):
     _ensure_registry()
 
     body = request.get_json(silent=True) or {}
     mode = body.get("mode", "all")
-    if mode not in ("all", "failed", "tools", "ab", "build_ab"):
+    if mode not in ("all", "failed", "tools", "ab", "build_ab", "vmconfigs"):
         return err("bad_request",
-                   "mode must be 'all', 'failed', 'tools', 'ab' or 'build_ab'", 400)
+                   "mode must be 'all', 'failed', 'tools', 'ab', 'build_ab' or 'vmconfigs'", 400)
     ab_order = body.get("ab_order", "interleave")
-    if mode in ("ab", "build_ab") and ab_order not in buildhelper.AB_ORDERS:
+    if mode == "vmconfigs":
+        default_slot = _vm_default_slot(container)
+        ab_order = (body.get("ab_order") or default_slot.lower()) if default_slot else None
+    if ((mode in ("ab", "build_ab") or (mode == "vmconfigs" and ab_order))
+            and not _ab_order_ok(container, ab_order)):
         return err("bad_request",
                    "ab_order must be one of %s" % ", ".join(buildhelper.AB_ORDERS), 400)
 
@@ -1771,36 +2931,47 @@ def container_batch_runs(container):
             return err("not_found", f"Unknown container: {container}", 404)
 
         if mode in ("all", "ab"):
-            # "Run Tests": every child except opt-outs (batch_exclude) and
-            # the infra tools (is_tool) -- a routine test pass must not
-            # silently re-trigger a build or a deploy.
+            # "Run Tests": all children except batch_exclude and is_tool
             items = [m for m in children
                      if not apphelpers.testfile_registry[m].get("batch_exclude")
-                     and not apphelpers.testfile_registry[m].get("is_tool")]
+                     and not apphelpers.testfile_registry[m].get("is_tool")
+                     and not apphelpers.testfile_registry[m].get("vm_config")]
         elif mode == "tools":
             items = [m for m in children
                      if apphelpers.testfile_registry[m].get("is_tool")]
+        elif mode == "vmconfigs":
+            # "Check VM Configs": every VM config
+            items = [m for m in children
+                     if apphelpers.testfile_registry[m].get("vm_config")]
         elif mode == "build_ab":
-            # "Build A & B": only the build_tool subset of the tools -- a
-            # host_tool (deploy step, no configurable input) has no slot to
-            # build into and stays mono, run individually or via "Run Tools".
+            # "Build A & B": build_tool subset only
             items = [m for m in children
                      if apphelpers.testfile_registry[m].get("is_tool")
                      and apphelpers.testfile_registry[m].get("build_tool")]
         else:
-            items = _failed_container_children(children)
+            items = [m for m in _failed_container_children(children)
+                     if apphelpers.testfile_registry[m].get("run_group_batch", True)]
     if not items:
         return err("bad_request",
                    "No tools in this container" if mode == "tools" else
+                   "No VM configs in this container" if mode == "vmconfigs" else
                    "No build tools in this container" if mode == "build_ab" else
                    "No failed tests to re-run" if mode == "failed" else
                    "No tests to run for this batch", 400)
 
-    if mode == "ab":
-        # Every variant against slot A and/or B. Each (variant, slot) pair is
-        # checked up front: one variant that can't take the build would
-        # otherwise stop the batch halfway with half the comparison missing.
-        slots = {"a": ["A"], "b": ["B"]}.get(ab_order, ["A", "B"])
+    if mode == "vmconfigs":
+        return _vmconfigs_distributed(container, items, ab_order)
+
+    items, arch_skipped = (runhelper.arch_filter(items) if hostflags.is_worker()
+                           else (items, []))
+    if not items:
+        return err("host_arch_unsupported",
+                   "No test in this batch can run on this host:\n"
+                   + "\n".join(r for _, r in arch_skipped), 409)
+
+    slot_run = mode == "ab" or (mode == "vmconfigs" and bool(ab_order))
+    if slot_run:
+        slots = _ab_slots(container, ab_order)
         pairs, problems = {}, []
         for m in items:
             for slot in slots:
@@ -1814,27 +2985,42 @@ def container_batch_runs(container):
             order = [(m, s) for s in slots for m in items]
         else:
             order = [(m, s) for m in items for s in slots]
-        items = [(m, {"build_override": pairs[(m, s)]}, f"{m} [{s}]") for m, s in order]
+        items = [(m, {"build_override": pairs[(m, s)]},
+                  f"{m} [{buildhelper.slot_text({'slot': s, 'builds': [{'output_key': k} for k in pairs[(m, s)]['builds']]})}]")
+                 for m, s in order]
     elif mode == "build_ab":
-        # Each build_tool compiled once per slot with that slot's input
-        # overrides, then registered straight into it -- no BuildError check
-        # needed up front, unlike "ab": a build_tool has nothing to refuse,
-        # an unconfigured slot just builds with CONFIG as written.
-        slots = {"a": ["A"], "b": ["B"]}.get(ab_order, ["A", "B"])
+        slots = _ab_slots(container, ab_order)
         if ab_order == "grouped":
             order = [(m, s) for s in slots for m in items]
         else:
             order = [(m, s) for m in items for s in slots]
         items = [(m, {"build_input_slot": s}, f"{m} [{s}]") for m, s in order]
 
+    # queued as one batch on one host (clusterhelper.dispatch_batch)
+    queued = []
+    for item in items:
+        t, extra, label = item if isinstance(item, tuple) else (item, {}, None)
+        t = _resolve(t) or t
+        queued.append((t, extra or {}, label or _slug(t), hostflags.required_flag(t) or None))
     try:
-        batch_id = runhelper.launch_batch(container, mode, items)
-    except runhelper.RunBusyError as e:
-        return err("run_in_progress", str(e), 409)
+        batch_id, host = clusterhelper.dispatch_batch(
+            container, mode, queued,
+            platform=buildhelper.host_platform() if slot_run else None,
+            avoid_manager=mode in ("tools", "build_ab", "vmconfigs") or any(
+                (apphelpers.testfile_registry.get(t) or {}).get("avoid_manager")
+                for t, *_ in queued))
+    except ValueError as e:
+        return err("host_arch_unsupported", f"Batch not queued: {e}", 409)
 
+    import batchreport
     return ok(
-        {"batch_id": batch_id, "status": "running", "mode": mode, "count": len(items)},
-        links={"self": f"/api/v1/batches/{batch_id}"},
+        {"batch_id": batch_id, "status": "queued", "dispatched": True, "host": host,
+         "me": clusterhelper.me(), "manager": clusterhelper.manager_host(),
+         "mode": mode, "count": len(queued), "container": container,
+         "arch_skipped": [{"test": _slug(t), "reason": r} for t, r in arch_skipped]},
+        links={"self": f"/api/v1/batches/{batch_id}",
+               "report": batchreport.url_for(batch_id),
+               "cancel": f"/api/v1/containers/{container}/dist-runs/{batch_id}/cancel"},
         status=202,
     )
 
@@ -1842,10 +3028,16 @@ def container_batch_runs(container):
 @api_v1.route("/batches/<batch_id>")
 def batch_status(batch_id):
     row = batch_registry.get(batch_id)
-    if not row:
-        return err("not_found", f"Unknown batch: {batch_id}", 404)
-    return ok(row)
-
+    if row:
+        return ok(row)
+    # queued batch: manager's file once picked up, else the submit request
+    b = clusterhelper.get_batch(batch_id)
+    if b:
+        return ok(clusterhelper.batch_brief(b))
+    req = clusterhelper.get_request(batch_id)
+    if req:
+        return ok(clusterhelper.batch_brief(req, waiting=True))
+    return err("not_found", f"Unknown batch: {batch_id}", 404)
 
 
 # build objects & A/B -- see buildhelper.py
@@ -1856,23 +3048,27 @@ def _container_of(modname):
     return testid.container_id(meta.get("id"), meta.get("system")), meta
 
 
-def _build_override_for(modname, slot=None, build_id=None):
-    """run option for a variant against slot A/B (or one build id).
+def _variant_config(modname, meta):
+    """(CONFIG, full path) of a testlist, read from disk."""
+    full_path = meta.get("__full_path__") or _full_path_reloading(modname)
+    cfg = _extract_config(full_path) if full_path else None
+    if not cfg:
+        cfg = test_runner.load_config_from_path(full_path)
+    return cfg, full_path
 
-    Raises BuildError when the variant can't honour it -- a tool, or a
-    testlist with no CONFIG key for the build to replace.
-    """
+
+def _build_override_for(modname, slot=None, build_id=None, platform=None, local=True):
+    """Run option for a variant against slot A/B (or one build id), resolved for `platform` (default this host). Raises BuildError for a tool or a testlist without the build's CONFIG key."""
     modname = _resolve(modname) or modname
     container, meta = _container_of(modname)
     if meta.get("is_tool"):
         raise buildhelper.BuildError("tools build the objects; they aren't A/B run")
     if isinstance(slot, str):
         slot = slot.strip().upper()
-    override = buildhelper.override_for(container, slot=slot, build_id=build_id)
-    full_path = meta.get("__full_path__")
-    cfg = _extract_config(full_path) if full_path else None
-    if not cfg:
-        cfg = test_runner.load_config_from_path(full_path)
+    cfg, full_path = _variant_config(modname, meta)
+    keys = buildhelper.variant_lanes(container, cfg or {}, full_path) if build_id is None else None
+    override = buildhelper.override_for(container, slot=slot, build_id=build_id,
+                                        platform=platform, keys=keys, local=local)
     buildhelper.check_variant_accepts(cfg or {}, override)
     return override
 
@@ -1885,21 +3081,48 @@ def _container_or_404(container):
     return children, None
 
 
+def _ab_order_ok(container, ab_order):
+    return (ab_order in buildhelper.AB_ORDERS
+            or str(ab_order).upper() in buildhelper.container_slots(container))
+
+
+def _ab_slots(container, ab_order):
+    """Slots a batch runs: ab_order naming one slot ("a", "c"...) = that slot; "interleave"/"grouped" = every slot."""
+    every = list(buildhelper.container_slots(container))
+    one = str(ab_order or "").upper()
+    return [one] if one in every else every
+
+
 def _ab_brief(container):
-    return {s: (b["id"] if b else None) for s, b in buildhelper.get_ab(container).items()}
+    """{lane: {"A": num|"owner@num"|None, "B": ...}}"""
+    return {k: {s: ((st["build"]["num"] if st["build"]["container"] == container else st["build"]["ref"])
+                    if st["build"] else None) for s, st in lane.items()}
+            for k, lane in buildhelper.lane_state(container).items()}
 
 
 @api_v1.route("/containers/<path:container>/builds", methods=["GET", "POST"])
 def container_builds(container):
-    """GET: the container's registered builds, newest first, plus the A/B
-    selection as this host resolves it. POST: register a build made outside
-    the runner by hand ({path, output_key, repo?, label?, platform?, slot?};
-    platform is detected from the file when omitted)."""
+    """GET: container's registered builds newest first plus the A/B selection on this host.
+    POST: register a build ({path, output_key, repo?, label?, platform?, slot?}; platform detected if omitted) or a system install ({system: true, command, output_key, label?, platform?, slot?}).
+    """
     children, e = _container_or_404(container)
     if e:
         return e
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
+        if body.get("system"):
+            # see buildhelper.register_system
+            try:
+                bid = buildhelper.register_system(
+                    container, body.get("command"), (body.get("output_key") or "").strip(),
+                    label=(body.get("label") or "").strip() or None,
+                    platform=(body.get("platform") or "").strip() or None,
+                    slot=(body.get("slot") or "").strip().upper() or None)
+            except buildhelper.BuildError as ex:
+                return err("bad_request", str(ex), 400)
+            return ok({"build": buildhelper.get_build(bid),
+                       "warning": buildhelper.check_new_build(bid)}, status=201,
+                      links={"self": f"/api/v1/containers/{container}/builds/{buildhelper.get_build(bid)['num']}"})
         try:
             bid = buildhelper.register_manual(
                 container, body.get("path"), (body.get("output_key") or "").strip(),
@@ -1909,8 +3132,9 @@ def container_builds(container):
                 slot=(body.get("slot") or "").strip().upper() or None)
         except (buildhelper.BuildError, OSError) as ex:
             return err("bad_request", str(ex), 400)
-        return ok({"build": buildhelper.get_build(bid)}, status=201,
-                  links={"self": f"/api/v1/containers/{container}/builds/{bid}"})
+        return ok({"build": buildhelper.get_build(bid),
+                   "warning": buildhelper.check_new_build(bid)}, status=201,
+                  links={"self": f"/api/v1/containers/{container}/builds/{buildhelper.get_build(bid)['num']}"})
     try:
         limit = max(1, min(500, int(request.args.get("limit", 25))))
     except ValueError:
@@ -1923,11 +3147,12 @@ def container_builds(container):
         "ab":          _ab_brief(container),
         "platform":    buildhelper.host_platform(),
         "output_keys": buildhelper.output_keys_for(container),
+        "system_presets": buildhelper.SYSTEM_PRESETS,
     }, links={"ab": f"/api/v1/containers/{container}/ab",
               "runs": f"/api/v1/containers/{container}/build-runs"})
 
 
-@api_v1.route("/containers/<path:container>/builds/<int:build_id>", methods=["GET", "PATCH"])
+@api_v1.route("/containers/<path:container>/builds/<build_id>", methods=["GET", "PATCH"])
 def container_build(container, build_id):
     children, e = _container_or_404(container)
     if e:
@@ -1943,30 +3168,767 @@ def container_build(container, build_id):
             kw["slot"] = (body["slot"] or "").strip().upper() or None
         if body.get("platform"):
             kw["platform"] = body["platform"]
-        existing = buildhelper.get_build(build_id)
+        existing = buildhelper.get_build_ref(container, build_id)
         if not existing or existing["container"] != container:
             return err("not_found", f"build {build_id} is not in {container}", 404)
         try:
             build = buildhelper.update_build(
-                build_id, container, label=label,
+                existing["num"], container, label=label,
                 hidden=(bool(body["hidden"]) if "hidden" in body else None), **kw)
         except buildhelper.BuildError as ex:
             return err("bad_request", str(ex), 400)
         return ok({"build": build, "ab": _ab_brief(container)})
-    build = buildhelper.get_build(build_id)
-    if not build or build["container"] != container:
+    build = buildhelper.get_build_ref(container, build_id)
+    # project peers may read a build they borrow; only its owner PATCHes it
+    if not buildhelper.build_visible(container, build):
         return err("not_found", f"build {build_id} is not in {container}", 404)
-    return ok({"build": build})
+    return ok({"build": build, "borrowed": build["container"] != container})
+
+
+def _serve_stored(path, filename):
+    from flask import send_file
+    if not path or not os.path.isfile(path):
+        return err("not_found", "the stored file is missing from the build store", 404)
+    return send_file(path, as_attachment=True, download_name=filename)
+
+
+@api_v1.route("/containers/<path:container>/builds/<build_id>/download")
+def container_build_download(container, build_id):
+    """The registered build's stored file (system installs have none); a project peer's build too."""
+    build = buildhelper.get_build_ref(container, build_id)
+    if not buildhelper.build_visible(container, build):
+        return err("not_found", f"build {build_id} is not in {container}", 404)
+    if buildhelper.is_system(build):
+        return err("not_found", "a system install is a command, not a stored file", 404)
+    return _serve_stored(build["store_path"], build["filename"])
+
+
+@api_v1.route("/containers/<path:container>/builds/by-md5/<md5>/download")
+def container_build_download_md5(container, md5):
+    """Registered build or tool output by content hash (the link a report carries)."""
+    if not re.fullmatch(r"[0-9a-f]{32}", md5):
+        return err("bad_request", "md5 must be 32 hex characters", 400)
+    path = buildhelper.find_stored(container, md5)
+    return _serve_stored(path, os.path.basename(path) if path else md5)
+
+
+@api_v1.route("/containers/<path:container>/tools/<int:tool_id>/download")
+def container_tool_download(container, tool_id):
+    """A registered tool output's stored file."""
+    rows = [t for t in buildhelper.list_tools(container, limit=100000, include_hidden=True)
+            if t["id"] == tool_id]
+    if not rows:
+        return err("not_found", f"tool output {tool_id} is not in {container}", 404)
+    return _serve_stored(rows[0]["store_path"], rows[0]["filename"])
+
+
+def _declared_tools(container, children):
+    """{token: building testlist module} for the container's tool_build testlists."""
+    return {n: m for m in children
+            for n in (apphelpers.testfile_registry[m].get("tool_outputs") or [])
+            if apphelpers.testfile_registry[m].get("tool_build")}
+
+
+@api_v1.route("/containers/<path:container>/tools", methods=["GET"])
+def container_tools(container):
+    """Container's tool registry: per token the newest registered output (None until built) with `stale` (source changed since), plus history (?history=1)."""
+    children, e = _container_or_404(container)
+    if e:
+        return e
+    out = {"tools": buildhelper.tool_registry(container, _declared_tools(container, children))}
+    if request.args.get("history"):
+        out["history"] = buildhelper.list_tools(container, limit=100)
+    return ok(out)
+
+
+@api_v1.route("/containers/<path:container>/tools/<int:tool_id>", methods=["PATCH"])
+def container_tool(container, tool_id):
+    """{label?, hidden?} on one registered tool output."""
+    children, e = _container_or_404(container)
+    if e:
+        return e
+    body = request.get_json(silent=True) or {}
+    if body.get("label") is not None and not isinstance(body["label"], str):
+        return err("bad_request", "label must be a string", 400)
+    buildhelper.update_tool(tool_id, container, label=body.get("label"),
+                            hidden=(bool(body["hidden"]) if "hidden" in body else None))
+    return ok({"tools": buildhelper.tool_registry(container, _declared_tools(container, children))})
+
+
+@api_v1.route("/containers/<path:container>/tool-refs", methods=["GET", "PUT", "DELETE"])
+def container_tool_refs(container):
+    """Tool tokens this container borrows from a project peer instead of building (projecthelper.container_tool_ref).
+    PUT {"token", "owner"}: bind {token} to the owner's tool registry; both containers must share a project, and this container must not build the token itself.
+    DELETE ?token=: stop borrowing it. Response: {"refs": [{token, owner, shared, latest}]}
+    """
+    children, e = _container_or_404(container)
+    if e:
+        return e
+    try:
+        if request.method == "PUT":
+            body = request.get_json(silent=True) or {}
+            token = str(body.get("token") or "").strip().strip("{}")
+            owner = str(body.get("owner") or "").strip()
+            owner_children, oe = _container_or_404(owner)
+            if oe:
+                return oe
+            if token in _declared_tools(container, children):
+                return err("bad_request", f"{container} builds {{{token}}} itself; "
+                                          f"it can't also borrow it", 400)
+            if (token not in _declared_tools(owner, owner_children)
+                    and not buildhelper.list_tools(owner, name=token, limit=1)):
+                return err("not_found", f"{owner} has no tool output {{{token}}}", 404)
+            projecthelper.set_tool_ref(container, token, owner)
+        elif request.method == "DELETE":
+            projecthelper.remove_tool_ref(container, request.args.get("token"))
+    except projecthelper.ProjectError as ex:
+        return err("bad_request", str(ex), 400)
+    refs = []
+    for token, owner in sorted(projecthelper.tool_refs(container).items()):
+        got = buildhelper.list_tools(owner, name=token, limit=1)
+        refs.append({"token": token, "owner": owner,
+                     "shared": projecthelper.shares_project(container, owner),
+                     "latest": got[0] if got else None})
+    return ok({"container": container, "refs": refs})
+
+
+# ---------------------------------------------------------------- staleness
+
+MAX_STATUS_IDS = 100
+
+
+def _object_status(oid):
+    """One "kind:id" -> status dict (buildhelper.build_status / tool_status / system_status)."""
+    kind, _, ref = oid.partition(":")
+    if kind == "system" and ref:
+        return {"kind": "system", "command": ref, **buildhelper.system_status(ref)}
+    if kind in ("build", "tool") and ref.isdigit():
+        if kind == "build":
+            b = buildhelper.get_build(int(ref))
+            if b:
+                return {"kind": "build", "id": b["id"], "container": b["container"],
+                        "output_key": b["output_key"], "label": b.get("label"),
+                        "git_sha": b.get("git_sha"), "git_dirty": b.get("git_dirty"),
+                        **buildhelper.build_status(b)}
+        else:
+            t = buildhelper.get_tool(int(ref))
+            if t:
+                return {"kind": "tool", "id": t["id"], "container": t["container"],
+                        "token": t["name"], "label": t.get("label"), **buildhelper.tool_status(t)}
+        return {"kind": kind, "state": "not_found", "why": f"no {kind} {ref}"}
+    return {"kind": kind, "state": "bad_id",
+            "why": "ids look like build:<id>, tool:<id> or system:<command>"}
+
+
+@api_v1.route("/objects/status")
+def objects_status():
+    """Is each object still current? ?ids=build:125,tool:67,system:86box (at most 100).
+    state: current | stale | missing | unknown (| not_found | bad_id), with "why". Judged on the answering host:
+    a build is stale when its repo's HEAD moved, a tracked file with uncommitted changes was modified after it, or its
+    output path now holds a different file; a tool output when a tool_sources file changed; a system command when it's not installed.
+    """
+    ids = [i.strip() for i in (request.args.get("ids") or "").split(",") if i.strip()]
+    if not ids:
+        return err("bad_request", "ids is required, e.g. ?ids=build:125,tool:67", 400)
+    if len(ids) > MAX_STATUS_IDS:
+        return err("bad_request", f"at most {MAX_STATUS_IDS} ids per call", 400)
+    return ok({"host": clusterhelper.me(), "platform": buildhelper.host_platform(),
+               "status": {i: _object_status(i) for i in ids}})
+
+
+@api_v1.route("/containers/<path:container>/refs")
+def container_refs(container):
+    """Every pinned build (own and borrowed) and borrowed tool output of a container, each with its status. ?platform= picks the pin lane platform (default: this host)."""
+    children, e = _container_or_404(container)
+    if e:
+        return e
+    platform = request.args.get("platform") or buildhelper.host_platform()
+    pins = []
+    for lane, slots in buildhelper.lane_state(container, platform).items():
+        for slot, st in slots.items():
+            if not (st["pinned"] or st["revoked"]):
+                continue
+            b = st["build"] if st["pinned"] else None
+            pins.append({"lane": lane, "slot": slot, "build_id": b["id"] if b else None,
+                         "build_num": b["num"] if b else None, "build_ref": b["ref"] if b else None,
+                         "owner": (b or {}).get("container"), "borrowed": st["borrowed"],
+                         "revoked": st["revoked"],
+                         **(buildhelper.build_status(b) if b else
+                            {"state": "unknown", "why": "borrowed pin ignored: no shared project"})})
+    tools = []
+    for token, owner in sorted(projecthelper.tool_refs(container).items()):
+        got = buildhelper.list_tools(owner, name=token, limit=1)
+        shared = projecthelper.shares_project(container, owner)
+        tools.append({"token": token, "owner": owner, "shared": shared,
+                      "tool_id": got[0]["id"] if got else None,
+                      **(buildhelper.tool_status(got[0]) if got and shared else
+                         {"state": "unknown" if got else "missing",
+                          "why": ("no shared project with " + owner) if got
+                          else f"{owner} has not built {{{token}}} yet"})})
+    return ok({"container": container, "platform": platform, "host": clusterhelper.me(),
+               "pins": pins, "tool_refs": tools})
+
+
+# ---------------------------------------------------------------- compose (the /cloneproj page)
+
+def _composition(container):
+    """(graph, error response) for a source container (composehelper.composition)."""
+    children, e = _container_or_404(container)
+    if e:
+        return None, e
+    _, dirpath = _container_dir(container)
+    if not dirpath:
+        return None, err("not_found", f"{container} has no directory on disk", 404)
+    _, mod_to_slug = _slug_maps()
+    return composehelper.composition(container, dirpath, children, mod_to_slug), None
+
+
+@api_v1.route("/containers/<path:container>/composition")
+def container_composition(container):
+    """The container as a graph for the compose page: nodes (vm, tool, list, setting, binary) and edges dependency -> dependent
+    (kind tok | boot | hw | set | bin). Binaries and pins carry ref (pin | src | other | sys) and, for pins, build status.
+    """
+    graph, e = _composition(container)
+    return e or ok(graph)
+
+
+def _compose_plan(body):
+    source = str(body.get("source") or "").strip()
+    if not source:
+        return None, None, err("bad_request", "source is required", 400)
+    graph, e = _composition(source)
+    if e:
+        return None, None, e
+    return graph, composehelper.plan(graph, body, _known_containers()), None
+
+
+@api_v1.route("/compose/preview", methods=["POST"])
+def compose_preview():
+    """What composing a new container would do; writes nothing.
+    Body: {source, target: {name}, items: [node id], own_tools?: [tool node id], seed_off?: [vm node id],
+           project?: {id} | {new: name} | null}
+    Response: {target, copied, pulled, borrowed_tools, referenced, files, rewrites, kept, parent, pins, tool_refs, binaries, checks, ok}
+    """
+    graph, p, e = _compose_plan(request.get_json(silent=True) or {})
+    return e or ok(composehelper.public(p))
+
+
+@api_v1.route("/compose", methods=["POST"])
+def compose():
+    """Create the container compose/preview describes (same body). 201 with the new container id and links; 400 with the blocking checks."""
+    body = request.get_json(silent=True) or {}
+    graph, p, e = _compose_plan(body)
+    if e:
+        return e
+    if not p["ok"]:
+        return err("bad_request", "; ".join(c["text"] for c in p["checks"] if c["level"] == "error"), 400)
+    try:
+        out = composehelper.apply(p, graph["container"], lambda: test_runner.reload_tests(force=True))
+    except composehelper.ComposeError as ex:
+        return err("compose_failed", str(ex), 500)
+    tid = out["container"]
+    new_dir = os.path.abspath(out["dir"])
+    with apphelpers.registry_lock:
+        loaded = sorted(m for m, i in apphelpers.testfile_registry.items()
+                        if testid.container_id(i.get("id"), i.get("system")) == tid)
+    out["loaded"] = len(loaded)
+    out["failed_loads"] = [f for f in test_runner.failed_loads
+                           if os.path.abspath(os.path.join(testsrcpaths.SOURCEDIR,
+                                                           *f["module"].split(".")[:-1])) == new_dir]
+    return ok(out, status=201, links={"container": f"/test/{tid}",
+                                      "refs": f"/api/v1/containers/{tid}/refs"})
+
+
+# ---------------------------------------------------------------- container registry + projects
+
+def _known_containers():
+    """Container ids of every loaded testlist's parent."""
+    _ensure_registry()
+    with apphelpers.registry_lock:
+        return {testid.container_id(i.get("id"), i.get("system"))
+                for i in apphelpers.testfile_registry.values()}
+
+
+@api_v1.route("/containers/scan", methods=["POST"])
+def containers_scan():
+    """Find container directories under sourcedir (a dir holding __testparent__.py) and register them; reload_tests() reads only registered dirs.
+    Copy or git-clone a container dir into sourcedir, then scan. A registered dir that's gone is dropped.
+    Response: {added: [{dir, container, error}], removed: [{dir, container}], kept: n, errors: [...],
+               orphans: [dirs with __testlist__*.py but no __testparent__.py], took_ms}
+    """
+    try:
+        summary = projecthelper.scan()
+    except projecthelper.ProjectError as ex:
+        return err("bad_request", str(ex), 400)
+    test_runner.reload_tests()
+    summary["failed_loads"] = len(test_runner.failed_loads)
+    return ok(summary)
+
+
+@api_v1.route("/git/inspect", methods=["POST"])
+def git_inspect():
+    """Stage a no-checkout clone of a git URL and report what adding it would cost. Writes nothing under sourcedir.
+    Body: {url, name?, depth?: 1 (default) | 0 for full history}
+    Response: {token, url, name, dest, dest_exists, download_bytes, file_count, tree_bytes, branch, commit, depth, has_testparent, took_ms}
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        depth = int(body.get("depth", 1) or 0)
+        return ok(githelper.inspect(body.get("url"), depth, body.get("name")), status=201)
+    except (githelper.GitError, ValueError) as ex:
+        return err("bad_request", str(ex), 400)
+
+
+@api_v1.route("/git/clone", methods=["POST"])
+def git_clone():
+    """Finish a /git/inspect: check the staged clone out into sourcedir/<name>, then scan for the new container.
+    Body: {token, name}. Response: {dest, name, scan: containers/scan summary}
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        out = githelper.clone(body.get("token"), (body.get("name") or "").strip())
+    except githelper.GitError as ex:
+        return err("bad_request", str(ex), 400)
+    try:
+        out["scan"] = projecthelper.scan()
+    except projecthelper.ProjectError as ex:
+        out["scan"] = {"error": str(ex)}
+    test_runner.reload_tests()
+    return ok(out, status=201)
+
+
+@api_v1.route("/git/stage/<token>", methods=["DELETE"])
+def git_discard(token):
+    """Drop a staged clone."""
+    try:
+        githelper.discard(token)
+    except githelper.GitError as ex:
+        return err("bad_request", str(ex), 400)
+    return ok({"discarded": token})
+
+
+@api_v1.route("/containers/registry")
+def containers_registry():
+    """Registered container directories (empty until the first reload seeds them or a scan runs)."""
+    return ok({"containers": projecthelper.list_registered()})
+
+
+def _bad_members(names):
+    known = _known_containers()
+    return sorted(n for n in names if n not in known)
+
+
+@api_v1.route("/projects", methods=["GET", "POST"])
+def projects():
+    """GET: every project with its member containers. POST {name, description?, members?: [container id]}: create one.
+    Members share registered objects: borrowed A/B pins (PUT /containers/<c>/ab with a peer's build id) and tool refs (PUT /containers/<c>/tool-refs).
+    """
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        members = body.get("members") or []
+        if not isinstance(members, list):
+            return err("bad_request", "members must be a list of container ids", 400)
+        bad = _bad_members(members)
+        if bad:
+            return err("not_found", f"unknown container(s): {', '.join(bad)}", 404)
+        try:
+            p = projecthelper.create_project(body.get("name"), body.get("description"), members)
+        except projecthelper.ProjectError as ex:
+            return err("bad_request", str(ex), 400)
+        return ok({"project": p}, status=201, links={"self": f"/api/v1/projects/{p['id']}"})
+    return ok({"projects": projecthelper.list_projects()})
+
+
+@api_v1.route("/projects/<int:pid>", methods=["GET", "PATCH", "DELETE"])
+def project(pid):
+    """GET one project; PATCH {name?, description?}; DELETE drops it (borrowed pins and tool refs between its members stop resolving)."""
+    p = projecthelper.get_project(pid)
+    if not p:
+        return err("not_found", f"no project {pid}", 404)
+    try:
+        if request.method == "PATCH":
+            body = request.get_json(silent=True) or {}
+            p = projecthelper.update_project(pid, name=body.get("name"),
+                                             description=body.get("description"))
+        elif request.method == "DELETE":
+            projecthelper.delete_project(pid)
+            return ok({"deleted": pid})
+    except projecthelper.ProjectError as ex:
+        return err("bad_request", str(ex), 400)
+    return ok({"project": p})
+
+
+@api_v1.route("/projects/<int:pid>/members", methods=["PUT"])
+def project_members(pid):
+    """{add?: [container id], remove?: [container id]}"""
+    if not projecthelper.get_project(pid):
+        return err("not_found", f"no project {pid}", 404)
+    body = request.get_json(silent=True) or {}
+    add, remove = body.get("add") or [], body.get("remove") or []
+    if not isinstance(add, list) or not isinstance(remove, list):
+        return err("bad_request", "add and remove must be lists of container ids", 400)
+    bad = _bad_members(add)
+    if bad:
+        return err("not_found", f"unknown container(s): {', '.join(bad)}", 404)
+    return ok({"project": projecthelper.set_members(pid, add=add, remove=remove)})
+
+
+@api_v1.route("/containers/<path:container>/projects")
+def container_projects(container):
+    """Projects the container belongs to, and the peers it can borrow builds and tool outputs from."""
+    children, e = _container_or_404(container)
+    if e:
+        return e
+    ps = projecthelper.projects_of(container)
+    peers = sorted({m for p in ps for m in p["members"]} - {container})
+    return ok({"container": container, "projects": ps, "peers": peers})
+
+
+def _vm_brief(entry, mod_by_path=None, latest_by_mod=None):
+    """VM config entry for the API: no raw CONFIG, plus test id, seed state, newest status. latest_by_mod = db.get_latest_by_cell_many result, else one query per entry."""
+    cfg = entry["config"]
+    seed = vmconfig.resolve(cfg.get("vm_seed"), cfg) if cfg.get("vm_seed") else None
+    nvr = os.path.join(seed, "nvr") if seed else None
+    mod = (mod_by_path or {}).get(os.path.abspath(entry["file"]))
+    if not mod:
+        latest = None
+    elif latest_by_mod is not None:
+        latest = latest_by_mod.get(mod, {}).get("")
+    else:
+        latest = db.get_latest_by_cell(mod).get("")
+    return {
+        "vm_id": entry["vm_id"], "function": entry["function"],
+        "test": _slug(mod) if mod else None, "module": mod,
+        "file": entry["file"], "container_dir": entry.get("container_dir"),
+        "tags": entry["tags"], "vm_meta": entry["vm_meta"], "box_cfg": entry["box_cfg"],
+        "boot_steps": entry["boot_steps"],
+        "hw": vmconfig.hw_facts(entry),
+        "vm_seed": seed,
+        "seed_files": (sorted(os.listdir(nvr)) if nvr and os.path.isdir(nvr) else []),
+        "latest": latest,
+    }
+
+
+def _mods_by_path():
+    with apphelpers.registry_lock:
+        return {os.path.abspath(m["__full_path__"]): mod
+                for mod, m in apphelpers.testfile_registry.items() if m.get("__full_path__")}
+
+
+def _vm_filter_args():
+    """where / tags_all / tags_any from query args: ?where=key=value (repeat; a,b = any of), ?tag=t (all of), ?any=t (any of)."""
+    where = {}
+    for w in request.args.getlist("where"):
+        if "=" not in w:
+            raise ValueError(f"where {w!r} is not key=value")
+        k, v = w.split("=", 1)
+        where[k.strip()] = [x for x in v.split(",")] if "," in v else v
+    return where, request.args.getlist("tag"), request.args.getlist("any")
+
+
+@api_v1.route("/vmconfigs", methods=["GET"])
+def vmconfigs_query():
+    """Registered VM configs matching a filter across containers (?container=<id> narrows). See _vm_filter_args."""
+    _ensure_registry()
+    try:
+        where, tags_all, tags_any = _vm_filter_args()
+    except ValueError as e:
+        return err("bad_request", str(e), 400)
+    cdir = None
+    if request.args.get("container"):
+        children, cdir = _container_dir(request.args["container"])
+        if children is None:
+            return err("not_found", f"Unknown container: {request.args['container']}", 404)
+    mods = _mods_by_path()
+    entries, errors = vmconfig.query(where, tags_all, tags_any, container_dir=cdir,
+                                     dirs=sorted({os.path.dirname(p) for p in mods}))
+    return ok({"vmconfigs": [_vm_brief(e, mods) for e in entries], "errors": errors,
+               "filter": {"where": where, "tag": tags_all, "any": tags_any}})
+
+
+@api_v1.route("/vmconfigs/import", methods=["GET"])
+def vmconfigs_import():
+    """{section: {key: value}} from a VM dir's 86box.cfg (?vm_dir=, under sourcedir) minus host/window entries."""
+    vm_dir = request.args.get("vm_dir") or ""
+    path = vm_dir if vm_dir.endswith(".cfg") else os.path.join(vm_dir, "86box.cfg")
+    path = os.path.abspath(path)
+    if not testsrcpaths.under_sourcedir(path):
+        return err("bad_request", "vm_dir must be under sourcedir", 400)
+    if not os.path.isfile(path):
+        return err("not_found", f"no 86box.cfg at {path}", 404)
+    nvr = os.path.join(os.path.dirname(path), "nvr")
+    return ok({"cfg_path": path, "box_cfg": vmconfig.parse_86box_cfg(path),
+               "nvr_files": sorted(os.listdir(nvr)) if os.path.isdir(nvr) else []})
+
+
+@api_v1.route("/vmconfigs/<path:test_id>/seed", methods=["POST"])
+def vmconfig_save_seed(test_id):
+    """Copy a VM config's VM dir nvr/ into its vm_seed. Stop the VM first (86Box writes nvr/ on exit). Body {"from_dir"?} overrides the VM dir from the cfg/start step."""
+    _vmconfigs_cache.clear()
+    full_path = _full_path_reloading(test_id)
+    if not full_path:
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    cfg = _extract_config(full_path) or {}
+    if not cfg.get("vm_config"):
+        return err("bad_request", f"{test_id} is not a VM config", 400)
+    body = request.get_json(silent=True) or {}
+    src = os.path.abspath(body.get("from_dir") or vmconfig.vm_dir_of(cfg) or "")
+    seed = vmconfig.resolve(cfg.get("vm_seed") or "", cfg)
+    if not seed or "{" in seed:
+        return err("bad_request", f"vm_seed does not resolve: {seed!r}", 400)
+    seed = os.path.abspath(seed)
+    for p in (src, seed):
+        if not testsrcpaths.under_sourcedir(p):
+            return err("bad_request", f"{p} is not under sourcedir", 400)
+    src_nvr = os.path.join(src, "nvr")
+    if not os.path.isdir(src_nvr) or not os.listdir(src_nvr):
+        return err("not_found", f"no nvr files in {src_nvr} (has the VM run and exited?)", 404)
+    running = []
+    try:
+        import subprocess
+        ps = subprocess.run(["pgrep", "-af", "--", f"-P {re.escape(src)}([[:space:]]|$)"],
+                            capture_output=True, text=True, timeout=5)
+        running = [l for l in ps.stdout.splitlines() if "pgrep" not in l]
+    except Exception:
+        pass
+    if running and not body.get("force"):
+        return err("conflict", "86Box is still running on that VM dir; it writes nvr/ when it "
+                   "exits, so stop it first (or pass force: true)", 409)
+    import shutil
+    dst_nvr = os.path.join(seed, "nvr")
+    if os.path.isdir(dst_nvr):
+        shutil.rmtree(dst_nvr)
+    os.makedirs(seed, exist_ok=True)
+    shutil.copytree(src_nvr, dst_nvr)
+    files = sorted(os.listdir(dst_nvr))
+    return ok({"vm_id": cfg.get("vm_id"), "from": src_nvr, "seed": dst_nvr, "files": files})
+
+
+@api_v1.route("/containers/<path:container>/vmconfigs", methods=["GET", "POST"])
+def container_vmconfigs(container):
+    """GET: container's VM configs and the tests running on them (vm_matrix cells with newest status). POST {vm_id, function?, from_vm_dir?, tags?, vm_meta?}: write a new VM config testlist."""
+    _ensure_registry()
+    children, cdir = _container_dir(container)
+    if children is not None and not cdir:
+        test_runner.reload_tests()
+        children, cdir = _container_dir(container)
+    if children is None or not cdir:
+        return err("not_found", f"Unknown container: {container}", 404)
+    if request.method == "POST":
+        _vmconfigs_cache.clear()
+        return _create_vmconfig(container, cdir)
+    # Built once, reused until a source .py changes (test_runner's signature covers testlists, parents
+    # and plans), a result is written (db_stamp), or the live hosts change. Seed saves clear it.
+    key = (container, test_runner._last_load[0] if test_runner._last_load else None,
+           dbhelper.db_stamp(), tuple(sorted(clusterhelper.live_workers())))
+    hit = _vmconfigs_cache.get(container)
+    if hit and hit[0] == key and key[1] is not None:
+        return ok(hit[1])
+    payload = _vmconfigs_payload(cdir, children)
+    _vmconfigs_cache[container] = (key, payload)
+    return ok(payload)
+
+
+_vmconfigs_cache = {}  # container -> (key, payload)
+
+
+def _vmconfigs_payload(cdir, children):
+    entries, errors = vmconfig.scan(cdir)
+    mods = _mods_by_path()
+    registry = vmconfig.modifiers_of(cdir)
+    wanted = {mods[os.path.abspath(e["file"])] for e in entries.values()
+              if os.path.abspath(e["file"]) in mods}
+    wanted |= {m for m in children if (apphelpers.testfile_registry.get(m) or {}).get("vm_matrix")}
+    latest_all = db.get_latest_by_cell_many(wanted)
+    try:
+        groups = apphelpers.run_groups(apphelpers.load_parent(cdir))
+    except apphelpers.ParentError:
+        groups = {}
+    consumers = []
+    for mod in sorted(children):
+        meta = apphelpers.testfile_registry.get(mod) or {}
+        if not meta.get("vm_matrix") or not meta.get("__full_path__"):
+            continue
+        cfg = _extract_config(meta["__full_path__"]) or {}
+        group = {"run_group": meta.get("run_group", ""), "watched": bool(meta.get("watched"))}
+        try:
+            ids = [c for c, _ in vmconfig.cells(cfg, cdir, registry, entries)]
+            dropped = vmconfig.excluded(cfg["vm_matrix"], entries, registry, cfg.get("guest_hw_req"))
+        except vmconfig.VmConfigError as e:
+            consumers.append({"test": _slug(mod), "error": str(e), **group})
+            continue
+        latest = {c: r for c, r in latest_all.get(mod, {}).items() if c in ids or c == ""}
+        default = (cfg.get("vm_matrix") or {}).get("default")
+        if default and default not in latest and "" in latest:
+            latest[default] = latest[""]
+        consumers.append({"test": _slug(mod), "function": cfg.get("function"),
+                          "description": cfg.get("description"),
+                          "default": (cfg.get("vm_matrix") or {}).get("default"),
+                          "guest_hw_req": cfg.get("guest_hw_req"),
+                          "excluded": [{"cell": c, "why": why} for c, why in dropped],
+                          "cells": [{"cell": c, "latest": latest.get(c)} for c in ids],
+                          **group})
+    return ({"vmconfigs": [_vm_brief({**entries[v], "container_dir": cdir}, mods, latest_all)
+                             for v in sorted(entries)],
+               "run_groups": [{"name": k, "label": g.get("label") or k,
+                               "description": g.get("description") or "",
+                               "batch": g.get("batch") is not False,
+                               "watched": bool(g.get("watched"))} for k, g in groups.items()],
+               "consumers": consumers, "errors": errors,
+               "demo_playlists": _demo_playlists(cdir, children),
+               "hosts": sorted(clusterhelper.live_workers()),
+               "archs": [a for a in hostflags.ARCH_TYPES if a != "NONE"]})
+
+
+@api_v1.route("/containers/<path:container>/group-tests", methods=["GET"])
+def container_group_tests(container):
+    """The container's distributed test groups (testlists with CONFIG["group"]) for the Group Tests section: per test its members,
+    flag, timeouts, description, tags and the newest group run of it; plus the live workers (name, flags) a group can be placed on."""
+    _ensure_registry()
+    children, cdir = _container_dir(container)
+    if children is None or not cdir:
+        return err("not_found", f"Unknown container: {container}", 404)
+    try:
+        recent = grouphelper.listing(container, limit=200)
+    except OSError:
+        recent = []
+    out = []
+    for mod in sorted(children):
+        cfg = _raw_config(_slug(mod)) or {}
+        spec = cfg.get("group")
+        if not isinstance(spec, dict):
+            continue
+        try:
+            members = grouphelper.parse_members(spec, {})
+            timeouts = grouphelper.timeouts_of(spec, {})
+        except ValueError as e:
+            out.append({"test": _slug(mod), "function": cfg.get("function"), "error": str(e)})
+            continue
+        last = next((g for g in recent if g["test_id"] == mod), None)
+        out.append({"test": _slug(mod), "function": cfg.get("function"), "description": cfg.get("description"),
+                    "tags": cfg.get("tags") or [], "members": [m["name"] for m in members],
+                    "host_flag": spec.get("host_flag") or cfg.get("host_flag"), "timeouts": timeouts,
+                    "session_s": cfg.get("session_s"), "mode": cfg.get("ham_mode"), "latest": last})
+    hosts = []
+    for h, info in sorted(clusterhelper.live_workers().items()) if isinstance(clusterhelper.live_workers(), dict) else []:
+        hosts.append({"host": h, "flags": (info or {}).get("flags", []) if isinstance(info, dict) else []})
+    return ok({"group_tests": out, "hosts": hosts})
+
+
+@api_v1.route("/containers/<path:container>/vm-grid", methods=["GET"])
+def container_vm_grid(container):
+    """Newest report of every vm_matrix test per VM config (cell) and system type (host_arch):
+    {systems: [...], vm_types: [...], slots: [A, B, ...], tests: [{test, module, label, default, cells: {vm_id: {system: run}}, slot_cells: {slot: {vm_id: {system: run}}}}]}, run = {report_id, path, status, start, host}.
+    cells = newest run on any build; slot_cells = newest run against each build slot.
+    """
+    _ensure_registry()
+    children, cdir = _container_dir(container)
+    if children is not None and not cdir:
+        test_runner.reload_tests()
+        children, cdir = _container_dir(container)
+    if children is None or not cdir:
+        return err("not_found", f"Unknown container: {container}", 404)
+    labels = _variant_labels(children)
+    tests, systems, vm_types = [], set(), set()
+    slot_of = buildhelper.report_slots(container)
+    for mod in sorted(children):
+        meta = apphelpers.testfile_registry.get(mod) or {}
+        if not meta.get("vm_matrix") or not meta.get("__full_path__"):
+            continue
+        cfg = _extract_config(meta["__full_path__"]) or {}
+        try:
+            ids = [c for c, _ in vmconfig.cells(cfg, cdir)]
+        except vmconfig.VmConfigError as e:
+            tests.append({"test": _slug(mod), "module": mod, "label": labels.get(mod, mod),
+                          "error": str(e), "cells": {}})
+            continue
+        latest = db.get_latest_by_cell_system(mod, ids + [""])
+        default = (cfg.get("vm_matrix") or {}).get("default")
+        for system, run in latest.pop("", {}).items():
+            if not default:
+                break
+            cur = latest.setdefault(default, {}).get(system)
+            if not cur or run["report_id"] > cur["report_id"]:
+                latest[default][system] = run
+        by_slot = db.get_latest_by_cell_system_slot(mod, ids + [""], slot_of)
+        for slot, sl in by_slot.items():
+            for system, run in sl.pop("", {}).items():
+                if not default:
+                    break
+                cur = sl.setdefault(default, {}).get(system)
+                if not cur or run["report_id"] > cur["report_id"]:
+                    sl[default][system] = run
+        vm_types.update(ids)
+        for c in ids:
+            systems.update(latest.get(c, {}))
+        tests.append({"test": _slug(mod), "module": mod, "label": labels.get(mod, mod),
+                      "default": default, "cells": {c: latest.get(c, {}) for c in ids},
+                      "slot_cells": {sl: {c: cells.get(c, {}) for c in ids} for sl, cells in by_slot.items()}})
+    return ok({"systems": sorted(systems), "vm_types": sorted(vm_types), "tests": tests,
+               "slots": list(buildhelper.container_slots(container))})
+
+
+@api_v1.route("/containers/<path:container>/vmdirs", methods=["GET"])
+def container_vmdirs(container):
+    """VM dirs in the container (subdir with an 86box.cfg, one level down) a new VM config can copy from."""
+    _ensure_registry()
+    children, cdir = _container_dir(container)
+    if children is None or not cdir:
+        return err("not_found", f"Unknown container: {container}", 404)
+    dirs = sorted(os.path.dirname(p) for p in
+                  __import__("glob").glob(os.path.join(cdir, "*", "86box.cfg")))
+    return ok({"dirs": dirs})
+
+
+def _create_vmconfig(container, cdir):
+    body = request.get_json(silent=True) or {}
+    vm_id = str(body.get("vm_id") or "").strip()
+    problems = vmconfig.validate({"vm_id": vm_id, "vm_meta": body.get("vm_meta") or {},
+                                  "steps": [{"action": "test_start_86box"}, {"id": "boot"}]})
+    if problems:
+        return err("bad_request", "; ".join(problems), 400)
+    entries, _ = vmconfig.scan(cdir)
+    if vm_id in entries:
+        return err("conflict", f"vm_id {vm_id!r} already exists ({entries[vm_id]['file']})", 409)
+    path = os.path.join(cdir, f"__testlist__vm_{vm_id.replace('-', '_').replace('.', '_')}.py")
+    if os.path.exists(path):
+        return err("conflict", f"{path} already exists", 409)
+    box_cfg = None
+    seed_from = None
+    if body.get("from_vm_dir"):
+        src = os.path.abspath(body["from_vm_dir"])
+        if not testsrcpaths.under_sourcedir(src) or not os.path.isfile(os.path.join(src, "86box.cfg")):
+            return err("bad_request", f"from_vm_dir {src} has no 86box.cfg under sourcedir", 400)
+        box_cfg = vmconfig.parse_86box_cfg(os.path.join(src, "86box.cfg"))
+        seed_from = os.path.join(src, "nvr") if os.path.isdir(os.path.join(src, "nvr")) else None
+    parent = apphelpers.load_parent(cdir)
+    cfg = vmconfig.stub_config(cdir, parent["name"], vm_id, function=body.get("function"),
+                               box_cfg=box_cfg, tags=body.get("tags"), vm_meta=body.get("vm_meta"))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(vmconfig.stub_source(cfg, vm_id))
+    seed = vmconfig.resolve(cfg["vm_seed"], cfg)
+    os.makedirs(os.path.join(seed, "nvr"), exist_ok=True)
+    copied = []
+    if seed_from:
+        import shutil
+        for name in sorted(os.listdir(seed_from)):
+            shutil.copy2(os.path.join(seed_from, name), os.path.join(seed, "nvr", name))
+            copied.append(name)
+    test_runner.reload_tests()
+    mod = _mods_by_path().get(os.path.abspath(path))
+    slug = _slug(mod) if mod else None
+    return ok({"vm_id": vm_id, "file": path, "test": slug, "seed": seed, "seed_files": copied,
+               "testbuilder": f"/testbuilder/{slug}" if slug else None}, status=201)
 
 
 @api_v1.route("/containers/<path:container>/ab", methods=["GET", "PUT"])
 def container_ab(container):
-    """Which build slot A and slot B resolve to on a platform (?platform=,
-    default this host): the pinned build, else the newest build in that
-    slot's list that runs there.
-
-    PUT {"A": id|null, "B": id|null, "platform"?}: an id pins that build
-    (the user override); null unpins, back to newest-for-platform."""
+    """Which build slot A and B resolve to on a platform (?platform=, default this host): the pinned build, else the newest in the slot's list that runs there.
+    PUT {"A": num|"owner@num"|null, "B": ..., "platform"?, "output_key"?}: id pins in its own lane; null unpins that slot in lane output_key (every lane if omitted).
+    Response: {"ab": {lane: {"A": build, "B": build}}, "pinned": {lane: {"A": bool, ...}}, "lanes": {lane: display name},
+    "warnings": {lane: {"A": text}}, "follow_latest": bool}; warnings lists only slots whose newest build (or pin) has no stored file.
+    follow_latest: PARENT["ab_follow_latest"] -- every slot is its newest build and PUT refuses pins (null still unpins).
+    """
     children, e = _container_or_404(container)
     if e:
         return e
@@ -1974,36 +3936,53 @@ def container_ab(container):
     if request.method == "PUT":
         body = dict(request.get_json(silent=True) or {})
         platform = body.pop("platform", None) or platform
-        unknown = sorted(set(body) - set(buildhelper.SLOTS))
+        output_key = (body.pop("output_key", None) or "").strip() or None
+        unknown = sorted(set(body) - set(buildhelper.container_slots(container)))
         if unknown:
             return err("bad_request", f"unknown slot(s): {', '.join(unknown)}", 400)
         try:
             for slot, bid in body.items():
-                buildhelper.set_ab(container, slot, bid, platform=platform)
+                buildhelper.set_ab(container, slot, bid, platform=platform,
+                                   output_key=output_key)
         except (buildhelper.BuildError, ValueError) as ex:
             return err("bad_request", str(ex), 400)
     platform = platform or buildhelper.host_platform()
-    state = buildhelper.slot_state(container, platform)
+    state = buildhelper.lane_state(container, platform)
     return ok({"platform": platform,
-               "ab": {s: st["build"] for s, st in state.items()},
-               "pinned": {s: st["pinned"] for s, st in state.items()}})
+               "follow_latest": buildhelper.follows_latest(container),
+               "lanes": {k: buildhelper.lane_label(k) for k in state},
+               "ab": {k: {s: st["build"] for s, st in lane.items()} for k, lane in state.items()},
+               "pinned": {k: {s: st["pinned"] for s, st in lane.items()}
+                          for k, lane in state.items()},
+               "warnings": {k: {s: st["warning"] for s, st in lane.items() if st["warning"]}
+                            for k, lane in state.items()
+                            if any(st["warning"] for st in lane.values())}})
 
 
 @api_v1.route("/containers/<path:container>/build-input", methods=["GET", "PUT"])
 def container_build_input(container):
-    """Per-slot CONFIG overrides a build_tool run merges in when launched as
-    "Build A"/"Build B" (e.g. {"target_branch": "some-other-branch"}).
-    GET: {"build_input": {"A": {...}, "B": {...}}}.
-    PUT: {"A": {key: value, ...}?, "B": {...}?} -- either or both slots;
-    an empty object clears that slot's overrides."""
+    """Per-slot CONFIG overrides merged into a build_tool run launched as "Build A"/"Build B" (e.g. {"target_branch": "some-other-branch"}).
+    GET: {"build_input": {"A": {...}, "B": {...}}}. PUT: {"A": {key: value}?, "B": {...}?}; empty object clears that slot.
+    build_mode (asis|pull), build_src_kind (git|dir), build_src_path, build_remote, build_ref are validated (buildhelper.SOURCE_INPUT_KEYS); blanks dropped.
+    """
     children, e = _container_or_404(container)
     if e:
         return e
     if request.method == "PUT":
         body = request.get_json(silent=True) or {}
-        unknown = sorted(set(body) - set(buildhelper.SLOTS))
+        unknown = sorted(set(body) - set(buildhelper.container_slots(container)))
         if unknown:
             return err("bad_request", f"unknown slot(s): {', '.join(unknown)}", 400)
+        # a slot's build_workdir is written by the build: it must stay inside this container
+        _, dirpath = _container_dir(container)
+        for slot, overrides in body.items():
+            workdir = str((overrides or {}).get("build_workdir") or "").strip()
+            if dirpath and workdir and "{" not in workdir:
+                if projecthelper.outside_writes(dirpath, [("build_workdir", workdir)]):
+                    return err("bad_request",
+                               f"slot {slot}: build_workdir {workdir} is outside {dirpath}; "
+                               f"a container builds only inside its own directory "
+                               f"(or a host-local path outside /testsrc)", 400)
         for slot, overrides in body.items():
             try:
                 buildhelper.set_build_input(container, slot, overrides or {})
@@ -2014,9 +3993,7 @@ def container_build_input(container):
 
 @api_v1.route("/containers/<path:container>/build-runs")
 def container_build_runs(container):
-    """Reports of this container keyed by the build they ran:
-    ?group_by=commit (git sha, dirty trees kept apart) or ?group_by=md5
-    (the exact bytes). Omitted: a flat newest-first list."""
+    """Reports of this container by build: ?group_by=commit (git sha, dirty kept apart) | md5; omitted = flat newest-first list."""
     children, e = _container_or_404(container)
     if e:
         return e
@@ -2044,37 +4021,36 @@ def _variant_labels(children):
     return out
 
 
+@api_v1.route("/tests/<path:test_id>/cells")
+def test_cells(test_id):
+    """Cascade cells this testlist can be queued as (POST /runs "cell"); empty without CONFIG["cascade"]."""
+    if not _meta(test_id):
+        return err("not_found", f"Unknown test: {test_id}", 404)
+    cfg = _raw_config(test_id)
+    if cfg is None:
+        return err("not_found", f"No config file on disk for: {test_id}", 404)
+    try:
+        parent = cascade.parent_for(_full_path(test_id))
+        name, spec = cascade.cascade_of(cfg, parent)
+        cells = cascade.cells(cfg, parent, os.path.dirname(_full_path(test_id)))
+    except (cascade.CascadeError, apphelpers.ParentError) as e:
+        return err("bad_request", str(e), 400)
+    latest = db.get_latest_by_cell(_resolve(test_id), [c for c, _ in cells] + [""])
+    if cascade.is_vm_matrix(cfg):
+        name, spec = "vm_matrix", cfg["vm_matrix"]
+        if spec.get("default") and spec["default"] not in latest and "" in latest:
+            latest[spec["default"]] = latest[""]
+    return ok({"id": test_id, "cascade": name, "default": (spec or {}).get("default"),
+               "cells": [{"cell": c, "description": d, "latest": latest.get(c)}
+                         for c, d in cells]},
+              links=_test_links(test_id))
 
-
-
-
-
-
-# routes for reports access
 
 @api_v1.route("/tests/<path:test_id>/matrix")
 def test_matrix(test_id):
-    """Step-matrix view: CONFIG["steps"] enumerated 1..N (same numbering
-    test_runner.run_tests uses) joined against the latest report's per-step
-    status, for whatever optional grouping labels the testlist declares.
-
-    Entirely additive/optional: a testlist with no top-level
-    CONFIG["step_matrix"] and no step-level "group"/"subgroup"/"phase"
-    still returns a valid response (step_matrix: null, those fields null
-    per step) -- the step-matrix viewer falls back to a flat table for it.
-    Nothing here is read by test_runner or any existing route.
-
-    Lazy reload_tests(): without ANY reload this 404s with a misleading
-    "No config file on disk" for a test whose registry entry hasn't been
-    (re)populated yet by some OTHER route in this process's lifetime (e.g.
-    this is the first request hit after a /reload) -- but this endpoint is
-    polled every ~2s by the step-matrix viewer while a run is watched, and
-    reload_tests() clears + re-imports the WHOLE 258-testlist registry, so
-    calling it unconditionally on every poll turned a rare cold-start gap
-    into constant registry churn -- which is what surfaced a separate,
-    pre-existing unguarded-read race in app.py's test_details() (a KeyError
-    when its own reload_tests() call there raced one from here). Only
-    reload here if the lookup actually misses, and only once.
+    """Step-matrix view: CONFIG["steps"] numbered 1..N (as test_runner.run_tests) joined with the latest report's per-step status and optional grouping labels
+    (CONFIG["step_matrix"], step "group"/"subgroup"/"phase"; step_matrix null and fields null when absent).
+    Reloads the registry only once, on a lookup miss (polled every ~2s).
     """
     meta = _meta(test_id)
     if not meta:
@@ -2090,11 +4066,6 @@ def test_matrix(test_id):
     if cfg is None:
         return err("not_found", f"No config file on disk for: {test_id}", 404)
 
-    # Enumerated 1..N to line up with the report's step numbers, so this has
-    # to be the EXPANDED list -- the numbering the runner used. A testlist
-    # built from plan templates holds a handful of reference entries on disk,
-    # and numbering those would put step 3 of 35 against a report that has
-    # 173 steps.
     expanded, _notes = stepplan.resolve_config(cfg, _full_path(test_id), strict=False)
     raw_steps = expanded.get("steps", [])
     modname = _resolve(test_id) or test_id
@@ -2124,22 +4095,16 @@ def test_matrix(test_id):
             "phase":        step.get("phase"),        # "build" | "run" | "postprocess" | None
             "group":        step.get("group"),
             "subgroup":     step.get("subgroup"),
-            "rerun_anchor": step.get("rerun_anchor"),  # reserved, unused today
+            "rerun_anchor": step.get("rerun_anchor"),
             "status":       live.get("status"),
             "duration":     live.get("duration"),
-            # The expanded list is the only place a per-cell pause is visible:
-            # on disk it is one key inside one override inside one entry, and
-            # the testbuilder's banded view collapses all 165 of them into a
-            # single row. Carried here with the provenance the pause endpoint
-            # needs to write it back.
             "pause_on":     bool(test_runner._pause_flag(step.get("pause_on", False))),
             "origin":       step.get(stepplan.ORIGIN_KEY) or {},
         })
 
     return ok({
         "id":          test_id,
-        "module":      modname,  # resolved dot-path -- matches progress_state.testname,
-                                  # for the viewer to tell whether a live run IS this test
+        "module":      modname,  # resolved dot-path (matches progress_state.testname)
         "step_matrix": cfg.get("step_matrix"),
         "steps":       steps,
         "report":      report_summary,
@@ -2152,24 +4117,13 @@ def _prune_override(container, key):
         container.pop(key)
 
 
-# Moved to stepplan so the draft store can write through it too.
 _pause_target = stepplan.step_target
 
 
 @api_v1.route("/tests/<path:test_id>/steps/<int:index>/pause", methods=["POST"])
 def set_step_pause(test_id, index):
-    """Set or clear pause_on for ONE step of the EXPANDED list.
-
-    Body: {"pause_on": true|false}. `index` is the 1-based number the runner
-    and the report use -- the number a person actually has in hand ("pause it
-    at step 220"), which for a plan-driven testlist is not an index into
-    anything on disk. Mapping it back to the one key in the one entry that
-    controls it is the whole job here; see _pause_target.
-
-    The write is verified by re-expanding and reading the flag back off step
-    `index` before this returns success: an override that landed on the wrong
-    cell would otherwise show up as a run that sails past the step you asked
-    it to stop at, an hour later.
+    """Set/clear pause_on for ONE step of the EXPANDED list. Body: {"pause_on": true|false}. `index` = 1-based runner/report number, mapped to the controlling key in the on-disk entry (_pause_target).
+    Verified by re-expanding and reading the flag back off step `index` before success.
     """
     meta = _meta(test_id)
     if not meta:
@@ -2196,15 +4150,14 @@ def set_step_pause(test_id, index):
                    f"({origin.get('error') or 'unexpanded reference'})", 400)
 
     try:
-        target = _pause_target(entries[pos - 1], origin)
-    except KeyError as e:
+        target = _pause_target(entries[pos - 1], origin, pause=True)
+    except (KeyError, stepplan.PlanError) as e:
         return err("bad_request", str(e), 400)
 
     if want:
         target["pause_on"] = True
     else:
         target.pop("pause_on", None)
-        # Leave no empty {} behind in the file when the last flag comes off.
         entry = entries[pos - 1]
         for block in ("override", "cell_override"):
             for key, val in list((entry.get(block) or {}).items()):
@@ -2220,7 +4173,6 @@ def set_step_pause(test_id, index):
     stepplan.clear_plan_cache()
     test_runner.reload_tests()
 
-    # Read it back off the expansion rather than trusting the write.
     check = _extract_config(full_path)
     rechecked, _n = stepplan.resolve_config(check, full_path, strict=False)
     got = (rechecked.get("steps") or [])[index - 1] if index <= len(
@@ -2273,16 +4225,6 @@ def get_report_html(report_id):
         return redirect(f"/reports/{path}")
 
 
-
-
-
-
-
-
-
-
-# extra junk to help with looking for drivers, CC65 compile uses some of this
-
 @api_v1.route("/tests/<path:test_id>/dirlist", methods=["POST"])
 def teststep_dirlist(test_id):
     config = request.get_json(silent=True) or _raw_config(test_id) or {}
@@ -2330,23 +4272,12 @@ def scan_drivers(test_id):
     return ok({"src_dir": src_dir, "exists": exists, "drivers": drivers})
 
 
-
-
-
-
-
-
-
-
-# helpers for live instances
-
 _TEXT_CAPABILITIES = ("ocr", "tty", "screentext")
 _WRITE_CAPABILITIES = ("keys",)
 
 
 def _load_liveview():
-    """refresh once on each veiw for whatever running instance is queried
-    """
+    """Refresh once per view for the queried running instance."""
     helper_file = os.path.join(TESTSRC_HELPERDIR, "liveview.py")
     if not os.path.isfile(helper_file):
         return None, ("this project has no pyhelpers/liveview.py, so it cannot "
@@ -2391,37 +4322,51 @@ def list_instances():
     }, links={"self": "/api/v1/instances", "runs": "/api/v1/runs"})
 
 
+_capture_locks = {}
+_capture_locks_guard = __import__("threading").Lock()
+
+
+def _capture_lock(iid):
+    with _capture_locks_guard:
+        return _capture_locks.setdefault(iid, __import__("threading").Lock())
+
+
 @api_v1.route("/instances/<path:iid>/screenshot")
 def instance_screenshot(iid):
-    """return screen capture as png to browser
-    """
+    """Screen capture as png."""
     mod, e = _load_liveview()
     if e:
         return err("not_supported", e, 501)
 
-    okflag, res = mod.screenshot(iid)
-    if not okflag:
-        if str(res).startswith("unknown instance"):
-            return err("not_found", res, 404)
-        return err("capture_failed", res, 409)
+    with _capture_lock(iid):
+        okflag, res = mod.screenshot(iid)
+        if not okflag:
+            if str(res).startswith("unknown instance"):
+                return err("not_found", res, 404)
+            return err("capture_failed", res, 409)
+        try:
+            with open(res, "rb") as f:
+                png = f.read()
+        except OSError as ex:
+            return err("capture_failed", f"capture vanished before it was read: {ex}", 409)
 
     if request.args.get("format") == "json":
         return ok({"instance": iid, "image": res,
-                   "bytes": os.path.getsize(res)},
+                   "bytes": len(png)},
                   links=_instance_links(iid, ["screenshot", "ocr"]))
 
+    import io
     from flask import send_file
-    # A live view is the current frame; a cached one is worse than useless.
-    resp = send_file(res, mimetype="image/png", max_age=0)
+    resp = send_file(io.BytesIO(png), mimetype="image/png", max_age=0)
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
 @api_v1.route("/instances/<path:iid>/media", methods=["GET", "POST"])
 def instance_media(iid):
-    """GET  lists drive slots. POST swaps:
-        {"op": "attach", "device": "floppy0", "path": "/testsrc/images/x.img"}
-        {"op": "detach", "device": "ide1-cd0"}
+    """GET: drive slots. POST swaps:
+    {"op": "attach", "device": "floppy0", "path": "/testsrc/images/x.img"}
+    {"op": "detach", "device": "ide1-cd0"}
     """
     mod, e = _load_liveview()
     if e:
@@ -2466,17 +4411,12 @@ def instance_media(iid):
 
 @api_v1.route("/instances/<path:iid>/keys", methods=["POST"])
 def instance_keys(iid):
-    """Type into a running guest.
-
-    any combination, applied in this order:
-        {"text":  "dir /w"}            type a string, character by character
-        {"key":   "f3"}                one key token. modifiers allowed:
-                                       "ret", "ctrl-alt-del", "shift-a"
-        {"keys":  ["f3", "ret"]}       a sequence , list, or "f3, ret"
-        {"enter": true}                append a newline/carriagereturn
-        {"delay": 0.05}                delay seconds between keysend
-
-        newlines not sent by default must be specified enter-true.
+    """Type into a running guest; any combination, applied in this order:
+        {"text":  "dir /w"}            type a string
+        {"key":   "f3"}                one key token (modifiers allowed: "ret", "ctrl-alt-del", "shift-a")
+        {"keys":  ["f3", "ret"]}       a sequence: list or "f3, ret"
+        {"enter": true}                append a newline/carriage return (not sent by default)
+        {"delay": 0.05}                seconds between keys
     """
     mod, e = _load_liveview()
     if e:
@@ -2515,13 +4455,11 @@ def instance_keys(iid):
 
 @api_v1.route("/instances/<path:iid>/<capability>")
 def instance_capability(iid, capability):
-    """text mode returns from liveview. mostly screen OCR for now
-    """
+    """Text mode from liveview (screen OCR for now)."""
     mod, e = _load_liveview()
     if e:
         return err("not_supported", e, 501)
 
-    # capture "unknown" return val
     if capability in _WRITE_CAPABILITIES:
         return err("method_not_allowed",
                    f"'{capability}' is a write capability — use "
@@ -2543,7 +4481,6 @@ def instance_capability(iid, capability):
     if not okflag:
         if str(res).startswith("unknown instance"):
             return err("not_found", res, 404)
-        # old bug maybe fixed now. "has no X capability" . a state conflict
         return err("no_capability" if "capability" in str(res) else "read_failed",
                    res, 409)
 
@@ -2571,14 +4508,20 @@ def get_instance(iid):
     return ok(inst, links=_instance_links(iid, caps))
 
 
-# helpers for the "self & friends" host section -- see & friends
-# up above are per-instance emulator processes; this is the machines running
-# the testrunner itself, for when several NFS-sharing instances are up.
+_nodestatus_cache = (None, None)   # (mtime, module)
+
 
 def _load_nodestatus():
+    global _nodestatus_cache
     helper_file = os.path.join(TESTSRC_HELPERDIR, "nodestatus.py")
     if not os.path.isfile(helper_file):
         return None, "this project has no pyhelpers/nodestatus.py, so it cannot report hosts"
+    try:
+        mtime = os.stat(helper_file).st_mtime
+    except OSError as e:
+        return None, f"cannot stat nodestatus.py: {e}"
+    if _nodestatus_cache[0] == mtime:
+        return _nodestatus_cache[1], None
     import importlib.util
     spec = importlib.util.spec_from_file_location("project_nodestatus", helper_file)
     mod = importlib.util.module_from_spec(spec)
@@ -2586,20 +4529,333 @@ def _load_nodestatus():
         spec.loader.exec_module(mod)
     except Exception as e:
         return None, f"failed to load nodestatus.py: {type(e).__name__}: {e}"
+    _nodestatus_cache = (mtime, mod)
     return mod, None
 
 
 @api_v1.route("/nodes")
 def list_nodes():
-    """every host running this framework against the shared NFS mounts that has
-    checked in recently -- see nodestatus.py for the write side"""
+    """Hosts that checked in recently against the shared NFS mounts (write side: nodestatus.py)."""
     mod, e = _load_nodestatus()
     if e:
         return err("not_supported", e, 501)
 
     nodes = mod.list_nodes()
+    hmap = hostflags.load_host_map()
+    pri = hostflags.load_priority()
+    active = hostflags.load_settings()
+    want = hostflags.wanted_settings()
+    workers = clusterhelper.live_workers()
+    manager = clusterhelper.manager_host()
+    urls = clusterhelper.load_url_overrides()
+    for n in nodes:
+        name = n.get("hostname")
+        n["priority"] = hostflags.is_priority(name, pri)
+        # ROLE: mapped role, else detected
+        hb = clusterhelper._find_worker(name, workers) or {}
+        n["worker_name"] = hb.get("host")
+        n["role"] = hostflags.role_of(name, active) or hb.get("role")
+        n["role_source"] = "manual" if hostflags._key_in(name, active["roles"]) else "auto"
+        n["role_wanted"] = hostflags._key_in(name, want["roles"]) and hostflags.role_of(name, want)
+        n["ntp"] = hostflags.ntp_on(name, active)
+        n["ntp_wanted"] = hostflags.ntp_on(name, want)
+        n["ntp_status"] = hb.get("ntp_status")
+        n["ip"] = hb.get("ip")
+        n["url"], n["url_source"] = clusterhelper.host_url(name, hb, urls) if hb else (None, "not heartbeating")
+        n["url_candidates"] = hb.get("api_candidates") or []
+        n["preferred_manager"] = hostflags.is_preferred_manager(name, active)
+        n["preferred_manager_wanted"] = hostflags.is_preferred_manager(name, want)
+        n["is_manager"] = bool(manager) and hostflags._host_key(manager) == hostflags._host_key(name)
+        arch = hmap.get(n.get("hostname"))
+        n["host_arch"] = arch
+        if arch:
+            n["host_flags"] = hostflags.expand(arch)
+            if n.get("host_flags_source") != "env":
+                n["host_flags_source"] = "manual"
     return ok({
         "nodes": nodes,
         "count": len(nodes),
         "stale_after_seconds": mod.STALE_AFTER,
-    }, links={"self": "/api/v1/nodes"})
+        "arch_types": list(hostflags.ARCH_TYPES),
+        "priority_hosts": pri,
+        "role_types": list(hostflags.ROLE_TYPES),
+        "cluster_settings": _cluster_settings_state(),
+    }, links={"self": "/api/v1/nodes", "priority": "/api/v1/cluster/priority",
+              "settings": "/api/v1/cluster/settings"})
+
+
+def _cluster_settings_state():
+    req = hostflags.load_settings_request()
+    lease = clusterhelper._read(clusterhelper.LEASE_FILE) or {}
+    idle, why = clusterhelper.cluster_idle()
+    return {"active": hostflags.load_settings(),
+            "pending": req,
+            "pending_wait": None if not req or idle else why,
+            "manager": clusterhelper.manager_host(),
+            "handover_wait": lease.get("handover_wait")}
+
+
+@api_v1.route("/cluster/ntp")
+def cluster_ntp():
+    """NTP mesh (live NTP-on MANAGER-capable hosts, not docker) and per-host-OS join config (run once per host as root, see /testsrc/ntp_cluster_setup.md). ?host=<name> omits that host from its own server list; ?subnet=192.168.1.0/24 sets who servers answer."""
+    servers = clusterhelper.ntp_servers()
+    me_ = (request.args.get("host") or "").strip()
+    others = [s["ip"] for s in servers if hostflags._host_key(s["host"]) != hostflags._host_key(me_)]
+    subnet = request.args.get("subnet") or "192.168.1.0/24"
+    net, _, bits = subnet.partition("/")
+    mask = ".".join(str((0xFFFFFFFF << (32 - int(bits or 24)) >> i) & 0xFF) for i in (24, 16, 8, 0))
+    all_ips = [s["ip"] for s in servers]
+    cfg = {
+        "chrony_server": "\n".join(["# testrunner cluster NTP mesh"] +
+                                    [f"server {ip} iburst" for ip in others] +
+                                    ["local stratum 10 orphan", f"allow {subnet}"]),
+        "chrony_client": "\n".join(["# testrunner cluster NTP mesh"] +
+                                    [f"server {ip} iburst" for ip in all_ips]),
+        "ntpd_server": "\n".join(["# testrunner cluster NTP mesh"] +
+                                  [f"server {ip} iburst" for ip in others] +
+                                  ["tos orphan 10", f"restrict {net} mask {mask} nomodify notrap"]),
+        "ntpd_client": "\n".join(["# testrunner cluster NTP mesh"] +
+                                  [f"server {ip} iburst" for ip in all_ips]),
+        "windows_client": "\n".join([
+            r'reg add HKLM\SYSTEM\CurrentControlSet\Services\W32Time\Config /v MinPollInterval /t REG_DWORD /d 6 /f',
+            r'reg add HKLM\SYSTEM\CurrentControlSet\Services\W32Time\Config /v MaxPollInterval /t REG_DWORD /d 10 /f',
+            'w32tm /config /manualpeerlist:"' + " ".join(f"{ip},0x8" for ip in all_ips)
+            + '" /syncfromflags:manual /update',
+            "net stop w32time", "net start w32time", "w32tm /resync /rediscover"]),
+    }
+    return ok({"servers": servers, "subnet": subnet, "configs": cfg},
+              links={"setup": "/testsrc/ntp_cluster_setup.md"})
+
+
+@api_v1.route("/cluster/settings", methods=["GET", "PUT"])
+def cluster_settings():
+    """Roles, preferred manager and per-host NTP. PUT one change: {"host", "role": "MANAGER+WORKER"|"WORKER"|"MANAGER"|null}, {"host", "ntp": true|false} or {"preferred_manager": host|null}; takes effect when the cluster is idle (shown "pending")."""
+    if request.method == "PUT":
+        body = request.get_json(silent=True) or {}
+        change = {k: body[k] for k in ("host", "role", "ntp", "preferred_manager") if k in body}
+        if not any(k in change for k in ("role", "ntp", "preferred_manager")):
+            return err("bad_request", "give one of 'role', 'ntp' or 'preferred_manager'", 400)
+        want = hostflags.wanted_settings()
+        workers = clusterhelper.live_workers()
+        try:
+            if "role" in change:
+                role = hostflags.normalize_role(change["role"])
+                want["roles"].pop(hostflags._key_in(change.get("host") or "", want["roles"]), None)
+                if role:
+                    want["roles"][str(change.get("host") or "")] = role
+            pm = change.get("preferred_manager") if "preferred_manager" in change else want["preferred_manager"]
+            if pm:
+                role = hostflags.role_of(pm, want) or (clusterhelper._find_worker(pm, workers) or {}).get("role")
+                if not role:
+                    raise ValueError(f"{pm} has no known role (not checked in, not mapped)")
+                if "MANAGER" not in hostflags.ROLE_TYPES[role]:
+                    raise ValueError(f"{pm} is the preferred manager and would have role {role}; "
+                                     "give it a MANAGER role or pick another preferred manager first")
+            hostflags.request_settings(change, by=clusterhelper.me())
+        except ValueError as e:
+            return err("bad_request", str(e), 400)
+        except OSError as e:
+            return err("write_failed", f"could not write {hostflags.SETTINGS_REQUEST_FILE}: {e}", 500)
+        clusterhelper.apply_pending_settings()
+    return ok(_cluster_settings_state())
+
+
+@api_v1.route("/cluster/priority", methods=["GET", "PUT"])
+def cluster_priority():
+    """Priority group: hosts (or globs) the planner fills first. PUT {"add": name} or {"remove": name}."""
+    if request.method == "PUT":
+        body = request.get_json(silent=True) or {}
+        on = "add" in body
+        try:
+            hostflags.set_priority(body.get("add") if on else body.get("remove"), on)
+        except ValueError as e:
+            return err("bad_request", str(e), 400)
+        except OSError as e:
+            return err("write_failed", f"could not write {hostflags.PRIORITY_FILE}: {e}", 500)
+    return ok({"hosts": hostflags.load_priority()})
+
+
+@api_v1.route("/cluster/host-urls", methods=["GET", "PUT"])
+def cluster_host_urls():
+    """Where a browser reaches each host (clusterhelper.host_url): URL in use, source, advertised. PUT {"host": name, "url": "http://addr:port"} pins one ("" clears)."""
+    if request.method == "PUT":
+        body = request.get_json(silent=True) or {}
+        try:
+            clusterhelper.set_url_override(body.get("host"), body.get("url"))
+        except ValueError as e:
+            return err("bad_request", str(e), 400)
+        except OSError as e:
+            return err("write_failed", f"could not write {clusterhelper.URLS_FILE}: {e}", 500)
+    urls = clusterhelper.load_url_overrides()
+    hosts = {}
+    for h, hb in sorted(clusterhelper.live_workers().items()):
+        url, source = clusterhelper.host_url(h, hb, urls)
+        hosts[h] = {"url": url, "source": source, "public_url": hb.get("public_url"),
+                    "candidates": hb.get("api_candidates") or [], "container": bool(hb.get("container"))}
+    return ok({"hosts": hosts, "overrides": urls, "me": clusterhelper.me()})
+
+
+@api_v1.route("/ping")
+def ping():
+    """Host name answering at this address (open to any origin; used by the Instances page)."""
+    resp, status = ok({"host": clusterhelper.me()})
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, status
+
+
+def _worker_proxy(fn, *fields):
+    """Run a clusterremote.proxy_* call for a HTTP-transport worker; fields are read from the JSON body."""
+    body = request.get_json(silent=True) or {}
+    try:
+        return ok(fn(*[body.get(f) for f in fields]))
+    except (ValueError, TypeError) as e:
+        return err("bad_request", str(e), 400)
+    except OSError as e:
+        return err("write_failed", f"{type(e).__name__}: {e}", 500)
+
+
+def _hub_call(fn):
+    """Run a clusterhub call with the JSON body; ValueError -> 400."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return err("bad_request", "JSON object required", 400)
+    try:
+        return ok(fn(body))
+    except (ValueError, TypeError, KeyError) as e:
+        return err("bad_request", f"{type(e).__name__}: {e}", 400)
+
+
+@api_v1.route("/cluster/hub/join", methods=["POST"])
+def cluster_hub_join():
+    """Manager hub: a node announces itself after reading the lease-file beacon. {"host", "sent_at"} -> {"active", "epoch", "manager", "clock_skew", ...}; active=false = not the manager."""
+    return _hub_call(clusterhub.HUB.join)
+
+
+@api_v1.route("/cluster/hub/sync", methods=["POST"])
+def cluster_hub_sync():
+    """Manager hub, once per TICK per node: {"host", "hb", "ready", "done": {key: record}} -> {"item", "stops", "controls", "done_ack", ...}."""
+    return _hub_call(clusterhub.HUB.sync)
+
+
+@api_v1.route("/cluster/hub/workers")
+def cluster_hub_workers():
+    """Manager hub: live workers {host: heartbeat}, for pages served by other nodes. active=false on a host that is not the manager."""
+    if not clusterhub.HUB.active:
+        return ok({"active": False, "workers": {}})
+    return ok({"active": True, "workers": clusterhelper.live_workers()})
+
+
+@api_v1.route("/cluster/hub/state")
+def cluster_hub_state():
+    """Manager hub internals: epoch, nodes (seconds since last sync), queued / handed-over items, undelivered done records."""
+    return ok(clusterhub.HUB.summary())
+
+
+@api_v1.route("/cluster/hub/request", methods=["POST"])
+def cluster_hub_request():
+    """A node forwards a batch submit / cancel: {"name": "submit__<id>.json", "payload"} -> filed in cluster/requests/ on this (manager's) mount."""
+    def file_it(body):
+        if not clusterhub.HUB.active:
+            return {"ok": False}
+        name = body.get("name")
+        if not isinstance(name, str) or not clusterhub.REQUEST_FILE.fullmatch(name) or not isinstance(body.get("payload"), dict):
+            raise ValueError("bad request file")
+        clusterhelper._write(os.path.join(clusterhelper.REQUESTS_DIR, name), body["payload"])
+        clusterhelper._wake.set()
+        return {"ok": True}
+    return _hub_call(file_it)
+
+
+@api_v1.route("/cluster/hub/control", methods=["POST"])
+def cluster_hub_control():
+    """A node forwards a pause/resume/stop for another host's run: {"host", "req": {run_id, command, ...}}."""
+    def route(body):
+        if not clusterhub.HUB.active:
+            return {"ok": False}
+        host = clusterhub.safe(body.get("host"), "host")
+        req = body.get("req")
+        if not isinstance(req, dict) or req.get("command") not in clusterhelper.CONTROL_COMMANDS:
+            raise ValueError("bad control request")
+        if clusterhub.HUB.knows(host):
+            clusterhub.HUB.put_control(host, req)
+        else:
+            clusterhelper._write(os.path.join(clusterhelper.CONTROL_DIR, host,
+                                              f"{time.time():.3f}__{os.urandom(4).hex()}.json"), req)
+        return {"ok": True}
+    return _hub_call(route)
+
+
+@api_v1.route("/cluster/worker/heartbeat", methods=["POST"])
+def cluster_worker_heartbeat():
+    """HTTP transport (clusterremote): file a worker's heartbeat in cluster/workers/ for it, stamped with this host's clock."""
+    return _worker_proxy_body(clusterremote.proxy_heartbeat)
+
+
+def _worker_proxy_body(fn):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return err("bad_request", "JSON object required", 400)
+    try:
+        return ok(fn(body))
+    except (ValueError, TypeError) as e:
+        return err("bad_request", str(e), 400)
+    except OSError as e:
+        return err("write_failed", f"{type(e).__name__}: {e}", 500)
+
+
+@api_v1.route("/cluster/worker/claim", methods=["POST"])
+def cluster_worker_claim():
+    """HTTP transport: {"host", "ready", "stop_key"} -> {"item": next inbox item or null, "stop": bool}; both are consumed."""
+    return _worker_proxy(clusterremote.proxy_claim, "host", "ready", "stop_key", "controls")
+
+
+@api_v1.route("/cluster/worker/done", methods=["POST"])
+def cluster_worker_done():
+    """HTTP transport: {"host", "key", "record"} -> file the item's done record for the manager."""
+    return _worker_proxy(clusterremote.proxy_done, "host", "key", "record")
+
+
+@api_v1.route("/cluster/worker/result", methods=["POST"])
+def cluster_worker_result():
+    """HTTP transport: {"run_id", "payload", "defer"} -> store result.json (and the pending pointer) for a run on another host."""
+    return _worker_proxy(clusterremote.proxy_result, "run_id", "payload", "defer")
+
+
+@api_v1.route("/results/pending")
+def results_pending():
+    """Runs with reports/<run_id>/result.json written but not yet merged into report.sqlite."""
+    runs = resultstore.pending()
+    return ok({"pending": runs, "count": len(runs)},
+              links={"ingest": "/api/v1/results/ingest"})
+
+
+@api_v1.route("/results/ingest", methods=["POST"])
+def results_ingest():
+    """Merge pending results now ({"run_id": ...} for one). Idempotent: returns the existing report_id if already merged."""
+    body = request.get_json(silent=True) or {}
+    try:
+        if body.get("run_id"):
+            merged = [(body["run_id"], resultstore.ingest(body["run_id"]))]
+        else:
+            merged = resultstore.ingest_pending(limit=body.get("limit"))
+    except FileNotFoundError as e:
+        return err("not_found", f"no result.json for that run: {e}", 404)
+    return ok({"merged": [{"run_id": r, "report_id": v if isinstance(v, int) else None,
+                           "error": v if isinstance(v, str) else None} for r, v in merged]})
+
+
+@api_v1.route("/nodes/<path:hostname>/arch", methods=["PUT"])
+def node_arch(hostname):
+    """Map a host to an arch type in the shared host map, or {"arch": null} to unmap (back to detection); effective on that host's next run."""
+    body = request.get_json(silent=True) or {}
+    try:
+        hmap = hostflags.set_host_arch(hostname, body.get("arch"))
+    except ValueError as e:
+        return err("bad_request", str(e), 400)
+    except OSError as e:
+        return err("write_failed", f"could not write {hostflags.HOST_MAP_FILE}: {e}", 500)
+    arch = hmap.get(hostname)
+    return ok({"hostname": hostname, "arch": arch,
+               "host_flags": hostflags.expand(arch) if arch else None},
+              links={"nodes": "/api/v1/nodes"})

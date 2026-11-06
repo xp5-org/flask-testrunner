@@ -1,9 +1,215 @@
 {% extends "base.html" %}
 
 {% block content %}
-<!-- {% include "navbar.html" %} -->
+{#- A/B status. Each test row shows its newest run per slot, whatever
+    system it ran on (slot_runs: {slot: {"latest": run, "by_platform":
+    {platform: run}}}, run = {status, report_path}). When the container sets
+    status_by_platform and some system has A/B runs, each Status A/B cell
+    instead stacks one line per system type (status_platforms) with that
+    system's newest run. Every status links to the report it came from. -#}
+{% set PLAT_ABBR = {'linux': 'lin', 'windows': 'win', 'macos': 'mac', 'freebsd': 'bsd', 'opensolaris': 'sol', 'unknown': 'unk'} %}
+{% macro st_class(st) -%}
+{{ 'green' if st == 'PASS' else ('red' if st == 'FAIL' else ('warn' if st == 'WARN' else ('gray unrun' if not st else 'gray'))) }}
+{%- endmacro %}
+{#- A status, as a link to its report when there is one. -#}
+{% macro status_link(st, report_path, empty='—', cls='', title='') -%}
+{%- if report_path -%}
+<a class="status-link {{ cls }}" href="/reports/{{ report_path }}" target="_blank" title="{{ title ~ ' · ' if title }}open report">{{ caller() if caller else '' }}{{ st or empty }}</a>
+{%- else -%}
+<span class="{{ cls }}" {% if title %}title="{{ title }}"{% endif %}>{{ caller() if caller else '' }}{{ st or empty }}</span>
+{%- endif -%}
+{%- endmacro %}
+{% macro ab_colgroup() -%}
+<colgroup>
+    <col style="width:22%">  <!-- variant -->
+    <col style="width:16%">  <!-- actions -->
+    <col style="width:25%">  <!-- id -->
+    <col style="width:9%">   <!-- system -->
+    <col style="width:10%">  <!-- flags -->
+    {%- for slot in build_slots %}
+    <col style="width:9%">   <!-- status {{ slot }} -->
+    {%- endfor %}
+</colgroup>
+{%- endmacro %}
+{#- Mono tables (no A/B: host/test tools, or any table on a non-A/B
+    container). On an A/B container the widths follow ab_colgroup so every
+    table on the page lines up; the one Status column takes all the A/B
+    status widths. -#}
+{% macro mono_colgroup() -%}
+{%- if container_ab_testing -%}
+<colgroup>
+    <col style="width:22%">  <!-- variant -->
+    <col style="width:16%">  <!-- actions -->
+    <col style="width:25%">  <!-- id -->
+    <col style="width:9%">   <!-- system -->
+    <col style="width:10%">  <!-- flags -->
+    <col style="width:{{ 9 * (build_slots|length) }}%">  <!-- status -->
+</colgroup>
+{%- else -%}
+<colgroup>
+    <col style="width:30%">  <!-- variant -->
+    <col style="width:10%">  <!-- actions -->
+    <col style="width:32%">  <!-- id -->
+    <col style="width:10%">  <!-- system -->
+    <col style="width:10%">  <!-- flags -->
+    <col style="width:8%">   <!-- status -->
+</colgroup>
+{%- endif -%}
+{%- endmacro %}
+{% macro ab_cells(test, noun) -%}
+{%- for slot in build_slots -%}
+    {%- set sr = (test.slot_runs or {}).get(slot) or {} -%}
+    {%- if status_platforms -%}
+    {#- split by system: one line per system inside the test's own cell -#}
+    <td class="cell-status cell-status-split">
+    {%- for plat in status_platforms -%}
+        {%- set run = (sr.by_platform or {}).get(plat) or {} -%}
+        {#- "unknown" (runs from before systems were recorded) only where there is one;
+            with hide_unreported a system this test never ran on is left blank too -#}
+        {%- if run.status or (plat != 'unknown' and not hide_unreported) -%}
+        <div class="plat-line {{ st_class(run.status) }}">
+            {%- call status_link(run.status, run.report_path, title='latest ' ~ noun ~ ' ' ~ slot ~ ' on ' ~ plat) -%}
+            <span class="plat-name">{{ PLAT_ABBR.get(plat, plat[:3]) }}</span> {% endcall -%}
+        </div>
+        {%- endif -%}
+    {%- endfor -%}
+    </td>
+    {%- else -%}
+    {%- set run = sr.latest or {} -%}
+    <td class="cell-status {{ st_class(run.status) }}">{{ status_link(run.status, run.report_path, title='latest ' ~ noun ~ ' ' ~ slot) }}</td>
+    {%- endif -%}
+{%- endfor -%}
+{%- endmacro %}
+{% macro ab_card_status(test) -%}
+{%- for slot in build_slots -%}
+    {%- set sr = (test.slot_runs or {}).get(slot) or {} -%}
+    {%- set run = sr.latest or {} -%}
+    <span class="slot-status">{{ slot }}: {{ status_link(run.status, run.report_path, 'N/A', st_class(run.status)) }}
+    {%- for plat in status_platforms -%}
+        {%- set prun = (sr.by_platform or {}).get(plat) or {} %}
+        {%- if prun.status or not hide_unreported %}
+        <span class="plat-name" title="{{ plat }}">&middot; {{ PLAT_ABBR.get(plat, plat[:3]) }}</span> {{ status_link(prun.status, prun.report_path, 'N/A', st_class(prun.status)) }}
+        {%- endif %}
+    {%- endfor -%}
+    </span>
+{%- endfor -%}
+{%- endmacro %}
+{#- One component for every group of children on the page, as cards or as a
+    table. kind:
+      'test'  plain variants -- Run (A/B: Run <slot> per resolved slot)
+      'build' build_tool testlists -- Build (A/B: Build <slot> per slot)
+      'mono'  host/test tools -- one Run, one Status, never A/B
+    label wraps the group in a fenced tools section (none for plain tests). -#}
+{% macro run_buttons(test, internal, type, kind, in_table) -%}
+{%- set ab = container_ab_testing and kind != 'mono' -%}
+{%- set verb = 'Build' if kind == 'build' else 'Run' -%}
+{%- if ab -%}
+    {%- for slot in (build_slots if kind == 'build' else run_slots) %}
+    <button class="run-btn run-{{ slot|lower }}-btn{{ ' build-tool-btn' if kind == 'build' }}" data-slot="{{ slot }}"
+            {%- if kind == 'test' %} data-lanes="{{ (test.build_lanes or []) | join(',') }}"{% endif %}
+            data-internal="{{ internal }}" data-type="{{ type }}"
+            onclick="runTest('{{ internal }}', '{{ slot }}')">{{ verb }} {{ slot }}</button>
+    {%- endfor %}
+{%- else %}
+    <button class="run-btn" data-internal="{{ internal }}" data-type="{{ type }}"
+            onclick="runTest('{{ internal }}')">{{ verb }}{{ '' if in_table else ' ' ~ type }}</button>
+{%- endif %}
+    <button class="edit-btn" onclick="window.location.href='/testbuilder/{{ internal }}'">Edit</button>
+{%- endmacro %}
+{% macro test_cards(tests, kind, label=None, section_class='', sec='') -%}
+<div class="container-view" data-view="cards">
+    {%- if label %}<div class="tools-section {{ section_class }}"><div class="tools-section-label"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button>{{ label }}</div>
+    {%- elif sec %}<div class="tools-section-label"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button>Tests</div>{% endif %}
+    <div class="test-grid{{ ' tools-grid' if label }}"{% if sec %} data-sec="{{ sec }}"{% endif %}>
+    {%- for test in tests %}{% for type, internal in test.types.items() %}
+        {%- set status = test.latest_status[type] %}
+        {%- set report = test.reports[0] if test.reports else {} %}
+        <div class="test-card {{ st_class(status) }}" data-internal="{{ internal }}" data-type="{{ type }}">
+            <div class="card-header"><strong>{{ type }}</strong></div>
+            <div class="card-body">
+                <div><strong>Testlist ID:</strong> {{ test.slug }}</div>
+                <div><strong>System:</strong> {{ test.system or 'N/A' }}</div>
+                <div><strong>Platform:</strong> {{ test.platform or 'N/A' }}</div>
+                {%- if not (kind == 'build' and container_ab_testing) %}
+                <div><strong>Status:</strong> {{ status_link(status, report.filepath, 'N/A', 'card-status') }}</div>
+                {%- endif %}
+            </div>
+            {%- if test.pause_label %}<div class="card-flag">{{ test.pause_label }}</div>{% endif %}
+            {%- if test.discard_writes_label %}<div class="card-flag">{{ test.discard_writes_label }}</div>{% endif %}
+            {%- if container_ab_testing and kind != 'mono' %}{{ ab_card_status(test) }}{% endif %}
+            {{ run_buttons(test, internal, type, kind, false) }}
+        </div>
+    {%- endfor %}{% endfor %}
+    </div>
+    {%- if label %}</div>{% endif %}
+</div>
+{%- endmacro %}
+{% macro test_table(tests, kind, label=None, section_class='', sec='') -%}
+{%- set ab = container_ab_testing and kind != 'mono' -%}
+<div class="container-view" data-view="table">
+    {%- if label %}<div class="tools-section tools-section-table {{ section_class }}"><div class="tools-section-label"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button>{{ label }}</div>
+    {%- elif sec %}<div class="tools-section-label"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button>Tests</div>{% endif %}
+    <table class="container-table"{% if sec %} data-sec="{{ sec }}"{% endif %}>
+        {#- table-layout:fixed sizes columns from the FIRST row only (the
+            header), so the <colgroup> is the ONLY thing that controls column
+            widths here -- a width on a body <td> never takes effect. Column
+            order: variant, actions, id, system, flags, status (one per slot
+            when A/B). -#}
+        {{ ab_colgroup() if ab else mono_colgroup() }}
+        <thead>
+            <tr>
+                <th>Variant</th>
+                <th>Action</th>
+                <th>Testlist ID</th>
+                <th>System</th>
+                <th>Flags</th>
+                {%- if ab %}{% for slot in build_slots %}
+                <th>Status {{ slot }}</th>
+                {%- endfor %}{% else %}
+                <th>Status</th>
+                {%- endif %}
+            </tr>
+        </thead>
+        <tbody>
+        {%- for test in tests %}{% for type, internal in test.types.items() %}
+            {%- set status = test.latest_status[type] %}
+            {%- set report = test.reports[0] if test.reports else {} %}
+            <tr class="test-row" data-internal="{{ internal }}" data-type="{{ type }}">
+                <td class="cell-variant" title="{{ type }}">{{ type }}</td>
+                <td class="cell-actions">{{ run_buttons(test, internal, type, kind, true) }}</td>
+                <td class="cell-id"><code>{{ test.slug }}</code></td>
+                <td class="cell-system" title="{{ test.system or 'N/A' }}">{{ test.system or 'N/A' }}</td>
+                <td class="cell-flags">
+                    {%- if test.pause_label %}<span class="flag-label">{{ test.pause_label }}</span>{% endif %}
+                    {%- if test.discard_writes_label %}<span class="flag-label">{{ test.discard_writes_label }}</span>{% endif %}
+                    {%- if test.host_flag %}<span class="flag-label host-flag{% if not test.host_flag_ok %} host-flag-missing{% endif %}" title="{% if test.host_flag_ok %}this host provides {{ test.host_flag }}{% else %}this host ({{ host_flags|join(', ') or 'no flags' }}) lacks {{ test.host_flag }} -- Run dispatches it to a live host that has it{% endif %}">{{ test.host_flag }}</span>{% endif %}
+                </td>
+                {%- if ab %}
+                {{ ab_cells(test, 'build in slot' if kind == 'build' else 'run on build') }}
+                {%- else %}
+                <td class="card-status cell-status {{ st_class(status) }}">{{ status_link(status, report.filepath, 'N/A', 'main-status', 'latest run') }}</td>
+                {%- endif %}
+            </tr>
+        {%- endfor %}{% endfor %}
+        </tbody>
+    </table>
+    {%- if label %}</div>{% endif %}
+</div>
+{%- endmacro %}
 
 <style>
+#failed-only-bar { display: inline-flex; gap: 16px; margin: 0 0 10px; font-size: 0.9rem; }
+#failed-only-bar label { cursor: pointer; }
+/* Status filter: body.flt-f (failed/warn), flt-u (never run), flt-fu (either). CSS-driven so
+   sections filled in later (VM configs) are covered too. */
+{% for mode, m in [('f', '.red, .warn'), ('u', '.unrun'), ('fu', '.red, .warn, .unrun')] -%}
+body.flt-{{ mode }} .test-card:not(:is({{ m }}, :has({{ m }}))),
+body.flt-{{ mode }} tr.test-row:not(:has({{ m }})),
+body.flt-{{ mode }} .reports-table tbody tr:not(:has({{ m }})),
+body.flt-{{ mode }} #ungrouped-reports tbody tr:not(:has({{ m }})),
+body.flt-{{ mode }} #vm-registry tbody tr:not(:has({{ m }})),
+body.flt-{{ mode }} #vm-registry .vm-cell:not(:is({{ m }})) { display: none !important; }
+{% endfor %}
 /* View switcher */
 #view-switch {
     display: flex; align-items: center; gap: 8px;
@@ -32,7 +238,6 @@
    value would hand it back to this rule and hide it again. */
 .container-view { display: none; }
 .container-view.view-active { display: block; }
-.test-grid.container-view.view-active { display: flex; }
 
 /* Condensed table. style.css pins column widths by nth-child for the
    four-column report tables; these have more columns than that, so they
@@ -57,9 +262,16 @@
 .container-table th              { white-space: nowrap; }
 .container-table td.cell-actions { white-space: nowrap; }
 .container-table .cell-actions button { padding: 2px 8px; }
-.container-table .edit-btn { background: #6c757d; }
-.container-table .edit-btn:hover { background: #5a6268; }
+.edit-btn { background: #6c757d; }
+.edit-btn:hover { background: #5a6268; }
+.card-flag { font-size: 0.85rem; color: #c77700; }
+/* A status that links to its report: keeps the cell's status colors. */
+a.status-link { color: inherit; text-decoration: none; display: block; }
+a.status-link:hover { text-decoration: underline; }
+.slot-status a.status-link, .card-body a.status-link { display: inline; }
 .flag-label { color: #c77700; font-size: 0.75rem; display: block; }
+.flag-label.host-flag { color: #2f6db5; }
+.flag-label.host-flag-missing { color: #999; text-decoration: line-through; }
 .reports-table .cell-variant { width: 28%; }
 
 /* Tools section: build/deploy infra tests, fenced off from the regular test
@@ -78,12 +290,42 @@
 .tools-section-table {
     border-top: 6px dashed #aaa; padding-top: 10px;
 }
+/* Test Tools (tool_build testlists) sit last, below Host Tools, fenced with
+   the same box/break but dotted so the two tool kinds read apart. */
+.tools-section-dotted .tools-grid.test-grid { border-style: dotted; }
+.tools-section-table.tools-section-dotted { border-top-style: dotted; }
+/* VM configs: same fence, solid and tinted, so they read as machines rather
+   than tools. */
+.tools-section-vm .tools-grid.test-grid { border-style: solid; border-color: #9bb7d4; background: #f5f9fd; }
+.tools-section-table.tools-section-vm { border-top-style: solid; border-top-color: #9bb7d4; }
+#vm-registry { margin: 4px 0 18px 0; }
+#vm-registry .vm-tag { display: inline-block; background: #eef3f8; border: 1px solid #c9d8e8;
+                       border-radius: 3px; padding: 0 4px; margin: 1px 2px 1px 0; font-size: 0.75rem; }
+#vm-registry .vm-meta { font-size: 0.78rem; color: #555; }
+#vm-registry .vm-new { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0; font-size: 0.85rem; }
+#vm-registry .vm-new input { padding: 2px 6px; }
+.vm-strip { display: flex; flex-wrap: wrap; gap: 3px; }
+/* Play demo: header controls and row buttons wrap, long testlist ids break, nothing is clipped. */
+.demo-head { flex-wrap: wrap; row-gap: 4px; }
+.demo-table td { white-space: normal; vertical-align: top; }
+.demo-table code { overflow-wrap: anywhere; }
+.demo-btns { display: flex; flex-wrap: wrap; gap: 4px; }
+.vm-cell { font-size: 0.75rem; padding: 1px 6px; border-radius: 3px; border: 1px solid #ccc;
+           background: #f3f3f3; color: #444; text-decoration: none; }
+.vm-cell.green { background: #dff0d8; border-color: #9c9; }
+.vm-cell.red { background: #f8d7da; border-color: #d99; }
+.vm-cell.warn { background: #fff3cd; border-color: #dc9; }
+.vm-cell.vm-default { font-weight: 700; }
 
 /* Test plan summary */
 #test-plan { margin: 4px 0 18px 0; }
 .test-plan-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px;
                   font-size: 0.85rem; }
 .test-plan-note { color: #888; font-size: 0.8rem; }
+.sec-toggle { background: none; border: 0; padding: 0 2px; cursor: pointer; font-size: 0.9rem; color: #666;
+              transition: transform .12s; }
+.sec-toggle.collapsed { transform: rotate(-90deg); }
+[data-sec][hidden] { display: none !important; }
 .plan-table td { white-space: normal; vertical-align: top; }
 /* No `width` here on purpose -- see the <colgroup> next to the plan table's
    markup below; table-layout:fixed sizes columns from the header row only,
@@ -118,18 +360,24 @@
 .bt-dirty { color: #b9670a; font-size: 0.75rem; font-weight: 600; }
 .bt-msg { font-size: 0.8rem; color: #666; white-space: pre-wrap; }
 .bt-msg.error { color: #b00; }
-#bt-add { display: flex; gap: 6px; margin: 6px 0; align-items: center; }
-#bt-add input { font-size: 0.8rem; padding: 3px 6px; min-width: 0; }
-#bt-add button { padding: 3px 12px; }
+#bt-add, #bt-sys { display: flex; gap: 6px; margin: 6px 0; align-items: center; }
+.ab-controls.ab-lanes { flex-direction: column; align-items: stretch; }
+.ab-lane { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ab-lane-name { min-width: 4.5em; }
+#bt-add input, #bt-sys input { font-size: 0.8rem; padding: 3px 6px; min-width: 0; }
+#bt-add button, #bt-sys button { padding: 3px 12px; }
 
 .slot-pill { display: inline-block; min-width: 1.4em; text-align: center; border-radius: 3px;
-             color: #fff; font-weight: 700; font-size: 0.75rem; padding: 1px 5px; }
+             color: #fff; font-weight: 700; font-size: 0.75rem; padding: 1px 5px; background: #57606a; }
 .slot-a { background: #1f6feb; }
 .slot-b { background: #d9822b; }
-#ab-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+.slot-c { background: #2ea043; }
+.slot-d { background: #8957e5; }
+.ab-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
                margin: 4px 0 12px 0; padding: 8px 10px; background: #f4f6f9;
                border: 1px solid #dde3ea; border-radius: 4px; }
 .ab-slot { display: flex; align-items: center; gap: 4px; }
+.slot-nickname { font-size: 0.72rem; font-style: italic; color: #666; }
 .ab-slot select { max-width: 360px; font-size: 0.8rem; }
 .ab-slot button { font-size: 0.75rem; padding: 2px 8px; }
 .ab-resolved { font-size: 0.75rem; color: #555; }
@@ -157,25 +405,60 @@
 .bi-remove { background: none; color: #999; border: none; padding: 0 4px; cursor: pointer; font-size: 1rem; }
 .bi-remove:hover { color: #b00; }
 .bi-save { margin-top: 4px; padding: 3px 12px; }
+.bi-src { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px;
+          padding-bottom: 6px; border-bottom: 1px dashed #dde3ea; font-size: 0.8rem; }
+.bi-src label { display: flex; align-items: center; gap: 6px; }
+.bi-src select, .bi-src input { font-size: 0.8rem; padding: 3px 6px; }
+.bi-pull-only { display: flex; flex-direction: column; gap: 4px; }
+.bi-pull-only.bi-hidden { display: none; }
+.run-btn[data-slot] { background: #57606a; }
 .run-a-btn { background: #1f6feb !important; }
 .run-b-btn { background: #d9822b !important; }
-.run-a-btn:disabled, .run-b-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.run-c-btn { background: #2ea043 !important; }
+.run-d-btn { background: #8957e5 !important; }
+.run-a-btn:disabled, .run-b-btn:disabled, .run-c-btn:disabled, .run-d-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .slot-status { font-size: 0.75rem; display: block; }
+.container-table td.cell-status-split { padding: 2px; }
+.container-table td.cell-status-split .plat-line { font-size: 0.8rem; padding: 1px 4px; border-radius: 3px; white-space: nowrap; }
+.container-table td.cell-status-split .plat-line + .plat-line { margin-top: 2px; }
+.plat-line .plat-name { font-weight: normal; opacity: 0.75; }
+.slot-status .plat-name { color: #666; }
 .slot-status .green, .slot-status .red, .slot-status .warn, .slot-status .gray {
     padding: 0 4px; border-radius: 2px; }
+
+/* Distributed batch (container_distributed) */
+#dist { margin:10px 0; font-size:0.82rem; }
+#dist table { border-collapse:collapse; margin:4px 0; }
+#dist th { text-align:left; color:#888; font-weight:600; font-size:0.72rem; padding:2px 12px 2px 0; border-bottom:1px solid #ddd; }
+#dist td { padding:2px 12px 2px 0; font-family:monospace; white-space:nowrap; }
+#dist td.h { font-family:sans-serif; font-weight:600; }
+#dist .muted { color:#999; }
+#dist .warn { color:#b02a1a; }
+#dist .pass { color:#1a7f37; } #dist .fail { color:#b02a1a; }
+#dist button { border:none; border-radius:4px; padding:4px 12px; cursor:pointer; font-size:0.8rem; }
+#dist details { margin:2px 0 0; } #dist summary { cursor:pointer; color:#666; }
 
 /* Reports grouped by build */
 #reports-groupby { display: flex; align-items: center; gap: 8px; margin: 0 0 10px 0; font-size: 0.85rem; }
 .build-group-head td { background: #eef4fb; font-weight: 600; white-space: normal; }
 .build-group-head .bg-counts span { margin-right: 8px; font-weight: 400; }
+/* VM × system grid: one short status letter per cell */
+.vmgrid-table td.vg-cell, .vmgrid-table th.vg-sys { text-align: center; }
+.vmgrid-table th.vg-sys { font-size: 0.75rem; }
+.vmgrid-table td.vg-cell a { font-weight: 700; text-decoration: none; color: inherit; }
+.vmgrid-table tr.build-group-head td.vg-cell { font-weight: 400; opacity: 0.8; }
+.vmgrid-table td.vg-sub { padding-left: 22px; }
+.vmgrid-table .vg-default { color: #999; font-size: 0.75em; margin-left: 4px; }
 </style>
 
 <div id="main-content" style="padding-top: 20px;">
     <h1>Container: {{ testname }}</h1>
+    <span id="failed-only-bar" title="Page-wide status filter (cards, tables, VM configs, report history). Neither box = show everything; both = failed or never run.">
+        <label><input type="checkbox" id="flt-failed"> Show failed</label>
+        <label><input type="checkbox" id="flt-unrun"> Show unrun</label>
+    </span>
     <p class="test-identity">
         <strong>Container ID:</strong> {{ slug }}
-        &nbsp;|&nbsp;
-        <!-- <strong>Path:</strong> <code>{{ project_path or "?" }}</code> -->
     </p>
     {% if container_description %}
         <div class="container-description">{{ container_description|render_description }}</div>
@@ -202,18 +485,49 @@
          was. -->
     <div id="build-input-selector">
         <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="build-inputs" onclick="toggleSection('build-inputs')" title="show / hide this section (remembered in the container settings)">▼</button>
             <span class="view-switch-label">Build Inputs</span>
             <span class="test-plan-note">CONFIG overrides merged in for "Build A" / "Build B" on any build tool below</span>
         </div>
-        <div id="build-input-slots">
-            {% for slot in ['A', 'B'] %}
+        <div id="build-input-slots" data-sec="build-inputs">
+            {% for slot in build_slots %}
             <div class="bi-slot" data-slot="{{ slot }}">
                 <div class="bi-slot-head">
                     <span class="slot-pill slot-{{ slot|lower }}">{{ slot }}</span>
                     <a href="#" class="view-switch-edit bi-add" data-slot="{{ slot }}">+ add override</a>
                 </div>
+                {% set bi = build_input[slot] %}
+                <div class="bi-src" data-slot="{{ slot }}">
+                    <label>source
+                        <select class="bi-src-kind">
+                            <option value="" {{ 'selected' if not bi.get('build_src_kind') }}>(testlist default)</option>
+                            <option value="git" {{ 'selected' if bi.get('build_src_kind') == 'git' }}>git dir</option>
+                            <option value="dir" {{ 'selected' if bi.get('build_src_kind') == 'dir' }}>plain dir (not git)</option>
+                        </select>
+                    </label>
+                    <label>mode
+                        <select class="bi-mode">
+                            <option value="" {{ 'selected' if not bi.get('build_mode') }}>(testlist default)</option>
+                            <option value="asis" {{ 'selected' if bi.get('build_mode') == 'asis' }}>build as-is (no pull)</option>
+                            <option value="pull" {{ 'selected' if bi.get('build_mode') == 'pull' }}>pull &amp; build</option>
+                        </select>
+                    </label>
+                    <input class="bi-src-path" value="{{ bi.get('build_src_path', '') }}"
+                           placeholder="source dir on the NAS (blank = testlist default)">
+                    <div class="bi-pull-only">
+                        <input class="bi-remote" value="{{ bi.get('build_remote', '') }}"
+                               placeholder="remote URL/path to pull from (blank = testlist default)">
+                        <input class="bi-ref" value="{{ bi.get('build_ref', '') }}"
+                               placeholder="branch / tag / sha (blank = testlist default)">
+                        {% set wd, wd_git = slot_workdir[slot] %}
+                        <input class="bi-workdir" value="{{ wd or '' if wd_git else bi.get('build_workdir', '') }}" data-stored="{{ bi.get('build_workdir', '') }}"
+                               {{ 'readonly' if wd_git }}
+                               title="{{ 'git dir already downloaded here (read-only)' if wd_git else 'where the git dir will be saved (blank = testlist default)' }}"
+                               placeholder="save location of the git dir (blank = {{ wd or 'testlist default' }})">
+                    </div>
+                </div>
                 <div class="bi-rows" data-slot="{{ slot }}">
-                    {% for k, v in build_input[slot].items() %}
+                    {% for k, v in bi.items() if k not in ('build_mode', 'build_src_kind', 'build_src_path', 'build_remote', 'build_ref', 'build_workdir') %}
                     <div class="bi-row">
                         <input class="bi-key" value="{{ k }}" placeholder="CONFIG key, e.g. target_branch">
                         <input class="bi-val" value="{{ v }}" placeholder="value">
@@ -230,11 +544,60 @@
     {% endif %}
 
     <div id="build-tracker">
-        <div class="test-plan-head">
-            <span class="view-switch-label">Builds</span>
-            <span class="test-plan-note">last {{ tracked_builds|length }} registered build objects</span>
-            <a href="#" class="view-switch-edit" id="bt-add-toggle">+ add build</a>
+        <p class="test-plan-note" id="build-store-line">stored in <code>{{ build_store }}/&lt;md5&gt;/&lt;file&gt;</code> (each host reads it through its own mount of this dir)</p>
+        {% if container_ab_testing %}
+        <div class="ab-controls">
+            <span class="view-switch-label">Pin for host type</span>
+            <select id="ab-platform" onchange="setPinPlatform(this.value)"
+                    title="A/B pins are stored per host type; pick which one to view and edit (this host is {{ host_platform }})">
+                {% for pl in pin_platforms %}
+                {% set n = tracked_builds | selectattr('platform', 'in', [pl, 'any']) | list | length %}
+                <option value="{{ pl }}" {{ 'selected' if pl == pin_platform }}>{{ pl }}{{ ' (this host)' if pl == host_platform }} · {{ n }} build{{ '' if n == 1 else 's' }}</option>
+                {% endfor %}
+            </select>
         </div>
+        {% endif %}
+        <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="builds" onclick="toggleSection('builds')" title="show / hide this section (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">Builds</span>
+            <span class="test-plan-note">last {{ tracked_builds|length - (tracked_extra|default(0)) }} registered build objects{{ ' + ' ~ tracked_extra ~ ' older, resolved by a slot on ' ~ pin_platform if tracked_extra|default(0) }}</span>
+            <a href="#" class="view-switch-edit" id="bt-latest-toggle"
+               title="toggle between the newest build of each type (output key + platform) and every registered build">showing: all builds</a>
+            <a href="#" class="view-switch-edit" id="bt-clear-old"
+               title="hide every build except the newest of each type (output key + platform) from this list; snapshots on disk, reports and pinned builds are kept">clear all but latest</a>
+            <a href="#" class="view-switch-edit" id="bt-add-toggle">+ add build</a>
+            <a href="#" class="view-switch-edit" id="bt-sys-toggle"
+               title="the emulator package installed on the runners (86box, qemu-system-*), looked up on PATH per host -- pin it to A or B before this container has a build of its own">+ system install</a>
+        </div>
+        <!-- System install: a build row that is a COMMAND, not a snapshot
+             (buildhelper.register_system). Resolved on whichever host runs
+             it, so one row covers every runner with the package installed. -->
+        <form id="bt-sys" style="display:none;" onsubmit="addSystemBuild(event)">
+            <select id="bt-sys-preset" onchange="pickSystemPreset(this)" title="common system emulators">
+                <option value="">preset…</option>
+                {% for p in system_presets %}<option value="{{ loop.index0 }}" data-command="{{ p.command }}" data-key="{{ p.output_key }}">{{ p.label }}</option>{% endfor %}
+            </select>
+            <input id="bt-sys-command" placeholder="command or path, e.g. 86box / qemu-system-i386" required style="flex:2.5;">
+            <input id="bt-sys-key" placeholder="CONFIG key, e.g. box_binary" list="bt-keys" required style="flex:1.2;">
+            <input id="bt-sys-label" placeholder="label (optional)" style="flex:1.2;">
+            <select id="bt-sys-platform" title="which runners it applies to">
+                <option value="any">any host (PATH lookup)</option>
+                <option value="linux">linux only</option>
+                <option value="windows">windows only</option>
+                <option value="macos">macos only</option>
+                <option value="freebsd">freebsd only</option>
+                <option value="opensolaris">opensolaris only</option>
+            </select>
+            <select id="bt-sys-slot" title="which A/B list to add it to">
+                <option value="">no slot</option>
+                {%- for slot in build_slots %}
+                <option value="{{ slot }}">slot {{ slot }}</option>
+                {%- endfor %}
+            </select>
+            {% if not ab_follow_latest %}<label title="also pin it to that slot on this host"><input type="checkbox" id="bt-sys-pin" checked> pin</label>{% endif %}
+            <button type="submit">Add</button>
+            <span id="bt-sys-status" class="bt-msg"></span>
+        </form>
         <form id="bt-add" style="display:none;" onsubmit="addBuild(event)">
             <input id="bt-add-path" placeholder="/path/to/built/output (exe, bin, iso...)" required style="flex:3;">
             <input id="bt-add-key" placeholder="CONFIG key, e.g. box_binary" list="bt-keys" required style="flex:1.2;">
@@ -248,38 +611,41 @@
                 <option value="linux">linux</option>
                 <option value="windows">windows</option>
                 <option value="macos">macos</option>
+                <option value="freebsd">freebsd</option>
+                <option value="opensolaris">opensolaris</option>
                 <option value="any">any (not an executable)</option>
             </select>
             <select id="bt-add-slot" title="which A/B list to add it to">
                 <option value="">no slot</option>
-                <option value="A">slot A</option>
-                <option value="B">slot B</option>
+                {%- for slot in build_slots %}
+                <option value="{{ slot }}">slot {{ slot }}</option>
+                {%- endfor %}
             </select>
             <button type="submit">Register</button>
             <span id="bt-add-status" class="bt-msg"></span>
         </form>
         {% if tracked_builds %}
-        <table class="container-table build-table">
+        <table class="container-table build-table" data-sec="builds">
             <!-- widths live here, not on the <td>s -- same table-layout:fixed
                  rule as the other container tables on this page. -->
             <colgroup>
                 <col style="width:3%">   <!-- # -->
                 <col style="width:9%">   <!-- slot -->
                 <col style="width:6%">   <!-- platform -->
-                <col style="width:10%">  <!-- registered -->
-                <col style="width:13%">  <!-- built by -->
-                <col style="width:11%">  <!-- branch -->
-                <col style="width:9%">   <!-- commit -->
-                <col style="width:8%">   <!-- md5 -->
-                <col style="width:9%">   <!-- output -->
-                <col style="width:5%">   <!-- size -->
-                <col style="width:14%">  <!-- label -->
+                <col style="width:9%">  <!-- registered -->
+                <col style="width:10%">  <!-- built by -->
+                <col style="width:9%">  <!-- branch -->
+                <col style="width:8%">   <!-- commit -->
+                <col style="width:7%">   <!-- md5 -->
+                <col style="width:22%">   <!-- output -->
+                <col style="width:4%">   <!-- size -->
+                <col style="width:10%">  <!-- label -->
                 <col style="width:3%">   <!-- hide -->
             </colgroup>
             <thead>
                 <tr>
                     <th>#</th>
-                    <th title="which A/B list the build is in; the pill marks what that slot runs on this {{ host_platform }} host">Slot</th>
+                    <th title="which A/B list the build is in; the pill marks what that slot runs on this {{ pin_platform }} host">Slot</th>
                     <th>Platform</th><th>Registered</th><th>Built by</th>
                     <th>Branch</th><th>Commit</th><th>MD5</th><th>Output</th>
                     <th>Size</th><th>Label</th><th></th>
@@ -288,33 +654,35 @@
             <tbody>
             {% for b in tracked_builds %}
                 {% set active_slots = [] %}
-                {% for s in ['A', 'B'] %}{% if ab_selection[s] and ab_selection[s].id == b.id %}{% set _ = active_slots.append(s) %}{% endif %}{% endfor %}
-                <tr data-build-id="{{ b.id }}" class="{{ '' if b.store_exists else 'bt-missing' }} {{ 'bt-active' if active_slots }}">
-                    <td class="plan-num">{{ b.id }}</td>
+                {% set lane_sel = ab_selection.get(b.output_key) or {} %}
+                {% for s in build_slots %}{% if lane_sel[s] and lane_sel[s].id == b.id %}{% set _ = active_slots.append(s) %}{% endif %}{% endfor %}
+                <tr data-build-id="{{ b.num }}" data-build-type="{{ b.output_key }}|{{ b.platform or '' }}" class="{{ '' if b.store_exists else 'bt-missing' }} {{ 'bt-active' if active_slots }}">
+                    <td class="plan-num">{{ b.num }}</td>
                     <td class="bt-slot">
-                        <select onchange="setBuildSlot({{ b.id }}, this.value)" title="A/B list this build belongs to">
+                        <select onchange="setBuildSlot({{ b.num }}, this.value)" title="A/B list this build belongs to">
                             <option value="" {{ 'selected' if not b.slot }}>—</option>
-                            <option value="A" {{ 'selected' if b.slot == 'A' }}>A</option>
-                            <option value="B" {{ 'selected' if b.slot == 'B' }}>B</option>
+                            {%- for slot in build_slots %}
+                            <option value="{{ slot }}" {{ 'selected' if b.slot == slot }}>{{ slot }}</option>
+                            {%- endfor %}
                         </select>
                         {% for s in active_slots %}<span class="slot-pill slot-{{ s|lower }}"
-                            title="slot {{ s }} runs this build on {{ host_platform }}{{ ' (pinned)' if ab_state[s].pinned else ' (newest)' }}">{{ s }}{{ '📌' if ab_state[s].pinned }}</span>{% endfor %}
+                            title="slot {{ s }}{{ ' “' ~ slot_labels[s] ~ '”' if slot_labels.get(s) }} · {{ lane_labels.get(b.output_key, b.output_key) }} runs this build on {{ pin_platform }}{{ ' (pinned)' if ab_state[b.output_key][s].pinned else ' (newest)' }}">{{ s }}{{ '📌' if ab_state[b.output_key][s].pinned }}</span>{% endfor %}
                     </td>
-                    <td><span class="bt-plat {{ '' if b.platform in (host_platform, 'any') else 'other' }}"
-                              title="{{ 'runs on this host' if b.platform in (host_platform, 'any') else ('not runnable on this ' ~ host_platform ~ ' host' if b.platform else 'unknown: snapshot unreadable') }}">{{ b.platform or '?' }}</span></td>
+                    <td><span class="bt-plat {{ '' if b.platform in (pin_platform, 'any') else 'other' }}"
+                              title="{{ 'runs on this host' if b.platform in (pin_platform, 'any') else ('not runnable on this ' ~ pin_platform ~ ' host' if b.platform else 'unknown: snapshot unreadable') }}">{{ b.platform or '?' }}</span></td>
                     <td class="bt-when" data-ts="{{ b.created_at }}"></td>
                     <td title="{{ b.test_id or '' }}">{{ b.variant or b.source }}</td>
                     <td title="{{ b.repo_path or '' }}">{{ b.git_branch or '—' }}</td>
                     <td title="{{ b.git_sha or '' }}{{ ' — ' ~ b.git_subject if b.git_subject }}">
                         {% if b.git_sha %}<code>{{ b.git_sha[:10] }}</code>{% if b.git_dirty %} <span class="bt-dirty" title="built from a working tree with uncommitted changes">dirty</span>{% endif %}{% else %}—{% endif %}
                     </td>
-                    <td title="md5 {{ b.md5 }}&#10;sha256 {{ b.sha256 or '' }}"><code>{{ b.md5[:10] }}</code></td>
-                    <td title="{{ b.orig_path }}&#10;snapshot: {{ b.store_path }}{{ '' if b.store_exists else ' (MISSING)' }}"><code>{{ b.filename }}</code></td>
+                    {% if b.source == 'system' %}<td title="system install: hashed at run time on each host"><span class="bt-plat">system</span></td>{% else %}<td title="md5 {{ b.md5 }}&#10;sha256 {{ b.sha256 or '' }}"><code>{{ b.md5[:10] }}</code></td>{% endif %}
+                    {% if b.source == 'system' %}<td title="command: {{ b.orig_path }}&#10;on this host: {{ b.store_path or 'NOT INSTALLED' }}"><code>{{ b.orig_path }}</code></td>{% else %}<td title="{{ b.orig_path }}&#10;snapshot: {{ b.store_path }}{{ '' if b.store_exists else ' (MISSING)' }}"><code style="word-break:break-all;">{{ proj_rel(b.orig_path) if b.orig_path else b.filename }}</code></td>{% endif %}
                     <td>{{ ((b.file_size or 0) / 1048576) | round(1) }}M</td>
                     <td><input class="bt-label" value="{{ b.label or '' }}" placeholder="good / bad / note…"
-                               onchange="saveBuildLabel({{ b.id }}, this)"></td>
+                               onchange="saveBuildLabel({{ b.num }}, this)"></td>
                     <td><button type="button" class="bt-hide" title="hide from this list"
-                                onclick="hideBuild({{ b.id }})">&times;</button></td>
+                                onclick="hideBuild({{ b.num }})">&times;</button></td>
                 </tr>
             {% endfor %}
             </tbody>
@@ -326,40 +694,180 @@
     </div>
     {% endif %}
 
+    {% if container_tool_registry %}
+    <!-- Tool registry: guest-side tools (SERTEST.EXE, floppy images) built by
+         the Test Tools (tool_build testlists). One row per {token}: its newest
+         output. STALE = a source file changed since it was built; a run that
+         uses the token is refused until the building testlist (Test Tools,
+         at the bottom of the page) runs again. Build outputs only, same
+         table component as Builds above. -->
+    <div id="tool-registry">
+        <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="tools" onclick="toggleSection('tools')" title="show / hide this section (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">Tools</span>
+            <span class="test-plan-note">use a token in any step param; each run binds it to the newest build</span>
+        </div>
+        {% if tool_registry %}
+        <table class="container-table build-table tool-table" data-sec="tools">
+            <colgroup>
+                <col style="width:3%">   <!-- # -->
+                <col style="width:17%">  <!-- token -->
+                <col style="width:9%">   <!-- status -->
+                <col style="width:10%">  <!-- registered -->
+                <col style="width:15%">  <!-- built by -->
+                <col style="width:9%">   <!-- md5 -->
+                <col style="width:13%">  <!-- output -->
+                <col style="width:6%">   <!-- size -->
+                <col style="width:15%">  <!-- label -->
+                <col style="width:3%">   <!-- hide -->
+            </colgroup>
+            <thead>
+                <tr>
+                    <th>#</th><th>Token</th><th>Status</th><th>Registered</th><th>Built by</th>
+                    <th>MD5</th><th>Output</th><th>Size</th><th>Label</th><th></th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for t in tool_registry %}
+                {% set l = t.latest %}
+                {% set st = 'NEVER BUILT' if not l else ('STALE' if l.stale else ('MISSING' if not l.store_exists else ('?' if l.stale is none else 'CURRENT'))) %}
+                <tr class="{{ '' if (l and l.store_exists) else 'bt-missing' }}">
+                    <td class="plan-num">{{ l.id if l else '' }}</td>
+                    <td><code>{{ '{' ~ t.name ~ '}' }}</code></td>
+                    <td class="cell-status {{ 'green' if st == 'CURRENT' else ('gray' if st == '?' else 'red') }}"
+                        title="{{ {'NEVER BUILT': 'no build registered yet', 'STALE': 'a source file changed since this was built', 'MISSING': 'snapshot missing from the store', '?': 'source state unknown from this host', 'CURRENT': 'up to date with its sources'}[st] }}">{{ st }}</td>
+                    <td class="bt-when" {% if l %}data-ts="{{ l.created_at }}"{% endif %}>{{ '—' if not l }}</td>
+                    <td title="{{ t.builder or (l.test_id if l else '') }}">{{ (l.variant if l else '') or t.builder or '—' }}</td>
+                    <td {% if l %}title="md5 {{ l.md5 }}&#10;sources {{ l.src_hash or '' }}"{% endif %}>{% if l %}<code>{{ l.md5[:10] }}</code>{% else %}—{% endif %}</td>
+                    <td {% if l %}title="{{ l.orig_path }}&#10;snapshot: {{ l.store_path }}"{% endif %}>{% if l %}<code>{{ l.filename }}</code>{% else %}—{% endif %}</td>
+                    <td>{% if l %}{{ ((l.file_size or 0) / 1024) | round(1) }}K{% else %}—{% endif %}</td>
+                    <td>{% if l %}<input class="bt-label" value="{{ l.label or '' }}" placeholder="good / bad / note…"
+                               onchange="saveToolLabel({{ l.id }}, this)">{% endif %}</td>
+                    <td>{% if l %}<button type="button" class="bt-hide" title="hide this build (the previous one becomes the newest)"
+                                onclick="hideTool({{ l.id }})">&times;</button>{% endif %}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <p class="test-plan-note">No tools yet. A testlist with <code>tool_build: True</code> and
+            <code>tool_outputs</code> registers them when it passes.</p>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    {% if container_vm_registry %}
+    <!-- Demo playlists (PARENT demo_playlists, edited in the container settings):
+         one table per playlist marked "shown", played in order on the picked
+         host and build slot. Filled from /api/v1/containers/<c>/vmconfigs. -->
+    <div id="demo-playlists">
+        <div class="test-plan-head demo-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="demos" onclick="toggleSection('demos')" title="show / hide this section (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">Play demo</span>
+            <span class="test-plan-note">named lists of testlists; Play queues every row in order on the picked host</span>
+            <button type="button" onclick="location.href='/containeredit/{{ slug }}#ce-pl'" title="create playlists and add / remove / reorder their testlists (container settings)">Edit playlists</button>
+        </div>
+        <div id="demo-playlists-body" data-sec="demos"></div>
+    </div>
+
+    <!-- VM configs (vmconfig.py): one row per VM config in this container
+         (tags, vm_meta, seed, newest boot check), then every test that runs
+         on them (vm_matrix) with one status cell per selected config.
+         Filled from /api/v1/containers/<c>/vmconfigs. -->
+    <div id="vm-registry">
+        <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="vm-configs" onclick="toggleSection('vm-configs')" title="show / hide the VM config table (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">VM Configs</span>
+            <span class="test-plan-note">machines set up once; a test with a <code>vm_matrix</code> runs once per config it selects</span>
+            {% if container_ab_testing %}
+            <select id="vm-check-order" title="which build the VM configs boot: a slot's registered 86Box, as Run A/B uses">
+                {% for slot in build_slots %}<option value="{{ slot | lower }}">{{ slot }} build</option>{% endfor %}
+                <option value="interleave">every slot</option>
+            </select>
+            {% endif %}
+            <button type="button" onclick="runBatch('vmconfigs', document.getElementById('vm-check-order') ? { ab_order: document.getElementById('vm-check-order').value } : {})" title="run every VM config's own boot check (unattended, on any LINUX_VIRT node, off the manager)">Check VM Configs</button>
+        </div>
+        <div id="vm-registry-body" class="test-plan-note">loading…</div>
+        <div class="vm-new">
+            <span class="view-switch-label">New VM config</span>
+            <input id="vm-new-id" placeholder="vm_id, e.g. pb430_486" size="18">
+            <input id="vm-new-fn" placeholder="title (optional)" size="26">
+            <input id="vm-new-from" placeholder="copy 86box.cfg + nvr from VM dir (optional)" size="44"
+                   list="vm-new-dirs">
+            <datalist id="vm-new-dirs"></datalist>
+            <button type="button" onclick="createVmConfig()">Create &amp; edit</button>
+            <span id="vm-new-status" class="test-plan-note"></span>
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- Group Tests (grouphelper.py): testlists with CONFIG["group"] run as one member per host (ready barrier, go signal,
+         abort on member failure). Filled from /api/v1/containers/<c>/group-tests; Start = POST /api/v1/groups. -->
+    <div id="group-tests" style="display:none">
+        <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="group-tests" onclick="toggleSection('group-tests')" title="show / hide the Group Tests section (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">Group Tests</span>
+            <span class="test-plan-note">one testlist run as a member on each of N hosts: members report ready, the manager signals go to all at once, any member failure aborts the group</span>
+        </div>
+        <div id="group-tests-body" data-sec="group-tests" class="test-plan-note">loading…</div>
+    </div>
+
     {% if container_ab_testing %}
     <!-- A & B: each slot runs the NEWEST build in its list that runs on this
-         host's platform ({{ host_platform }}), unless a build is pinned --
+         host's platform ({{ pin_platform }}), unless a build is pinned --
          pick one and hit Pin to override, Use newest to drop the pin. Pins
          are per platform and stored server-side, so every RUN A / RUN B
          button below and the batch agree on what A means on this host. -->
-    {% set listed_ids = tracked_builds | map(attribute='id') | list %}
-    <div id="ab-controls">
-        {% for slot in ['A', 'B'] %}
-        {% set st = ab_state[slot] %}
-        <div class="ab-slot" id="ab-slot-{{ slot }}" data-resolved="{{ st.build.id if st.build else '' }}">
-            <span class="slot-pill slot-{{ slot|lower }}">{{ slot }}</span>
+    <div class="ab-controls ab-lanes">
+        {% if not ab_state %}
+        <span class="ab-resolved none">no builds registered -- add one (or a system install) above to pin</span>
+        {% endif %}
+        {# One pin table per lane (build output_key = which emulator): a
+           container mixing QEMU and 86Box variants pins A/B for each
+           separately, and each variant's Run A/B uses its own lane. #}
+        {% for lane, lane_st in ab_state.items() %}
+        {% set lane_builds = tracked_builds | selectattr('output_key', 'equalto', lane) | list %}
+        {% set listed_ids = lane_builds | map(attribute='id') | list %}
+        <div class="ab-lane" data-lane="{{ lane }}">
+        <span class="view-switch-label ab-lane-name" title="CONFIG key {{ lane }}">{{ lane_labels.get(lane, lane) }}</span>
+        {% for slot in build_slots %}
+        {% set st = lane_st[slot] %}
+        <div class="ab-slot" id="ab-slot-{{ lane }}-{{ slot }}" data-lane="{{ lane }}" data-slot="{{ slot }}" data-resolved="{{ (st.build.num if st.build.container == slug else st.build.ref) if st.build else '' }}">
+            <span class="slot-pill slot-{{ slot|lower }}" title="{{ slot_labels.get(slot, '') }}">{{ slot }}</span>
+            {% if slot_labels.get(slot) %}<span class="slot-nickname">{{ slot_labels[slot] }}</span>{% endif %}
             {% if st.build %}
                 <span class="ab-resolved" title="{{ st.build.git_branch or '' }} {{ st.build.git_sha or '' }}">
-                    {% if st.pinned %}<span class="ab-pin-badge">📌 pinned</span>{% else %}newest {{ host_platform }}:{% endif %}
-                    #{{ st.build.id }}</span>
+                    {% if st.follow_latest %}<span class="ab-pin-badge" title="container setting ab_follow_latest: this slot always runs its newest {{ pin_platform }} build; pinning is off">always newest</span> {{ pin_platform }}:{% elif st.pinned %}<span class="ab-pin-badge">📌 pinned{{ ' · borrowed from ' ~ st.borrowed if st.borrowed }}</span>{% else %}newest {{ pin_platform }}:{% endif %}
+                    #{{ st.build.num if st.build.container == slug else st.build.ref }}{{ ' system ' ~ st.build.orig_path if st.build.source == 'system' }}</span>
+                {% if st.borrowed %}<span class="ab-resolved" title="this build belongs to {{ st.borrowed }}; rebuild or relabel it there">read-only</span>{% endif %}
+                {% if st.build.source != 'system' and st.build.orig_path %}<code class="ab-path" title="{{ st.build.orig_path }}">{{ proj_rel(st.build.orig_path) }}</code>{% endif %}
             {% else %}
-                <span class="ab-resolved none">no {{ host_platform }} build in list {{ slot }}</span>
+                <span class="ab-resolved none">no {{ pin_platform }} {{ lane_labels.get(lane, lane) }} build in list {{ slot }}</span>
             {% endif %}
-            <select id="ab-select-{{ slot }}" title="pick a build to pin to slot {{ slot }} on {{ host_platform }}">
+            {% if st.warning %}<span class="ab-resolved none" style="color:#b45309;font-weight:600" title="{{ st.warning }}">⚠ {{ 'pin needs attention' if st.pinned else 'build store needs maintenance' }}: {{ st.warning }}</span>
+            {% if st.warning and st.pinned %}<button type="button" onclick="unpinAB('{{ lane }}', '{{ slot }}')" title="drop the pin so slot {{ slot }} follows the newest {{ pin_platform }} build">Fix: use newest</button>{% endif %}{% endif %}
+            {% if st.revoked %}<span class="ab-resolved none" title="the pinned build's container no longer shares a project with this one">borrowed pin ignored: no shared project</span>{% endif %}
+            {% if not st.follow_latest %}
+            <select id="ab-select-{{ lane }}-{{ slot }}" title="pick a {{ lane_labels.get(lane, lane) }} build to pin to slot {{ slot }} on {{ pin_platform }}">
                 <option value="">— pick build to pin —</option>
-                {% for b in tracked_builds %}
-                    {% set runnable = b.platform in (host_platform, 'any') %}
-                    <option value="{{ b.id }}" {{ 'disabled' if not runnable }} {{ 'selected' if st.pinned and st.build.id == b.id }}>#{{ b.id }} [{{ b.platform or '?' }}]{{ ' (' ~ b.slot ~ ')' if b.slot }} {{ b.git_branch or '' }} {{ b.git_sha[:8] if b.git_sha }}{{ '+dirty' if b.git_dirty }} · {{ b.md5[:8] }}{{ ' · ' ~ b.label if b.label }}</option>
+                {% for b in lane_builds %}
+                    {% set runnable = b.platform in (pin_platform, 'any') %}
+                    <option value="{{ b.num }}" {{ 'disabled' if not runnable }} {{ 'selected' if st.pinned and st.build.id == b.id }}>#{{ b.num }} [{{ b.platform or '?' }}]{{ ' (' ~ b.slot ~ ')' if b.slot }} {{ b.git_branch or '' }} {{ b.git_sha[:8] if b.git_sha }}{{ '+dirty' if b.git_dirty }} · {{ 'system ' ~ b.orig_path if b.source == 'system' else b.md5[:8] }}{{ ' · ' ~ b.label if b.label }}</option>
                 {% endfor %}
                 {% if st.pinned and st.build.id not in listed_ids %}
-                    <option value="{{ st.build.id }}" selected>#{{ st.build.id }} (older) · {{ st.build.md5[:8] }}</option>
+                    <option value="{{ st.build.ref }}" selected>#{{ st.build.ref }} ({{ 'borrowed from ' ~ st.borrowed if st.borrowed else 'older' }}) · {{ 'system ' ~ st.build.orig_path if st.build.source == 'system' else st.build.md5[:8] }}</option>
                 {% endif %}
             </select>
-            <button type="button" onclick="pinAB('{{ slot }}')" title="always run this build for slot {{ slot }} on {{ host_platform }}">Pin</button>
-            <button type="button" onclick="unpinAB('{{ slot }}')" {{ 'disabled' if not st.pinned }}
-                    title="drop the pin: run the newest {{ host_platform }} build in list {{ slot }}">Use newest</button>
+            <button type="button" onclick="pinAB('{{ lane }}', '{{ slot }}')" title="always run this build for {{ lane_labels.get(lane, lane) }} slot {{ slot }} on {{ pin_platform }}">Pin</button>
+            <button type="button" onclick="unpinAB('{{ lane }}', '{{ slot }}')" {{ 'disabled' if not st.pinned }}
+                    title="drop the pin: run the newest {{ pin_platform }} {{ lane_labels.get(lane, lane) }} build in list {{ slot }}">Use newest</button>
+            {% endif %}
         </div>
         {% endfor %}
+        </div>
+        {% endfor %}
+    </div>
+    <div class="ab-controls">
         <select id="ab-order" title="how the batch pairs variants with builds">
             <option value="interleave">double up — each variant on A, then B</option>
             <option value="grouped">batched — every variant on A, then every variant on B</option>
@@ -373,7 +881,7 @@
     <!-- Build A & B: same idea as Run A & B above, but for the build_tool
          subset of the tools -- each one compiled once per slot (using that
          slot's Build Inputs above) and registered straight into it. -->
-    <div id="ab-controls">
+    <div class="ab-controls">
         <span class="view-switch-label">Build tools</span>
         <select id="build-ab-order" title="how the batch pairs build tools with slots">
             <option value="interleave">double up — each build tool on A, then B</option>
@@ -403,8 +911,6 @@
     </div>
 
 
-
-
     {% if container_plan %}
     <!-- The container's shared step plan. It sits above the children because
          it is what they are made of: a testlist here is largely a reference to
@@ -412,24 +918,30 @@
          edits every test listed beside it. -->
     <div id="test-plan">
         <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="test-plan" onclick="toggleSection('test-plan')" title="show / hide this section (remembered in the container settings)">▼</button>
             <span class="view-switch-label">Test plan</span>
             <span class="test-plan-note">shared step groups defined in
                 <code>__testplan__.py</code></span>
-            <a class="view-switch-edit" href="/containeredit/{{ slug }}">Edit plan</a>
+            {# No container-level link: plan steps are edited one item at a
+               time in the testbuilder (live preview, OCR, sig check), via
+               each row's "Edit steps". /containeredit is the __testparent__
+               form and never touched __testplan__.py. #}
+            <span class="test-plan-note" style="margin-left:auto;">edit a row's steps in the testbuilder</span>
         </div>
-        <table class="container-table plan-table">
+        <table class="container-table plan-table" data-sec="test-plan">
             <!-- Same rule as the container-table below: table-layout:fixed
                  sizes columns from this first (header) row only, so column
                  widths live in this <colgroup>, not on the .plan-* body <td>
                  rules. Column order must track the <tr> below: #, item, kind,
-                 shape, steps, imported by. -->
+                 shape, steps, imported by, edit. -->
             <colgroup>
                 <col style="width:3%">   <!-- # -->
-                <col style="width:26%">  <!-- plan item -->
+                <col style="width:23%">  <!-- plan item -->
                 <col style="width:8%">   <!-- kind -->
-                <col style="width:26%">  <!-- shape -->
+                <col style="width:20%">  <!-- shape -->
                 <col style="width:7%">   <!-- steps -->
                 <col style="width:24%">  <!-- imported by -->
+                <col style="width:9%">   <!-- edit -->
             </colgroup>
             <thead>
                 <tr>
@@ -439,6 +951,7 @@
                     <th>Shape</th>
                     <th>Steps</th>
                     <th>Imported by</th>
+                    <th></th>
                 </tr>
             </thead>
             <tbody>
@@ -473,6 +986,20 @@
                             <span class="plan-unused">not imported by any test</span>
                         {% endif %}
                     </td>
+                    <td class="plan-edit">
+                        {% if row.kind in ('template', 'matrix') %}
+                            {# Opens the testbuilder straight into this item's
+                               own steps (editPlanSteps), on the first test that
+                               uses it so live preview has a VM; an unused item
+                               opens on the container alone. #}
+                            {% set plan_q = 'plan=' ~ (row.kind ~ ':' ~ row.id) | urlencode %}
+                            {% if row.edit_test %}
+                                <a class="view-switch-edit" href="/testbuilder/{{ row.edit_test | urlencode }}?{{ plan_q }}">Edit steps</a>
+                            {% else %}
+                                <a class="view-switch-edit" href="/testbuilder?container={{ slug | urlencode }}&{{ plan_q }}">Edit steps</a>
+                            {% endif %}
+                        {% endif %}
+                    </td>
                 </tr>
             {% endfor %}
             </tbody>
@@ -500,17 +1027,157 @@
             Run Tools
         </button>
         {% endif %}
+        <button id="stop-btn" onclick="stopCurrentRun()"
+                style="display:none; background:#dc3545; color:#fff; border:none; border-radius:4px; padding:6px 14px; cursor:pointer;">
+            Stop
+        </button>
         <span id="batch-status" style="font-size:0.85em; color:#666;"></span>
     </div>
     {% endif %}
 
 
 
-    <script>window.__DEFAULT_TEST_ID__ = {{ (test_info[0].module if test_info else "") | tojson }};</script>
+    <script>
+    // Shared by every script on this page (and the step-matrix widget).
+    window.__DEFAULT_TEST_ID__ = {{ (test_info[0].module if test_info else "") | tojson }};
+    window.__CONTAINER_ID__ = {{ slug | tojson }};
+    const CONTAINER_ID = window.__CONTAINER_ID__;
+    const BUILDS_API   = `/api/v1/containers/${encodeURIComponent(CONTAINER_ID)}`;
+
+    function esc(s) {
+        return String(s == null ? "" : s).replace(/[&<>"']/g,
+            c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function setMsg(id, text, isError) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = text || "";
+        el.classList.toggle("error", !!isError);
+    }
+
+    async function apiJSON(url, method, payload) {
+        const r = await fetch(url, {
+            method, headers: { "Content-Type": "application/json" },
+            body: payload === undefined ? undefined : JSON.stringify(payload),
+        });
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(body.error ? body.error.message : `HTTP ${r.status}`);
+        return body.data;
+    }
+    </script>
+
+    {% if container_distributed %}
+    <div id="dist">
+      <button type="button" class="sec-toggle" data-sec-toggle="batch-preview" onclick="toggleSection('batch-preview')" title="show / hide the batch preview and status (remembered in the container settings)">▼</button>
+      <select id="dist-build" title="which build the variants run against -- A/B resolve per host platform">
+        <option value="">as written</option>
+        <option value="a">build A</option>
+        <option value="b">build B</option>
+        <option value="interleave">builds A &amp; B</option>
+      </select>
+      <button id="dist-preview-btn" onclick="distPreview()" style="background:#5b3cc4;color:#fff;" title="plan across every live host">{{ 'RUN ALL' if container_batch_presets else 'Batch Preview' }}</button>
+      {% for idx, p in container_batch_presets %}
+      <button onclick="distPreview({{ idx }})" style="background:#7d5fd9;color:#fff;" title="plan onto {{ p.archs|join(' / ') }} hosts only">{{ p.label }}</button>
+      {% endfor %}
+      <span id="dist-msg" class="muted"></span>
+      <div id="dist-preview" data-sec="batch-preview"></div>
+      <div id="dist-status" data-sec="batch-preview"></div>
+    </div>
+    <script>
+    (function () {
+      const C = encodeURIComponent(CONTAINER_ID);
+      const $ = id => document.getElementById(id);
+      const dur = s => { s = Math.round(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+        return h ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m${String(s % 60).padStart(2, "0")}s`; };
+      const short = t => String(t || "").split(".").pop().replace(/^__testlist__/, "");
+      let planId = null, timer = null;
+
+      window.distPreview = async function (preset) {
+        $("dist-msg").textContent = "planning…";
+        const build = $("dist-build").value;
+        const req = build ? {mode: "ab", ab_order: build} : {mode: "all"};
+        if (preset != null) req.preset = preset;
+        const r = await fetch(`/api/v1/containers/${C}/dist-preview`, {method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(req)});
+        const j = await r.json();
+        if (j.error) { $("dist-msg").textContent = j.error.message; return; }
+        const d = j.data; planId = d.plan_id;
+        $("dist-msg").textContent = (d.preset ? `${d.preset.label} (${d.preset.archs.join(" / ")} hosts only) · ` : "")
+          + (d.manager ? `manager: ${d.manager}` : "no queue manager up -- a batch will wait until one is");
+        const rows = Object.entries(d.hosts).map(([h, x]) => {
+          const tests = d.items.filter(i => i.host === h);
+          return `<tr><td class="h">${esc(h)}${x.priority ? ` <span class="muted" title="priority group: filled before other hosts">prio</span>` : ""}</td><td>${esc((x.flags || []).join(" ") || "none")}</td>
+            <td>${x.tests}</td><td>${esc(Object.entries(x.by_flag).map(([f, n]) => `${n}×${f}`).join(", ") || "—")}</td>
+            <td>${x.tests ? "~" + dur(x.est_seconds) : "—"}${x.unknown_est ? ` <span class="muted" title="no run history; counted as ${dur(d.default_est_seconds)} each">(${x.unknown_est} unknown)</span>` : ""}</td>
+            <td>${tests.length ? `<details><summary>tests</summary>${tests.map(i => esc(short(i.test_id))
+              + (i.slot ? ` <span class="muted">[${esc(i.slot)} #${esc(i.build_num != null ? i.build_num : i.build_id)}]</span>` : "")).join("<br>")}</details>` : ""}</td></tr>`;
+        }).join("");
+        const un = d.unplaced.length ? `<div class="warn">No live host can run ${d.unplaced.length}:
+            ${d.unplaced.map(u => `${esc(short(u.test_id))}${u.slot ? ` [${esc(u.slot)}]` : ""} (${esc(u.reason || u.flag)})`).join("<br>")}<br>-- these are left out.</div>` : "";
+        $("dist-preview").innerHTML = `<table><thead><tr><th>Host</th><th>Flags</th><th>Tests</th><th>By flag</th><th>Est.</th><th></th></tr></thead>
+            <tbody>${rows || `<tr><td colspan="6" class="muted">no live ${d.preset ? esc(d.preset.archs.join(" / ")) + " " : ""}workers</td></tr>`}</tbody></table>${un}
+          <button onclick="distRun()" style="background:#1a7f37;color:#fff;" ${d.items.length ? "" : "disabled"}>RUN ${d.items.length}</button>
+          <button onclick="distClose()" style="background:#ddd;">Close</button>`;
+      };
+      window.distClose = () => { planId = null; $("dist-preview").innerHTML = ""; $("dist-msg").textContent = ""; };
+      window.distRun = async function () {
+        const r = await fetch(`/api/v1/containers/${C}/dist-runs`, {method: "POST",
+          headers: {"Content-Type": "application/json"}, body: JSON.stringify({plan_id: planId})});
+        const j = await r.json();
+        if (j.error) { $("dist-msg").textContent = j.error.message; return; }
+        distClose(); $("dist-msg").textContent = `queued ${j.data.batch_id}`;
+        poll();
+      };
+      window.distCancel = async function (bid) {
+        if (!confirm("Cancel the tests that haven't started? Running ones finish.")) return;
+        await fetch(`/api/v1/containers/${C}/dist-runs/${encodeURIComponent(bid)}/cancel`, {method: "POST"});
+        poll();
+      };
+      async function poll() {
+        clearTimeout(timer);
+        let j;
+        try { j = await (await fetch(`/api/v1/containers/${C}/dist-status`)).json(); } catch (e) { j = null; }
+        const d = j && j.data;
+        if (d) render(d);
+        const active = d && (d.queued_request || (d.batch && d.batch.state === "running"));
+        if (active) timer = setTimeout(poll, 5000);
+      }
+      function render(d) {
+        const b = d.batch;
+        if (!b && !d.queued_request) { $("dist-status").innerHTML = ""; return; }
+        const c = (b && b.counts) || {};
+        const fin = b ? b.total - (c.pending || 0) - (c.assigned || 0) - (c.running || 0) : 0;
+        const head = d.queued_request && (!b || b.batch_id !== d.queued_request)
+          ? `<b>${esc(d.queued_request)}</b> queued, waiting for a manager${d.manager ? ` (${esc(d.manager)})` : " -- none up"}`
+          : `<b>${esc(b.batch_id)}</b> · <a href="${esc(b.report_url)}" target="_blank">batch report</a> · ${esc(b.state)} · ${fin}/${b.total} done ·
+             <span class="pass">${c.pass || 0} pass</span> · <span class="fail">${fin - (c.pass || 0) - (c.cancelled || 0)} fail</span>
+             ${c.cancelled ? ` · ${c.cancelled} cancelled` : ""} · manager ${esc(d.manager || "none")}
+             ${b.state === "running" ? ` <button onclick="distCancel('${esc(b.batch_id)}')" style="background:#ddd;">Cancel</button>` : ""}`;
+        const rows = Object.entries(d.hosts).filter(([h, x]) => !b || x.done + x.left > 0 || x.state !== "idle").map(([h, x]) => {
+          const now = x.state === "running" ? `${esc(short(x.now))} <span class="muted">${x.since ? dur(d.now - x.since) : ""}</span>`
+                    : x.state === "busy" ? `<span class="muted">local: ${esc(short(x.now))}</span>`
+                    : `<span class="${x.state === "offline" ? "warn" : "muted"}">${esc(x.state)}</span>`;
+          return `<tr><td class="h">${esc(h)}</td><td>${esc((x.flags || []).join(" "))}</td><td>${now}</td>
+            <td>${x.done}/${x.done + x.left}</td><td class="pass">${x.pass || ""}</td><td class="fail">${x.fail || ""}</td></tr>`;
+        }).join("");
+        const bad = b ? b.items.filter(i => ["fail", "error", "refused", "lost"].includes(i.state)) : [];
+        $("dist-status").innerHTML = `<div style="margin-top:6px;">${head}</div>
+          ${rows ? `<table><thead><tr><th>Host</th><th>Flags</th><th>Now</th><th>Done</th><th>Pass</th><th>Fail</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
+          ${bad.length ? `<details><summary>${bad.length} not passed</summary>${bad.map(i =>
+              `${esc(short(i.test_id))}${i.slot ? ` [${esc(i.slot)} #${esc(i.build_num != null ? i.build_num : i.build_id)}]` : ""} <span class="muted">on ${esc(i.host)}: ${esc(i.state)}${i.error ? " -- " + esc(i.error) : ""}</span>`).join("<br>")}</details>` : ""}`;
+      }
+      poll();
+    })();
+    </script>
+    {% endif %}
+
     {% include "_step_matrix_widget.html" %}
 
     {% set tool_tests = test_info | selectattr('is_tool') | list %}
-    {% set plain_tests = test_info | rejectattr('is_tool') | list %}
+    {% set vm_tests = test_info | rejectattr('is_tool') | selectattr('vm_config') | list %}
+    {% set plain_tests = test_info | rejectattr('is_tool') | rejectattr('vm_config') | list %}
     <!-- Tools split in two: a build_tool compiles from a configurable input
          and can be paired A/B (Build A/Build B, batch, Status A/B) just like
          a variant; a host_tool (deploy steps, anything with no varying
@@ -518,429 +1185,45 @@
          as separate tables/card groups below rather than one table with a
          different column count per row, which table-layout:fixed cannot do. -->
     {% set build_tools = tool_tests | selectattr('build_tool') | list %}
-    {% set host_tools = tool_tests | rejectattr('build_tool') | list %}
+    {% set test_tools = tool_tests | rejectattr('build_tool') | selectattr('tool_build') | list %}
+    {% set host_tools = tool_tests | rejectattr('build_tool') | rejectattr('tool_build') | list %}
 
-    <div class="test-grid container-view" data-view="cards">
-        {% for test in plain_tests %}
-            {% for type, internal in test.types.items() %}
-                {% set status = test.latest_status[type] %}
-                <div class="test-card {{ 'green' if status == 'PASS' else ('red' if status == 'FAIL' else ('warn' if status == 'WARN' else 'gray')) }}"
-                     data-internal="{{ internal }}"
-                     data-type="{{ type }}">
-                    <div class="card-header"><strong>{{ type }}</strong></div>
-                    <div class="card-body">
-                        <div><strong>Testlist ID:</strong> {{ test.slug }}</div>
-                        <!-- <div><strong>Path:</strong> <code>{{ test.path or 'N/A' }}</code></div> -->
-                        <div><strong>System:</strong> {{ test.system or 'N/A' }}</div>
-                        <div><strong>Platform:</strong> {{ test.platform or 'N/A' }}</div>
-                        <div><strong>Status:</strong> <span class="card-status">{{ status or 'N/A' }}</span></div>
-                    </div>
-                    {% if test.pause_label %}
-                        <div class="pause-label" style="font-size: 0.85rem; color: #c77700;">{{ test.pause_label }}</div>
-                    {% endif %}
-                    {% if test.discard_writes_label %}
-                        <div class="discard-writes-label" style="font-size: 0.85rem; color: #c77700;">{{ test.discard_writes_label }}</div>
-                    {% endif %}
-                    {% if container_ab_testing %}
-                        {% for slot in ['A', 'B'] %}
-                            {% set st = test.slot_status.get(slot) %}
-                            <span class="slot-status">{{ slot }}: <span class="{{ 'green' if st == 'PASS' else ('red' if st == 'FAIL' else ('warn' if st == 'WARN' else 'gray')) }}">{{ st or 'N/A' }}</span></span>
-                        {% endfor %}
-                        <button class="run-btn run-a-btn" data-slot="A"
-                            data-internal="{{ internal }}" data-type="{{ type }}"
-                            onclick="runTest('{{ internal }}', 'A')">Run A</button>
-                        <button class="run-btn run-b-btn" data-slot="B"
-                            data-internal="{{ internal }}" data-type="{{ type }}"
-                            onclick="runTest('{{ internal }}', 'B')">Run B</button>
-                    {% else %}
-                    <button
-                        class="run-btn"
-                        data-internal="{{ internal }}"
-                        data-type="{{ type }}"
-                        onclick="runTest('{{ internal }}')">
-                        Run {{ type }}
-                    </button>
-                    {% endif %}
-                    <button onclick="window.location.href='/testbuilder/{{ internal }}'"
-                        style="background: #6c757d; color: white; border: none; border-radius: 4px; padding: 5px; cursor: pointer;">
-                        Edit
-                    </button>
-                </div>
-            {% endfor %}
-        {% endfor %}
-    </div>
-
+    {{ test_cards(plain_tests, 'test', None, '', 'tests-plain') }}
     {% if build_tools %}
-    <!-- Tools (build/deploy infra) get their own line, visually fenced off
-         with a dashed box, so they read as "prep steps" rather than more
-         tests in the same grid -- see "Run Tools" vs "Run Tests" above.
-         Build tools (configurable input, A/B pairable) are fenced separately
-         from host tools below: a build_tool needs the Build A/Build B pair
+    <!-- Tools (build/deploy infra) get their own fenced group -- a dashed box
+         around the cards, a labeled break above the table -- so they read as
+         "prep steps" rather than more tests (see "Run Tools" vs "Run Tests").
+         Build tools (configurable input) are A/B pairable: Build A/Build B
          plus per-slot status when container_ab_testing is on. -->
-    <div class="container-view" data-view="cards">
-        <div class="tools-section">
-            <div class="tools-section-label">Build Tools</div>
-            <div class="test-grid tools-grid">
-                {% for test in build_tools %}
-                    {% for type, internal in test.types.items() %}
-                        {% set status = test.latest_status[type] %}
-                        <div class="test-card {{ 'green' if status == 'PASS' else ('red' if status == 'FAIL' else ('warn' if status == 'WARN' else 'gray')) }}"
-                             data-internal="{{ internal }}"
-                             data-type="{{ type }}">
-                            <div class="card-header"><strong>{{ type }}</strong></div>
-                            <div class="card-body">
-                                <div><strong>Testlist ID:</strong> {{ test.slug }}</div>
-                                <!-- <div><strong>Path:</strong> <code>{{ test.path or 'N/A' }}</code></div> -->
-                                <div><strong>System:</strong> {{ test.system or 'N/A' }}</div>
-                                <div><strong>Platform:</strong> {{ test.platform or 'N/A' }}</div>
-                                {% if not container_ab_testing %}
-                                <div><strong>Status:</strong> <span class="card-status">{{ status or 'N/A' }}</span></div>
-                                {% endif %}
-                            </div>
-                            {% if test.pause_label %}
-                                <div class="pause-label" style="font-size: 0.85rem; color: #c77700;">{{ test.pause_label }}</div>
-                            {% endif %}
-                            {% if test.discard_writes_label %}
-                                <div class="discard-writes-label" style="font-size: 0.85rem; color: #c77700;">{{ test.discard_writes_label }}</div>
-                            {% endif %}
-                            {% if container_ab_testing %}
-                                {% for slot in ['A', 'B'] %}
-                                    {% set st = test.slot_status.get(slot) %}
-                                    <span class="slot-status">{{ slot }}: <span class="{{ 'green' if st == 'PASS' else ('red' if st == 'FAIL' else ('warn' if st == 'WARN' else 'gray')) }}">{{ st or 'N/A' }}</span></span>
-                                {% endfor %}
-                                <button class="run-btn run-a-btn build-tool-btn" data-slot="A"
-                                    data-internal="{{ internal }}" data-type="{{ type }}"
-                                    onclick="runTest('{{ internal }}', 'A')">Build A</button>
-                                <button class="run-btn run-b-btn build-tool-btn" data-slot="B"
-                                    data-internal="{{ internal }}" data-type="{{ type }}"
-                                    onclick="runTest('{{ internal }}', 'B')">Build B</button>
-                            {% else %}
-                            <button
-                                class="run-btn"
-                                data-internal="{{ internal }}"
-                                data-type="{{ type }}"
-                                onclick="runTest('{{ internal }}')">
-                                Build {{ type }}
-                            </button>
-                            {% endif %}
-                            <button onclick="window.location.href='/testbuilder/{{ internal }}'"
-                                style="background: #6c757d; color: white; border: none; border-radius: 4px; padding: 5px; cursor: pointer;">
-                                Edit
-                            </button>
-                        </div>
-                    {% endfor %}
-                {% endfor %}
-            </div>
-        </div>
-    </div>
+    {{ test_cards(build_tools, 'build', 'Build Tools', '', 'tools-build') }}
     {% endif %}
-
     {% if host_tools %}
     <!-- Host tools: is_tool infra with no configurable input (deploy steps,
-         etc.) -- mono, same as before build_tool existed: one Run button,
-         one Status. Never A/B paired. -->
-    <div class="container-view" data-view="cards">
-        <div class="tools-section">
-            <div class="tools-section-label">Host Tools</div>
-            <div class="test-grid tools-grid">
-                {% for test in host_tools %}
-                    {% for type, internal in test.types.items() %}
-                        {% set status = test.latest_status[type] %}
-                        <div class="test-card {{ 'green' if status == 'PASS' else ('red' if status == 'FAIL' else ('warn' if status == 'WARN' else 'gray')) }}"
-                             data-internal="{{ internal }}"
-                             data-type="{{ type }}">
-                            <div class="card-header"><strong>{{ type }}</strong></div>
-                            <div class="card-body">
-                                <div><strong>Testlist ID:</strong> {{ test.slug }}</div>
-                                <!-- <div><strong>Path:</strong> <code>{{ test.path or 'N/A' }}</code></div> -->
-                                <div><strong>System:</strong> {{ test.system or 'N/A' }}</div>
-                                <div><strong>Platform:</strong> {{ test.platform or 'N/A' }}</div>
-                                <div><strong>Status:</strong> <span class="card-status">{{ status or 'N/A' }}</span></div>
-                            </div>
-                            {% if test.pause_label %}
-                                <div class="pause-label" style="font-size: 0.85rem; color: #c77700;">{{ test.pause_label }}</div>
-                            {% endif %}
-                            {% if test.discard_writes_label %}
-                                <div class="discard-writes-label" style="font-size: 0.85rem; color: #c77700;">{{ test.discard_writes_label }}</div>
-                            {% endif %}
-                            <button
-                                class="run-btn"
-                                data-internal="{{ internal }}"
-                                data-type="{{ type }}"
-                                onclick="runTest('{{ internal }}')">
-                                Run {{ type }}
-                            </button>
-                            <button onclick="window.location.href='/testbuilder/{{ internal }}'"
-                                style="background: #6c757d; color: white; border: none; border-radius: 4px; padding: 5px; cursor: pointer;">
-                                Edit
-                            </button>
-                        </div>
-                    {% endfor %}
-                {% endfor %}
-            </div>
-        </div>
-    </div>
+         etc.) -- one Run button, one Status, never A/B paired. -->
+    {{ test_cards(host_tools, 'mono', 'Host Tools', '', 'tools-host') }}
+    {% endif %}
+    {% if test_tools %}
+    <!-- Test tools: tool_build testlists (SERTEST.EXE + its floppy...), last,
+         behind a dotted fence; what they built is in the Tools registry. -->
+    {{ test_cards(test_tools, 'mono', 'Test Tools', 'tools-section-dotted', 'tools-test') }}
+    {% endif %}
+    {% if vm_tests %}
+    <!-- VM configs: short testlists that each boot one machine; vm_matrix
+         tests run on them. Edit opens the testbuilder (live view, OCR
+         preview, run on this host); the VM Configs registry above lists them
+         with their tags / meta / seed. -->
+    {{ test_cards(vm_tests, 'test', 'VM Configs', 'tools-section-vm', 'tests-vm') }}
     {% endif %}
 
-    <div class="container-view" data-view="table">
-        <table class="container-table">
-            <!-- table-layout:fixed sizes columns from the FIRST row only (the
-                 CSS2.1 fixed-layout algorithm never looks at body rows), and
-                 that row is this header -- so a width set on a body <td> (the
-                 .cell-* rules below) never participates in column sizing at
-                 all. This <colgroup> is the ONLY thing that controls column
-                 widths on this table now; the .cell-* width rules were removed
-                 to avoid the illusion that editing them still does anything.
-                 The Path column is commented out below, so it has NO <col>
-                 here either -- an extra <col> would silently shift every
-                 width after it onto the wrong column. Column order: variant,
-                 actions, id, system, flags, status (A/B when container_ab_testing). -->
-            {% if container_ab_testing %}
-            <colgroup>
-                <col style="width:22%">  <!-- variant -->
-                <col style="width:16%">  <!-- actions -->
-                <col style="width:25%">  <!-- id -->
-                <col style="width:9%">   <!-- system -->
-                <col style="width:10%">  <!-- flags -->
-                <col style="width:9%">   <!-- status A -->
-                <col style="width:9%">   <!-- status B -->
-            </colgroup>
-            {% else %}
-            <colgroup>
-                <col style="width:30%">  <!-- variant -->
-                <col style="width:10%">  <!-- actions -->
-                <col style="width:32%">  <!-- id -->
-                <col style="width:10%">  <!-- system -->
-                <col style="width:10%">  <!-- flags -->
-                <col style="width:8%">   <!-- status -->
-            </colgroup>
-            {% endif %}
-            <thead>
-                <tr>
-                    <th>Variant</th>
-                    <th>Action</th>
-                    <th>Testlist ID</th>
-                    <!-- <th>Path</th> -->
-                    <th>System</th>
-                    <th>Flags</th>
-                    {% if container_ab_testing %}
-                    <th>Status A</th>
-                    <th>Status B</th>
-                    {% else %}
-                    <th>Status</th>
-                    {% endif %}
-                </tr>
-            </thead>
-            <tbody>
-            {% for test in plain_tests %}
-                {% for type, internal in test.types.items() %}
-                    {% set status = test.latest_status[type] %}
-                    <tr class="test-row"
-                        data-internal="{{ internal }}"
-                        data-type="{{ type }}">
-                        <td class="cell-variant" title="{{ type }}">{{ type }}</td>
-                        <td class="cell-actions">
-                            {% if container_ab_testing %}
-                            <button class="run-btn run-a-btn" data-slot="A"
-                                    data-internal="{{ internal }}" data-type="{{ type }}"
-                                    onclick="runTest('{{ internal }}', 'A')">Run A</button>
-                            <button class="run-btn run-b-btn" data-slot="B"
-                                    data-internal="{{ internal }}" data-type="{{ type }}"
-                                    onclick="runTest('{{ internal }}', 'B')">Run B</button>
-                            {% else %}
-                            <button class="run-btn"
-                                    data-internal="{{ internal }}"
-                                    data-type="{{ type }}"
-                                    onclick="runTest('{{ internal }}')">Run</button>
-                            {% endif %}
-                            <button class="edit-btn"
-                                    onclick="window.location.href='/testbuilder/{{ internal }}'">Edit</button>
-                        </td>
-                        <td class="cell-id"><code>{{ test.slug }}</code></td>
-                        <!-- <td class="cell-path" title="{{ test.path or 'N/A' }}">
-                            <code>{{ test.path or 'N/A' }}</code>
-                        </td> -->
-                        <td class="cell-system" title="{{ test.system or 'N/A' }}">{{ test.system or 'N/A' }}</td>
-                        <td class="cell-flags">
-                            {% if test.pause_label %}<span class="flag-label">{{ test.pause_label }}</span>{% endif %}
-                            {% if test.discard_writes_label %}<span class="flag-label">{{ test.discard_writes_label }}</span>{% endif %}
-                        </td>
-                        {% if container_ab_testing %}
-                            {% set st_a = test.slot_status.get('A') %}
-                            {% set st_b = test.slot_status.get('B') %}
-                            <td class="cell-status {{ 'green' if st_a == 'PASS' else ('red' if st_a == 'FAIL' else ('warn' if st_a == 'WARN' else 'gray')) }}" title="latest run on build A">{{ st_a or '—' }}</td>
-                            <td class="cell-status {{ 'green' if st_b == 'PASS' else ('red' if st_b == 'FAIL' else ('warn' if st_b == 'WARN' else 'gray')) }}" title="latest run on build B">{{ st_b or '—' }}</td>
-                        {% else %}
-                            <td class="card-status cell-status {{ 'green' if status == 'PASS' else ('red' if status == 'FAIL' else ('warn' if status == 'WARN' else 'gray')) }}"><span class="main-status">{{ status or 'N/A' }}</span></td>
-                        {% endif %}
-                    </tr>
-                {% endfor %}
-            {% endfor %}
-            </tbody>
-        </table>
-    </div>
-
-    {% if build_tools %}
-    <!-- Same fence as the cards view above, rendered as a second table with
-         a visible gap instead of a dashed box -- a table can't wrap a border
-         around itself the way a card grid can. Same ab-aware colgroup/column
-         set as the plain_tests table above: a build_tool is A/B pairable, so
-         it gets Build A/Build B actions and Status A/Status B when
-         container_ab_testing is on, exactly like a variant. -->
-    <div class="container-view" data-view="table">
-        <div class="tools-section tools-section-table">
-            <div class="tools-section-label">Build Tools</div>
-            <table class="container-table">
-                {% if container_ab_testing %}
-                <colgroup>
-                    <col style="width:22%">  <!-- variant -->
-                    <col style="width:16%">  <!-- actions -->
-                    <col style="width:25%">  <!-- id -->
-                    <col style="width:9%">   <!-- system -->
-                    <col style="width:10%">  <!-- flags -->
-                    <col style="width:9%">   <!-- status A -->
-                    <col style="width:9%">   <!-- status B -->
-                </colgroup>
-                {% else %}
-                <colgroup>
-                    <col style="width:30%">  <!-- variant -->
-                    <col style="width:10%">  <!-- actions -->
-                    <col style="width:32%">  <!-- id -->
-                    <col style="width:10%">  <!-- system -->
-                    <col style="width:10%">  <!-- flags -->
-                    <col style="width:8%">   <!-- status -->
-                </colgroup>
-                {% endif %}
-                <thead>
-                    <tr>
-                        <th>Variant</th>
-                        <th>Action</th>
-                        <th>Testlist ID</th>
-                        <!-- <th>Path</th> -->
-                        <th>System</th>
-                        <th>Flags</th>
-                        {% if container_ab_testing %}
-                        <th>Status A</th>
-                        <th>Status B</th>
-                        {% else %}
-                        <th>Status</th>
-                        {% endif %}
-                    </tr>
-                </thead>
-                <tbody>
-                {% for test in build_tools %}
-                    {% for type, internal in test.types.items() %}
-                        {% set status = test.latest_status[type] %}
-                        <tr class="test-row"
-                            data-internal="{{ internal }}"
-                            data-type="{{ type }}">
-                            <td class="cell-variant" title="{{ type }}">{{ type }}</td>
-                            <td class="cell-actions">
-                                {% if container_ab_testing %}
-                                <button class="run-btn run-a-btn build-tool-btn" data-slot="A"
-                                        data-internal="{{ internal }}" data-type="{{ type }}"
-                                        onclick="runTest('{{ internal }}', 'A')">Build A</button>
-                                <button class="run-btn run-b-btn build-tool-btn" data-slot="B"
-                                        data-internal="{{ internal }}" data-type="{{ type }}"
-                                        onclick="runTest('{{ internal }}', 'B')">Build B</button>
-                                {% else %}
-                                <button class="run-btn"
-                                        data-internal="{{ internal }}"
-                                        data-type="{{ type }}"
-                                        onclick="runTest('{{ internal }}')">Build</button>
-                                {% endif %}
-                                <button class="edit-btn"
-                                        onclick="window.location.href='/testbuilder/{{ internal }}'">Edit</button>
-                            </td>
-                            <td class="cell-id"><code>{{ test.slug }}</code></td>
-                            <!-- <td class="cell-path" title="{{ test.path or 'N/A' }}">
-                                <code>{{ test.path or 'N/A' }}</code>
-                            </td> -->
-                            <td class="cell-system" title="{{ test.system or 'N/A' }}">{{ test.system or 'N/A' }}</td>
-                            <td class="cell-flags">
-                                {% if test.pause_label %}<span class="flag-label">{{ test.pause_label }}</span>{% endif %}
-                                {% if test.discard_writes_label %}<span class="flag-label">{{ test.discard_writes_label }}</span>{% endif %}
-                            </td>
-                            {% if container_ab_testing %}
-                                {% set st_a = test.slot_status.get('A') %}
-                                {% set st_b = test.slot_status.get('B') %}
-                                <td class="cell-status {{ 'green' if st_a == 'PASS' else ('red' if st_a == 'FAIL' else ('warn' if st_a == 'WARN' else 'gray')) }}" title="latest build in slot A">{{ st_a or '—' }}</td>
-                                <td class="cell-status {{ 'green' if st_b == 'PASS' else ('red' if st_b == 'FAIL' else ('warn' if st_b == 'WARN' else 'gray')) }}" title="latest build in slot B">{{ st_b or '—' }}</td>
-                            {% else %}
-                                <td class="card-status cell-status {{ 'green' if status == 'PASS' else ('red' if status == 'FAIL' else ('warn' if status == 'WARN' else 'gray')) }}"><span class="main-status">{{ status or 'N/A' }}</span></td>
-                            {% endif %}
-                        </tr>
-                    {% endfor %}
-                {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    </div>
-    {% endif %}
-
-    {% if host_tools %}
-    <!-- Host tools: mono, unchanged from before build_tool existed. -->
-    <div class="container-view" data-view="table">
-        <div class="tools-section tools-section-table">
-            <div class="tools-section-label">Host Tools</div>
-            <table class="container-table">
-                <colgroup>
-                    <col style="width:30%">  <!-- variant -->
-                    <col style="width:10%">  <!-- actions -->
-                    <col style="width:32%">  <!-- id -->
-                    <col style="width:10%">  <!-- system -->
-                    <col style="width:10%">  <!-- flags -->
-                    <col style="width:8%">   <!-- status -->
-                </colgroup>
-                <thead>
-                    <tr>
-                        <th>Variant</th>
-                        <th>Action</th>
-                        <th>Testlist ID</th>
-                        <!-- <th>Path</th> -->
-                        <th>System</th>
-                        <th>Flags</th>
-                        <th>Status</th>
-                    </tr>
-                </thead>
-                <tbody>
-                {% for test in host_tools %}
-                    {% for type, internal in test.types.items() %}
-                        {% set status = test.latest_status[type] %}
-                        <tr class="test-row"
-                            data-internal="{{ internal }}"
-                            data-type="{{ type }}">
-                            <td class="cell-variant" title="{{ type }}">{{ type }}</td>
-                            <td class="cell-actions">
-                                <button class="run-btn"
-                                        data-internal="{{ internal }}"
-                                        data-type="{{ type }}"
-                                        onclick="runTest('{{ internal }}')">Run</button>
-                                <button class="edit-btn"
-                                        onclick="window.location.href='/testbuilder/{{ internal }}'">Edit</button>
-                            </td>
-                            <td class="cell-id"><code>{{ test.slug }}</code></td>
-                            <!-- <td class="cell-path" title="{{ test.path or 'N/A' }}">
-                                <code>{{ test.path or 'N/A' }}</code>
-                            </td> -->
-                            <td class="cell-system" title="{{ test.system or 'N/A' }}">{{ test.system or 'N/A' }}</td>
-                            <td class="cell-flags">
-                                {% if test.pause_label %}<span class="flag-label">{{ test.pause_label }}</span>{% endif %}
-                                {% if test.discard_writes_label %}<span class="flag-label">{{ test.discard_writes_label }}</span>{% endif %}
-                            </td>
-                            <td class="card-status cell-status {{ 'green' if status == 'PASS' else ('red' if status == 'FAIL' else ('warn' if status == 'WARN' else 'gray')) }}">{{ status or 'N/A' }}</td>
-                        </tr>
-                    {% endfor %}
-                {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    </div>
-    {% endif %}
+    {{ test_table(plain_tests, 'test', None, '', 'tests-plain') }}
+    {% if build_tools %}{{ test_table(build_tools, 'build', 'Build Tools', '', 'tools-build') }}{% endif %}
+    {% if host_tools %}{{ test_table(host_tools, 'mono', 'Host Tools', '', 'tools-host') }}{% endif %}
+    {% if test_tools %}{{ test_table(test_tools, 'mono', 'Test Tools', 'tools-section-dotted', 'tools-test') }}{% endif %}
+    {% if vm_tests %}{{ test_table(vm_tests, 'test', 'VM Configs', 'tools-section-vm', 'tests-vm') }}{% endif %}
 
     {% if failure_logs %}
-        <h3>Recent Non-Passing Steps</h3>
-        <div class="failure-log-list">
+        <h3><button type="button" class="sec-toggle" data-sec-toggle="failures" onclick="toggleSection('failures')" title="show / hide this section (remembered in the container settings)">▼</button> Recent Non-Passing Steps</h3>
+        <div class="failure-log-list" data-sec="failures">
             {% for log in failure_logs %}
                 <div class="log-item" style="border-left: 4px solid red; padding-left: 10px; margin-bottom: 15px;">
                     <strong>Test:</strong> {{ log.testparentname }} ({{ log.test_type }}) | <strong>Step:</strong> {{ log.name }}
@@ -952,54 +1235,43 @@
         </div>
     {% endif %}
 
-    {% if latest_summary %}
-    <h2>Most Recent Run</h2>
-    <table>
-        <thead>
-            <tr>
-                <th colspan="4" style="text-align: center; background: #eee;">
-                    ID: {{ latest_summary[0].test_id.split('.')[-1] }}
-                </th>
-            </tr>
-            <tr>
-                <th>Step Name</th>
-                <th>Duration (s)</th>
-                <th>Status</th>
-                <th></th>
-            </tr>
-        </thead>
-        <tbody>
-        {% for step in latest_summary %}
-            <tr>
-                <td>{{ step.step_name }}</td>
-                <td>{{ step.duration }}</td>
-                <td class="{{ 'green' if step.status == 'PASS' else ('red' if step.status == 'FAIL' else ('warn' if step.status == 'WARN' else 'gray')) }}">
-                    {{ step.status }}
-                </td>
-                <td></td>
-            </tr>
-        {% endfor %}
-        </tbody>
-    </table>
-    {% endif %}
-
     <h2>Reports History</h2>
 
-    {% if container_build_tracker %}
+    {% if container_build_tracker or container_vm_registry %}
     <!-- Same history keyed by the build each run used: the git commit it was
          built from (a dirty tree is its own key -- its sha doesn't describe
          it), or the md5 of the exact object. Only runs recorded since build
          tracking existed carry this, so ungrouped stays the default. -->
     <div id="reports-groupby">
+        {% if container_build_tracker %}
         <span class="view-switch-label">Group by</span>
         <select id="groupby-select">
             <option value="">none (by variant)</option>
             <option value="commit">git commit</option>
             <option value="md5">build object md5</option>
         </select>
+        <label class="view-switch-label" style="margin-left:16px;" title="One row per test: its most recent A run and most recent B run side by side">
+            <input type="checkbox" id="pairs-toggle"> Show latest A/B pairs
+        </label>
+        {% endif %}
+        {% if container_vm_registry %}
+        <!-- vm_matrix tests: the newest report per VM config per system type
+             (host_arch), as a P/F grid. Nested under test or under vm_type. -->
+        <label class="view-switch-label" style="margin-left:16px;" title="Newest report of each vm_matrix test, per VM config (vm_type) and per system type (host arch)">
+            <input type="checkbox" id="vmgrid-toggle"> Latest per VM × system
+        </label>
+        <select id="vmgrid-key" title="Main key of the nested grid">
+            <option value="test">by test</option>
+            <option value="vm">by vm_type</option>
+        </select>
+        <!-- one checkbox per build pin of this container (filled from the data); none ticked = newest run on any build -->
+        <span id="vmgrid-slots" class="view-switch-label" title="Show the newest run against each ticked build pin, side by side. None ticked = newest run on any build."></span>
+        {% endif %}
         <span id="groupby-note" class="bt-msg"></span>
     </div>
+    <div id="pairs-reports" style="display:none;"></div>
     <div id="grouped-reports" style="display:none;"></div>
+    <div id="vmgrid-reports" style="display:none;"></div>
     {% endif %}
 
     <div id="ungrouped-reports">
@@ -1027,7 +1299,7 @@
                         <td><a href="/reports/{{ report.filepath }}" target="_blank">{{ report.filename }}</a></td>
                         <td>{{ report.duration }}</td>
                         <td>{{ report.timestamp }}</td>
-                        <td class="{{ 'green' if report.status == 'PASS' else ('red' if report.status == 'FAIL' else ('warn' if report.status == 'WARN' else 'gray')) }}">{{ report.status }}</td>
+                        <td class="{{ st_class(report.status) }}">{{ report.status }}</td>
                     </tr>
                     {% else %}
                     <tr>
@@ -1061,7 +1333,7 @@
                         <td><a href="/reports/{{ report.filepath }}" target="_blank">{{ report.filename }}</a></td>
                         <td>{{ report.duration }}</td>
                         <td>{{ report.timestamp }}</td>
-                        <td class="{{ 'green' if report.status == 'PASS' else ('red' if report.status == 'FAIL' else ('warn' if report.status == 'WARN' else 'gray')) }}">
+                        <td class="{{ st_class(report.status) }}">
                             {{ report.status }}
                         </td>
                     </tr>
@@ -1111,14 +1383,47 @@ function initViewSwitch() {
     });
 }
 
+// Status filter: failed and/or unrun (neither = all). A body class drives the CSS;
+// the VM matrix run buttons read the same state (vmFilter). Remembered per container.
+function vmFilter() {
+    return { failed: !!document.getElementById("flt-failed")?.checked,
+             unrun: !!document.getElementById("flt-unrun")?.checked };
+}
+function vmCellShown(x) {
+    const f = vmFilter();
+    if (!f.failed && !f.unrun) return true;
+    const st = (x.latest || {}).status;
+    return (f.failed && (st === "FAIL" || st === "WARN")) || (f.unrun && !st);
+}
+function initFailedOnly() {
+    const tf = document.getElementById("flt-failed"), tu = document.getElementById("flt-unrun");
+    if (!tf || !tu) return;
+    const key = VIEW_KEY + ":flt";
+    const apply = persist => {
+        const f = tf.checked, u = tu.checked;
+        document.body.classList.remove("flt-f", "flt-u", "flt-fu");
+        if (f || u) document.body.classList.add("flt-" + (f ? "f" : "") + (u ? "u" : ""));
+        if (typeof VM_DATA !== "undefined" && VM_DATA) renderVmRegistry(VM_DATA);
+        if (!persist) return;
+        try { localStorage.setItem(key, JSON.stringify([f, u])); } catch (e) { /* private mode */ }
+    };
+    if (!VIEW_FORCED) {
+        try { const v = JSON.parse(localStorage.getItem(key) || "null"); if (v) { tf.checked = !!v[0]; tu.checked = !!v[1]; } }
+        catch (e) { /* private mode */ }
+    }
+    tf.addEventListener("change", () => apply(!VIEW_FORCED));
+    tu.addEventListener("change", () => apply(!VIEW_FORCED));
+    apply(false);
+}
+
 let isPolling = false;
 
 async function runTest(internalName, slot) {
-    const text = document.getElementById("progress-text");
+    const text = document.getElementById("batch-status") || {};
     text.textContent = `Progress: Starting ${internalName}${slot ? " on build " + slot : ""}...`;
 
     try {
-        const payload = { test: internalName };
+        const payload = { test: internalName, host: "any" };
         if (slot) payload.build = slot;
         const r = await fetch(`/api/v1/runs`, {
             method: "POST",
@@ -1129,6 +1434,16 @@ async function runTest(internalName, slot) {
             let msg = "Failed to start test";
             try { const b = await r.json(); if (b.error) msg = b.error.message; } catch (e) {}
             text.textContent = `Error: ${msg}`;
+            return;
+        }
+        const started = (await r.json()).data || {};
+        if (started.dispatched) {
+            // Queued through the queue manager onto started.host (maybe this
+            // one): follow the queued batch rather than this host's progress.
+            text.textContent = `Progress: ${internalName} queued on ${started.host}`
+                + (started.manager ? "" : " (waiting for a queue manager)");
+            window.dispatchEvent(new Event("cluster:dispatched"));
+            followQueued(started);
             return;
         }
 
@@ -1142,21 +1457,21 @@ async function runTest(internalName, slot) {
     }
 }
 
+// Every batch-starting button: disabled while a batch runs.
+const BATCH_BTN_IDS = ["batch-run-all-btn", "batch-run-failed-btn", "batch-run-tools-btn",
+                       "batch-run-ab-btn", "batch-run-build-ab-btn"];
+const batchButtons = () => BATCH_BTN_IDS.map(id => document.getElementById(id));
+
 async function runBatch(mode, extra) {
-    const btnAll     = document.getElementById("batch-run-all-btn");
-    const btnFailed  = document.getElementById("batch-run-failed-btn");
-    const btnTools   = document.getElementById("batch-run-tools-btn");
     const statusEl   = document.getElementById("batch-status");
-    const btnAB      = document.getElementById("batch-run-ab-btn");
-    const btnBuildAB = document.getElementById("batch-run-build-ab-btn");
-    const allBtns    = [btnAll, btnFailed, btnTools, btnAB, btnBuildAB];
+    const allBtns    = batchButtons();
     allBtns.forEach(b => { if (b) b.disabled = true; });
     const target = statusEl
         || document.getElementById(mode === "build_ab" ? "build-ab-status" : "ab-status");
     if (target)    target.textContent = "Starting batch...";
 
     try {
-        const r = await fetch(`/api/v1/containers/${encodeURIComponent("{{ slug }}")}/batch-runs`, {
+        const r = await fetch(`${BUILDS_API}/batch-runs`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ mode, ...(extra || {}) })
@@ -1170,6 +1485,14 @@ async function runBatch(mode, extra) {
             allBtns.forEach(b => { if (b) b.disabled = false; });
             return;
         }
+        const started = body.data || {};
+        if (started.dispatched) {
+            if (target) target.textContent = `Batch (${mode}) queued on ${started.host}`
+                + (started.manager ? "" : " (waiting for a queue manager)");
+            window.dispatchEvent(new Event("cluster:dispatched"));
+            followQueued(started, target, allBtns);
+            return;
+        }
         if (!isPolling) {
             isPolling = true;
             poll();
@@ -1181,6 +1504,71 @@ async function runBatch(mode, extra) {
     }
 }
 
+// A run or batch queued through the queue manager (every Run / Run All is):
+// poll GET /api/v1/batches/<id> until it's finished, then reload like a
+// local run does. While an item runs on THIS host the line shows its live
+// step progress; Stop cancels the queued batch (and stops its running item,
+// wherever that is).
+let queuedBatch = null;
+
+async function followQueued(started, batchLine, buttons) {
+    queuedBatch = { id: started.batch_id, container: started.container, me: started.me };
+    const text    = document.getElementById("batch-status");
+    const stopBtn = document.getElementById("stop-btn");
+    let b = null;
+    try {
+        const r = await fetch(`/api/v1/batches/${encodeURIComponent(started.batch_id)}`);
+        if (r.ok) b = (await r.json()).data;
+    } catch (e) { /* retry next tick */ }
+    if (!b) { setTimeout(() => followQueued(started, batchLine, buttons), 3000); return; }
+
+    const finished = b.state === "done" || (b.total && b.done === b.total);
+    const running  = b.items.find(i => i.state === "running" || i.state === "assigned");
+    const where    = running ? running.host : (b.hosts || []).join(", ");
+    let line, remoteLink = null;
+    if (finished) {
+        line = `Complete on ${where} — ${b.passed}/${b.total} passed - Updating...`;
+    } else if (b.state === "waiting") {
+        line = `queued on ${where}, waiting for a queue manager` + (b.manager ? ` (${b.manager})` : " -- none up");
+    } else if (running && running.state === "running" && running.host === queuedBatch.me) {
+        let cur = {};
+        try { cur = (await (await fetch("/api/v1/runs/current")).json()).data || {}; } catch (e) {}
+        line = `${cur.step || "starting"} - ${cur.testid || running.label || running.test_id}`
+            + (cur.testtype ? ` (${cur.testtype})` : "");
+    } else if (running) {
+        line = `${running.label || running.test_id} ${running.state} on ${running.host}`;
+        const url = (b.host_urls || {})[running.host];
+        remoteLink = url ? `${url}/test/${encodeURIComponent(started.container)}` : null;
+    } else {
+        line = `queued on ${where}, waiting for it to be free`;
+    }
+    if (b.total > 1 || b.kind === "batch") {
+        const head = `Batch (${b.mode || b.kind}): ${b.done}/${b.total} — ${finished ? "done" : b.state}`;
+        if (batchLine) {
+            batchLine.innerHTML = `${esc(head)} · <a href="${b.report_url}" target="_blank">batch report</a>`;
+        }
+    }
+    if (text) {
+        // Its live view and suspend/step controls are on the host it runs on.
+        text.innerHTML = `Progress: ${esc(line)}` + (remoteLink
+            ? ` -- <a href="${esc(remoteLink)}" target="_blank">control it on that host's page</a>`
+            : running && running.host !== queuedBatch.me && running.state === "running"
+              ? " -- control it from that host's page (no URL known for it: set one on the Instances page)" : "");
+    }
+    if (stopBtn) {
+        stopBtn.style.display = finished ? "none" : "inline-block";
+        if (!finished && stopBtn.textContent !== "Stopping...") { stopBtn.disabled = false; stopBtn.textContent = b.state === "running" && running ? "Stop" : "Cancel"; }
+    }
+    if (finished || b.cancelled && !running) {
+        queuedBatch = null;
+        (buttons || []).forEach(x => { if (x) x.disabled = false; });
+        // the queue manager merges the result into the DB a tick after
+        setTimeout(() => location.reload(), 4000);
+        return;
+    }
+    setTimeout(() => followQueued(started, batchLine, buttons), 2000);
+}
+
 async function stopCurrentRun() {
     const stopBtn = document.getElementById("stop-btn");
     if (stopBtn) {
@@ -1188,6 +1576,14 @@ async function stopCurrentRun() {
         stopBtn.textContent = "Stopping...";
     }
     try {
+        if (queuedBatch) {
+            // Drop what hasn't started and stop the running item on its host.
+            await fetch(`/api/v1/containers/${encodeURIComponent(queuedBatch.container)}/dist-runs/`
+                        + `${encodeURIComponent(queuedBatch.id)}/cancel`, {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ stop_running: true }) });
+            return;
+        }
         await fetch("/api/v1/runs/current/stop", { method: "POST" });
     } catch (err) {
         console.error(err);
@@ -1195,14 +1591,8 @@ async function stopCurrentRun() {
 }
 
 async function poll() {
-    const text      = document.getElementById("progress-text");
     const stopBtn   = document.getElementById("stop-btn");
     const statusEl  = document.getElementById("batch-status");
-    const btnAll     = document.getElementById("batch-run-all-btn");
-    const btnFailed  = document.getElementById("batch-run-failed-btn");
-    const btnTools   = document.getElementById("batch-run-tools-btn");
-    const btnAB      = document.getElementById("batch-run-ab-btn");
-    const btnBuildAB = document.getElementById("batch-run-build-ab-btn");
 
     try {
         const res   = await fetch("/api/v1/runs/current");
@@ -1234,26 +1624,17 @@ async function poll() {
         if (!busy) {
             if (batch) {
                 // Batch is no longer running -- free the buttons back up.
-                if (btnAB)      btnAB.disabled = false;
-                if (btnBuildAB) btnBuildAB.disabled = false;
-                if (btnAll)     btnAll.disabled = false;
-                if (btnFailed)  btnFailed.disabled = false;
-                if (btnTools)   btnTools.disabled = false;
+                batchButtons().forEach(b => { if (b) b.disabled = false; });
             }
             if (isPolling) {
-                text.textContent = "Progress: Complete - Updating...";
                 isPolling = false;
                 setTimeout(() => location.reload(), 1500);
-            } else {
-                //text.textContent = "Progress: Idle";
             }
             return;
         }
 
+        // live step progress is the floating widget's job, not this page's
         isPolling = true;
-        text.textContent = (batchRunning && (data.step === "Idle" || data.step === "Done"))
-            ? "Progress: batch — preparing next item..."
-            : `Progress: ${data.step} - ${data.testid} (${data.testtype})`;
         setTimeout(poll, 2000);
     } catch (e) {
         console.error("Polling error:", e);
@@ -1262,63 +1643,103 @@ async function poll() {
 }
 
 // ── Build tracker & A/B ────────────────────────────────────────────────────
-const CONTAINER_ID = {{ slug | tojson }};
-const BUILDS_API   = `/api/v1/containers/${encodeURIComponent(CONTAINER_ID)}`;
-const GROUPBY_KEY  = "reportsgroupby:" + CONTAINER_ID;
+const BUILD_SLOTS = {{ build_slots | tojson }};
+// Slots a VM matrix run can target (POST /runs "build"): the pins this container has a build selected for.
+const RUN_SLOTS = {{ (run_slots or build_slots) | tojson }};
 
-function setMsg(id, text, isError) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = text || "";
-    el.classList.toggle("error", !!isError);
-}
-
-async function apiJSON(url, method, payload) {
-    const r = await fetch(url, {
-        method, headers: { "Content-Type": "application/json" },
-        body: payload === undefined ? undefined : JSON.stringify(payload),
+// Builds table: "latest per type" vs "all". Type = output key + platform; the
+// newest (highest id) row of each type stays. Remembered per container.
+(function () {
+    const link = document.getElementById("bt-latest-toggle");
+    const rows = Array.from(document.querySelectorAll("#build-tracker tr[data-build-id]"));
+    if (!link) return;
+    const KEY = "buildlatest:" + CONTAINER_ID;
+    const newest = {};
+    rows.forEach(r => {
+        const t = r.dataset.buildType, id = +r.dataset.buildId;
+        if (!(t in newest) || id > newest[t]) newest[t] = id;
     });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.error ? body.error.message : `HTTP ${r.status}`);
-    return body.data;
-}
+    function apply(latest) {
+        let shown = 0;
+        rows.forEach(r => {
+            const hide = latest && +r.dataset.buildId !== newest[r.dataset.buildType];
+            r.style.display = hide ? "none" : "";
+            if (!hide) shown++;
+        });
+        link.textContent = latest
+            ? `showing: latest per type (${shown} of ${rows.length}) — show all`
+            : "showing: all builds — show latest per type";
+        link.dataset.latest = latest ? "1" : "0";
+    }
+    link.addEventListener("click", e => {
+        e.preventDefault();
+        const latest = link.dataset.latest !== "1";
+        try { localStorage.setItem(KEY, latest ? "1" : "0"); } catch (err) {}
+        apply(latest);
+    });
+    let stored = false;
+    try { stored = localStorage.getItem(KEY) === "1"; } catch (err) {}
+    apply(stored);
+})();
+const GROUPBY_KEY  = "reportsgroupby:" + CONTAINER_ID;
+const PAIRS_KEY    = "reportspairs:" + CONTAINER_ID;
 
 function refreshSlotButtons() {
-    ["A", "B"].forEach(slot => {
-        // What the slot resolves to on THIS host (pin, else newest build of
-        // this platform in the slot's list) -- not the pin picker's value.
-        const holder = document.getElementById(`ab-slot-${slot}`);
-        const resolved = holder ? holder.dataset.resolved : "";
-        // build tools create the slot's build from its Build Inputs rather
-        // than consume one, so an empty slot must not gate "Build A/B".
-        document.querySelectorAll(`.run-btn[data-slot="${slot}"]:not(.build-tool-btn)`).forEach(btn => {
-            btn.disabled = !resolved;
-            btn.title = resolved ? `run against build #${resolved}`
-                                 : `no build for this platform in slot ${slot} -- build one or pin one first`;
+    // Each Run A/B button needs its slot resolved in every lane (emulator)
+    // its variant runs -- data-lanes, from buildhelper.consumed_keys. What a
+    // lane's slot resolves to on THIS host (pin, else newest of this
+    // platform) is on its ab-slot-<lane>-<slot> holder.
+    // build tools create the slot's build from its Build Inputs rather
+    // than consume one, so an empty slot must not gate "Build A/B".
+    document.querySelectorAll(".run-btn[data-slot]:not(.build-tool-btn)").forEach(btn => {
+        const slot = btn.dataset.slot;
+        const lanes = (btn.dataset.lanes || "").split(",").filter(Boolean);
+        if (!lanes.length) {
+            btn.disabled = true;
+            btn.title = "this variant runs none of the container's tracked builds";
+            return;
+        }
+        const missing = [], ids = [];
+        lanes.forEach(lane => {
+            const holder = document.getElementById(`ab-slot-${lane}-${slot}`);
+            const resolved = holder ? holder.dataset.resolved : "";
+            if (resolved) ids.push(`${lane} #${resolved}`); else missing.push(lane);
         });
+        btn.disabled = missing.length > 0;
+        btn.title = missing.length
+            ? `no ${missing.join(", ")} build for this platform in slot ${slot} -- build one or pin one first`
+            : `run against ${ids.join(", ")}`;
     });
 }
 
 // Pin/unpin change what a slot resolves to, which moves pills and the
 // Run buttons' target -- simplest to re-render.
-async function setAB(slot, buildId) {
+async function setAB(lane, slot, buildId) {
     try {
-        await apiJSON(`${BUILDS_API}/ab`, "PUT", { [slot]: buildId ? Number(buildId) : null });
-        setMsg("ab-status", buildId ? `slot ${slot} pinned to #${buildId}` : `slot ${slot} → newest`);
+        await apiJSON(`${BUILDS_API}/ab`, "PUT",
+                      { [slot]: buildId || null, output_key: lane,
+                        platform: document.getElementById("ab-platform").value });
+        setMsg("ab-status", buildId ? `${lane} slot ${slot} pinned to #${buildId}` : `${lane} slot ${slot} → newest`);
         setTimeout(() => location.reload(), 400);
     } catch (e) {
         setMsg("ab-status", e.message, true);
     }
 }
 
-function pinAB(slot) {
-    const id = document.getElementById(`ab-select-${slot}`).value;
-    if (!id) { setMsg("ab-status", `pick a build to pin to slot ${slot}`, true); return; }
-    setAB(slot, id);
+function setPinPlatform(pl) {
+    const u = new URL(location.href);
+    u.searchParams.set("plat", pl);
+    location.href = u.toString();
 }
 
-function unpinAB(slot) {
-    setAB(slot, null);
+function pinAB(lane, slot) {
+    const id = document.getElementById(`ab-select-${lane}-${slot}`).value;
+    if (!id) { setMsg("ab-status", `pick a build to pin to ${lane} slot ${slot}`, true); return; }
+    setAB(lane, slot, id);
+}
+
+function unpinAB(lane, slot) {
+    setAB(lane, slot, null);
 }
 
 async function setBuildSlot(id, slot) {
@@ -1360,6 +1781,17 @@ function biAddRow(slot, key, val) {
     rows.appendChild(row);
 }
 
+// A plain (non-git) dir can only be built as-is; remote/ref only mean
+// anything when pulling.
+function biSyncSrc(box) {
+    const kind = box.querySelector(".bi-src-kind");
+    const mode = box.querySelector(".bi-mode");
+    const pullOpt = mode.querySelector('option[value="pull"]');
+    pullOpt.disabled = kind.value === "dir";
+    if (kind.value === "dir" && mode.value === "pull") mode.value = "asis";
+    box.querySelector(".bi-pull-only").classList.toggle("bi-hidden", mode.value !== "pull");
+}
+
 async function biSaveSlot(slot) {
     const rows = document.querySelectorAll(`.bi-rows[data-slot="${slot}"] .bi-row`);
     const overrides = {};
@@ -1367,6 +1799,23 @@ async function biSaveSlot(slot) {
         const k = row.querySelector(".bi-key").value.trim();
         if (k) overrides[k] = row.querySelector(".bi-val").value;
     });
+    const box = document.querySelector(`.bi-src[data-slot="${slot}"]`);
+    if (box) {
+        const pulling = box.querySelector(".bi-mode").value === "pull";
+        const src = {
+            build_src_kind: box.querySelector(".bi-src-kind").value,
+            build_mode:     box.querySelector(".bi-mode").value,
+            build_src_path: box.querySelector(".bi-src-path").value.trim(),
+            build_remote:   pulling ? box.querySelector(".bi-remote").value.trim() : "",
+            build_ref:      pulling ? box.querySelector(".bi-ref").value.trim() : "",
+            build_workdir:  !pulling ? "" : box.querySelector(".bi-workdir").readOnly
+                            ? box.querySelector(".bi-workdir").dataset.stored
+                            : box.querySelector(".bi-workdir").value.trim(),
+        };
+        for (const [k, v] of Object.entries(src)) {
+            if (v) overrides[k] = v; else delete overrides[k];
+        }
+    }
     try {
         await apiJSON(`${BUILDS_API}/build-input`, "PUT", { [slot]: overrides });
         setMsg(`bi-status-${slot}`, "saved");
@@ -1375,14 +1824,19 @@ async function biSaveSlot(slot) {
     }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+function initBuildInputs() {
     document.querySelectorAll(".bi-remove").forEach(btn =>
         btn.addEventListener("click", () => btn.closest(".bi-row").remove()));
     document.querySelectorAll(".bi-add").forEach(a =>
         a.addEventListener("click", (ev) => { ev.preventDefault(); biAddRow(a.dataset.slot); }));
     document.querySelectorAll(".bi-save").forEach(btn =>
         btn.addEventListener("click", () => biSaveSlot(btn.dataset.slot)));
-});
+    document.querySelectorAll(".bi-src").forEach(box => {
+        box.querySelectorAll("select").forEach(sel =>
+            sel.addEventListener("change", () => biSyncSrc(box)));
+        biSyncSrc(box);
+    });
+}
 
 async function saveBuildLabel(id, input) {
     try {
@@ -1395,6 +1849,409 @@ async function saveBuildLabel(id, input) {
     }
 }
 
+// ── VM configs ─────────────────────────────────────────────────────────────
+function vmCell(c, isDefault) {
+    const l = c.latest || {};
+    const cls = l.status === "PASS" ? "green" : (l.status === "FAIL" ? "red" : (l.status === "WARN" ? "warn" : ""));
+    const title = `${c.cell}: ${l.status || "never run"}${l.host ? " on " + l.host : ""}${l.start ? " (" + l.start + ")" : ""}`;
+    const inner = `${esc(c.cell || "plain run")}${l.status ? " " + esc(l.status) : ""}`;
+    return l.path
+        ? `<a class="vm-cell ${cls}${isDefault ? " vm-default" : ""}" href="/reports/${esc(l.path)}" title="${esc(title)}">${inner}</a>`
+        : `<span class="vm-cell${l.status ? "" : " unrun"}${isDefault ? " vm-default" : ""}" title="${esc(title)}">${inner}</span>`;
+}
+
+let VM_DATA = null;
+async function loadVmRegistry() {
+    const body = document.getElementById("vm-registry-body");
+    if (!body) return;
+    try { VM_DATA = await apiJSON(`${BUILDS_API}/vmconfigs`, "GET"); }
+    catch (e) { body.textContent = `VM configs: ${e.message}`; return; }
+    renderVmRegistry(VM_DATA);
+    renderDemoPlaylists(VM_DATA);
+}
+
+// ── Demo playlists ─────────────────────────────────────────────────────────
+function renderDemoPlaylists(d) {
+    const box = document.getElementById("demo-playlists");
+    const body = document.getElementById("demo-playlists-body");
+    if (!box || !body) return;
+    const lists = (d.demo_playlists || []).map((p, i) => ({ ...p, idx: i })).filter(p => p.shown);
+    if (!lists.length) {
+        body.innerHTML = `<p class="test-plan-note">${(d.demo_playlists || []).length ? "No playlist is ticked \"Show in Play demo\"." : "No demo playlists yet."}
+                          Click <b>Edit playlists</b>, then <b>New playlist</b>, pick testlists from its dropdown and <b>Add testlist</b>, and Save.</p>`;
+        return;
+    }
+    const hostOpts = `<option value="manager">manager (watched desktop)</option><option value="any">any host</option>`
+        + (d.hosts || []).map(h => `<option value="${esc(h)}">${esc(h)}</option>`).join("");
+    let html = "";
+    for (const p of lists) {
+        const runnable = p.tests.filter(t => !t.error).length;
+        html += `<div class="test-plan-head demo-head" style="margin-top:10px;" data-playlist="${p.idx}"><span class="view-switch-label">${esc(p.name)}</span>
+                 <span class="test-plan-note">${p.tests.length} testlist(s)</span>
+                 <select class="demo-host" title="host the playlist runs on">${hostOpts}</select>
+                 <span class="demo-btns">${slotBtns(s => `<button type="button" onclick="playDemo(${p.idx}, this${s ? `, '${s}'` : ", ''"})" ${runnable ? "" : "disabled"}
+                    title="queue every row in order${s ? ` on the ${s} build` : ""}">&#9654; Play${s ? " " + s : ""}</button>`)}</span></div>`;
+        html += `<table class="container-table build-table demo-table"><thead><tr><th style="width:2.5em">#</th><th style="width:40%">Testlist</th>
+                 <th>Newest</th><th style="width:9em"></th></tr></thead><tbody>`;
+        p.tests.forEach((t, n) => {
+            html += t.error
+                ? `<tr><td>${n + 1}</td><td><code>${esc(t.test)}</code></td><td class="red">${esc(t.error)}</td><td></td></tr>`
+                : `<tr><td>${n + 1}</td><td><code>${esc(t.test)}</code>${t.function ? `<br><span class="test-plan-note">${esc(t.function)}</span>` : ""}</td>
+                   <td><div class="vm-strip">${vmCell({ cell: t.cell, latest: t.latest }, false)}</div></td>
+                   <td><div class="demo-btns">${slotBtns(s => `<button type="button" onclick="playDemo(${p.idx}, this, '${s}', ${n})"
+                       title="this row only${s ? ` on the ${s} build` : ""}">Run${s ? " " + s : ""}</button>`)}</div></td></tr>`;
+        });
+        html += `</tbody></table>`;
+    }
+    body.innerHTML = html;
+}
+
+// Queue a playlist's rows (or just row `only`) in order on the host its dropdown picks.
+async function playDemo(idx, btn, slot, only) {
+    const p = (VM_DATA.demo_playlists || [])[idx];
+    const head = document.querySelector(`#demo-playlists-body [data-playlist="${idx}"]`);
+    const host = head && head.querySelector(".demo-host").value;
+    const text = document.getElementById("batch-status");
+    const rows = p.tests.filter((t, n) => !t.error && (only === undefined || n === only));
+    if (btn) btn.disabled = true;
+    let n = 0, refused = [];
+    for (const t of rows) {
+        try {
+            await apiJSON(`/api/v1/runs`, "POST", { test: t.test, ...(t.cell ? { cells: [t.cell] } : {}),
+                                                     ...(host ? { host } : {}), ...(slot ? { build: slot } : {}) });
+            n++;
+        } catch (e) { refused.push(`${t.test}: ${e.message}`); }
+    }
+    const what = only === undefined ? `playlist ${p.name}` : (rows[0] || {}).test;
+    if (text) text.textContent = `Queued ${n} run(s) of ${what}${slot ? " on build " + slot : ""} on ${host}`
+        + `${refused.length ? "; refused: " + refused.join(", ") : ""}`;
+    if (btn) btn.disabled = false;
+}
+
+function renderVmRegistry(d) {
+    const body = document.getElementById("vm-registry-body");
+    if (!body) return;
+    const flt = vmFilter(), filtering = flt.failed || flt.unrun;
+    let html = "";
+    if (d.vmconfigs.length) {
+        html += `<table class="container-table build-table" data-sec="vm-configs"><thead><tr><th>vm_id</th><th>Title</th><th>Tags</th>
+                 <th>Meta</th><th>Machine</th><th>Boot steps</th><th>Seed</th><th>Boot check</th><th></th></tr></thead><tbody>`;
+        for (const v of d.vmconfigs) {
+            const m = (v.box_cfg || {}).Machine || {};
+            const meta = Object.entries(v.vm_meta || {}).map(([k, x]) => `${esc(k)}=${esc(x)}`).join(" ");
+            const l = v.latest || {};
+            const st = l.status || "N/A";
+            html += `<tr><td><code>${esc(v.vm_id)}</code></td><td>${esc(v.function || "")}</td>
+                <td>${(v.tags || []).map(t => `<span class="vm-tag">${esc(t)}</span>`).join("")}</td>
+                <td class="vm-meta">${meta}</td>
+                <td class="vm-meta" title="${esc(JSON.stringify(m))}">${esc(m.machine || "")} ${esc(m.cpu_family || "")}</td>
+                <td>${v.boot_steps}</td>
+                <td class="vm-meta" title="${esc(v.vm_seed || "")}">${v.seed_files.length ? esc(v.seed_files.join(", ")) : "fresh CMOS"}</td>
+                <td class="cell-status ${st === "PASS" ? "green" : st === "FAIL" ? "red" : st === "N/A" ? "gray unrun" : "gray"}">${l.path ? `<a href="/reports/${esc(l.path)}">${esc(st)}</a>` : esc(st)}</td>
+                <td>${v.test ? `<button type="button" onclick="runTest('${esc(v.test)}')">Run</button>
+                     <button type="button" onclick="location.href='/testbuilder/${esc(v.test)}'">Edit</button>` : ""}</td></tr>`;
+        }
+        html += `</tbody></table>`;
+    } else {
+        html += `<p class="test-plan-note">No VM configs yet. Create one below, or set <code>vm_config: True</code> on a testlist.</p>`;
+    }
+    if (d.consumers.length) {
+        const archOpts = `<option value="">All system types</option>`
+            + (d.archs || []).map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+        // One table per named run group (PARENT run_groups), in declared order;
+        // consumers in no group (or a container with none) go in a plain table.
+        const groups = (d.run_groups || []).map(g => ({ ...g, rows: d.consumers.filter(c => c.run_group === g.name) }));
+        const loose = d.consumers.filter(c => !groups.some(g => g.name === c.run_group));
+        if (loose.length || !groups.length) groups.push({ name: "", label: "", rows: loose, batch: true });
+        for (const g of groups.filter(g => g.rows.length)) {
+            if (g.label) {
+                html += `<div class="test-plan-head" style="margin-top:10px;"><button type="button" class="sec-toggle" data-sec-toggle="rg:${esc(g.name)}" onclick="toggleSection('rg:${esc(g.name)}')" title="show / hide this table (remembered in the container settings)">▼</button><span class="view-switch-label">${esc(g.label)}</span>
+                         <span class="test-plan-note">${esc(g.description || "")}${g.watched ? " · runs on the manager's desktop" : ""}${g.batch ? "" : " · not in batch runs"}</span>
+                         ${g.batch && !g.watched ? slotBtns(s => `<button type="button" onclick="runVmGroup('${esc(g.name)}', this${s ? `, '${s}'` : ""})" title="queue every${filtering ? " shown" : ""} cell of every test in this group${s ? ` on the ${s} build` : ""}">Run group${s ? " " + s : ""}</button>`) : ""}</div>`;
+            }
+            else {
+                html += `<div class="test-plan-head" style="margin-top:10px;"><button type="button" class="sec-toggle" data-sec-toggle="rg:" onclick="toggleSection('rg:')" title="show / hide this table (remembered in the container settings)">▼</button><span class="view-switch-label">Tests (vm_matrix)</span></div>`;
+            }
+            html += `<table class="container-table build-table" data-run-group="${esc(g.name)}" data-sec="rg:${esc(g.name)}"><thead><tr><th style="width:24%">Test (vm_matrix)</th>
+                     <th>One run per VM config</th><th style="width:18%"></th></tr></thead><tbody>`;
+            for (const c of g.rows) {
+                const req = Object.entries(c.guest_hw_req || {}).map(([k, v]) =>
+                    `<span class="vm-tag" title="guest_hw_req">${esc(k)}=${esc(Array.isArray(v) ? v.join("|") : v)}</span>`).join("");
+                const ex = (c.excluded || []).length
+                    ? `<div class="test-plan-note" title="${esc(c.excluded.map(x => x.cell + ": " + x.why.join("; ")).join("\n"))}">${c.excluded.length} cell(s) ruled out by guest_hw_req (hover)</div>` : "";
+                const shown = (c.cells || []).filter(vmCellShown);
+                const runAll = c.watched ? "" :
+                    slotBtns(sl => `<button type="button" onclick="runVmMatrix('${esc(c.test)}', this, false, false${sl ? `, '${sl}'` : ""})" ${shown.length ? "" : "disabled"}
+                       title="${filtering ? "only the cells matching the status filter" : "every cell"}${sl ? ` on the ${sl} build` : ""}">${filtering ? `Run ${shown.length} shown` : "Run matrix"}${sl ? " " + sl : ""}</button>`) + "<br>";
+                html += c.error
+                    ? `<tr><td><code>${esc(c.test)}</code></td><td class="red">${esc(c.error)}</td><td></td></tr>`
+                    : `<tr data-test="${esc(c.test)}"><td><code>${esc(c.test)}</code>${c.function ? `<br><span class="test-plan-note">${esc(c.function)}</span>` : ""}${req ? `<br>${req}` : ""}</td>
+                       <td><div class="vm-strip">${c.cells.map(x => vmCell(x, x.cell === c.default)).join("") || "<span class='test-plan-note'>selects no VM config</span>"}</div>${ex}</td>
+                       <td style="white-space:nowrap;">${runAll}<select class="vm-matrix-cell" title="one VM config to run">${shown.map(x => `<option value="${esc(x.cell)}"${x.cell === c.default ? " selected" : ""}>${esc(x.cell)}</option>`).join("")}</select>
+                       ${slotBtns(sl => `<button type="button" onclick="runVmMatrix('${esc(c.test)}', this, true, ${c.watched ? "true" : "false"}${sl ? `, '${sl}'` : ""})" ${shown.length ? "" : "disabled"}
+                               title="${c.watched ? "queued on the manager (the desktop you watch)" : "the cell picked in the dropdown"}${sl ? `; ${sl} build` : ""}">${c.watched ? "Run on manager" : "Run one"}${sl ? " " + sl : ""}</button>`)}
+                       ${c.watched ? "" : `<br><select class="vm-matrix-arch" title="system type (host arch) to run the matrix on">${archOpts}</select>`}</td></tr>`;
+            }
+            html += `</tbody></table>`;
+        }
+    }
+    if (d.errors.length) html += `<p class="red">${d.errors.map(esc).join("<br>")}</p>`;
+    body.classList.remove("test-plan-note");
+    body.innerHTML = html;
+    applySections();
+}
+
+// Collapsed sections (arrow beside a table heading): PARENT["collapsed_sections"],
+// i.e. stored with the container settings, so every browser sees the same state.
+let COLLAPSED_SECTIONS = new Set({{ (collapsed_sections or []) | tojson }});
+function applySections() {
+    document.querySelectorAll("[data-sec]").forEach(el => { el.hidden = COLLAPSED_SECTIONS.has(el.dataset.sec); });
+    document.querySelectorAll("[data-sec-toggle]").forEach(b => {
+        const c = COLLAPSED_SECTIONS.has(b.dataset.secToggle);
+        b.classList.toggle("collapsed", c);
+        b.textContent = "▼";
+    });
+}
+applySections();
+// Saves go one at a time and each sends the state as of when it starts, so rapid clicks
+// can't reach the server out of order (or overlap a write of __testparent__.py).
+let _sectionSave = Promise.resolve();
+function toggleSection(sec) {
+    if (!COLLAPSED_SECTIONS.delete(sec)) COLLAPSED_SECTIONS.add(sec);
+    applySections();
+    _sectionSave = _sectionSave.then(async () => {
+        try {
+            const r = await fetch(`${BUILDS_API}/parent`, { method: "PUT", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ collapsed_sections: [...COLLAPSED_SECTIONS] }) });
+            if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error?.message || r.status);
+        } catch (e) { alert(`Could not save the collapsed state: ${e.message}`); }
+    });
+}
+
+// One table row's "Run group": every cell (or, with a status filter, every shown cell) of every vm_matrix test in a run group.
+async function runVmGroup(group, btn, slot) {
+    const rows = [...document.querySelectorAll(`table[data-run-group="${group}"] tr[data-test]`)];
+    const text = document.getElementById("batch-status");
+    if (btn) btn.disabled = true;
+    let n = 0, refused = [];
+    for (const r of rows) {
+        const cells = vmCellsFor(r.dataset.test);
+        if (Array.isArray(cells) && !cells.length) continue;
+        try {
+            const d = await apiJSON(`/api/v1/runs`, "POST", { test: r.dataset.test, cells, ...(slot ? { build: slot } : {}) });
+            n += (d.queued || [d]).length;
+        }
+        catch (e) { refused.push(`${r.dataset.test}: ${e.message}`); }
+    }
+    if (text) text.textContent = `Queued ${n} run(s) of group ${group}${slot ? " on build " + slot : ""}${refused.length ? "; refused: " + refused.join(", ") : ""}`;
+    if (btn) btn.disabled = false;
+}
+
+// Cell ids a "run all" sends for a vm_matrix test: "all", or just those the status filter shows.
+function vmCellsFor(test) {
+    const f = vmFilter();
+    if (!(f.failed || f.unrun) || !VM_DATA) return "all";
+    const c = VM_DATA.consumers.find(x => x.test === test);
+    return c ? (c.cells || []).filter(vmCellShown).map(x => x.cell) : "all";
+}
+
+// One button per run slot (A/B/C pins) when the container has any, else a single default-build one.
+function slotBtns(make) { return RUN_SLOTS.length ? RUN_SLOTS.map(make).join(" ") : make(""); }
+
+async function runVmMatrix(test, btn, one, watched, slot) {
+    const text = document.getElementById("batch-status");
+    if (btn) btn.disabled = true;
+    try {
+        const arch = btn && btn.parentElement.querySelector(".vm-matrix-arch")?.value;
+        const cell = one && btn.parentElement.querySelector(".vm-matrix-cell")?.value;
+        const d = await apiJSON(`/api/v1/runs`, "POST", { test, cells: one ? [cell] : vmCellsFor(test), ...(arch ? { arch } : {}), ...(watched ? { host: "manager" } : {}), ...(slot ? { build: slot } : {}) });
+        const failed = d.failed.length ? `; refused: ${d.failed.map(f => f.cell + " (" + ((f.error || {}).message || f.status) + ")").join(", ")}` : "";
+        if (text) text.textContent = `Queued ${d.queued.length} run(s) of ${test}${slot ? ' on build ' + slot : ''}${arch ? ' on ' + arch : ''}: ${d.queued.map(q => q.cell).join(", ")}${failed}`;
+    } catch (e) {
+        if (text) text.textContent = `Error: ${e.message}`;
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function createVmConfig() {
+    const st = document.getElementById("vm-new-status");
+    const payload = { vm_id: document.getElementById("vm-new-id").value.trim() };
+    const fn = document.getElementById("vm-new-fn").value.trim();
+    const from = document.getElementById("vm-new-from").value.trim();
+    if (fn) payload.function = fn;
+    if (from) payload.from_vm_dir = from;
+    st.textContent = "creating…";
+    try {
+        const d = await apiJSON(`${BUILDS_API}/vmconfigs`, "POST", payload);
+        st.textContent = `created ${d.file}`;
+        if (d.testbuilder) location.href = d.testbuilder;
+        else location.reload();
+    } catch (e) {
+        st.textContent = `Error: ${e.message}`;
+    }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+    loadVmRegistry();
+    const dl = document.getElementById("vm-new-dirs");
+    if (dl) {
+        fetch(`${BUILDS_API}/vmdirs`)
+            .then(r => r.ok ? r.json() : null)
+            .then(j => { if (j) dl.innerHTML = j.data.dirs.map(x => `<option value="${esc(x)}">`).join(""); })
+            .catch(() => {});
+    }
+});
+
+
+// ── Group tests ────────────────────────────────────────────────────────────
+const GROUP_ACTIVE = new Set(["queued", "setup", "go"]);
+let GROUP_DATA = null;
+const _groupTimers = {};
+
+function groupCell(g) {
+    if (!g) return `<span class="vm-cell unrun">never run</span>`;
+    const cls = g.outcome === "pass" ? "green" : (g.outcome === "fail" ? "red" : "");
+    const mem = Object.entries(g.members || {}).map(([m, v]) => `${esc(m)}@${esc(v.host)}: ${esc(v.status || v.state)}`).join(" · ");
+    const abort = g.abort ? `<div class="test-plan-note" style="color:#b00">${esc(g.abort)}</div>` : "";
+    return `<a class="vm-cell ${cls}" href="/api/v1/groups/${encodeURIComponent(g.id)}/results" target="_blank" title="${esc(g.id)}">${esc(g.phase)}${g.outcome ? " " + esc(g.outcome) : ""}</a>
+        <span class="test-plan-note">${mem}</span>${abort}`;
+}
+
+function groupHostsFor(t) {
+    const flag = (t.host_flag || "").toUpperCase();
+    return (GROUP_DATA.hosts || []).filter(h => !flag || (h.flags || []).map(f => f.toUpperCase()).includes(flag));
+}
+
+function renderGroupTests(d) {
+    const box = document.getElementById("group-tests"), body = document.getElementById("group-tests-body");
+    if (!box || !body) return;
+    GROUP_DATA = d;
+    if (!d.group_tests.length) { box.style.display = "none"; return; }
+    box.style.display = "";
+    let html = `<table class="container-table build-table" data-sec="group-tests"><thead><tr><th>Test</th><th>Members</th><th>Hosts (none ticked = automatic)</th><th>Latest group</th><th style="width:12%"></th></tr></thead><tbody>`;
+    for (const t of d.group_tests) {
+        if (t.error) { html += `<tr><td>${esc(t.test)}</td><td colspan="4" class="test-plan-note">${esc(t.error)}</td></tr>`; continue; }
+        const hs = groupHostsFor(t);
+        const picks = hs.map(h => `<label class="test-plan-note" style="margin-right:8px;"><input type="checkbox" class="grp-host" value="${esc(h.host)}"> ${esc(h.host)}</label>`).join("")
+            || `<span class="test-plan-note">no live ${esc(t.host_flag || "")} host</span>`;
+        const need = t.members.length;
+        const extra = [t.mode ? `mode ${esc(t.mode)}` : "", t.session_s ? `${esc(t.session_s)} s session` : ""].filter(Boolean).join(", ");
+        html += `<tr data-grp-test="${esc(t.test)}">
+            <td><b>${esc(t.function || t.test)}</b><div class="test-plan-note">${esc(t.test)}${extra ? " · " + extra : ""}</div><div class="test-plan-note">${esc(t.description || "")}</div></td>
+            <td>${t.members.map(esc).join(", ")}<div class="test-plan-note">${need} distinct ${esc(t.host_flag || "")} hosts (${hs.length} live)</div></td>
+            <td>${picks}</td>
+            <td class="grp-latest">${groupCell(t.latest)}</td>
+            <td style="white-space:nowrap;"><button type="button" class="grp-start" onclick="startGroup(this)" ${hs.length < need ? "disabled title='not enough live hosts'" : ""}>Start group</button>
+                <button type="button" class="grp-cancel" onclick="cancelGroup(this)" style="display:none">Cancel</button></td></tr>`;
+    }
+    body.innerHTML = html + "</tbody></table>";
+    for (const t of d.group_tests) {
+        if (t.latest && GROUP_ACTIVE.has(t.latest.phase)) watchGroup(t.test, t.latest.id);
+    }
+}
+
+async function loadGroupTests() {
+    const body = document.getElementById("group-tests-body");
+    if (!body) return;
+    try { renderGroupTests(await apiJSON(`${BUILDS_API}/group-tests`, "GET")); }
+    catch (e) { body.textContent = `Group tests: ${e.message}`; document.getElementById("group-tests").style.display = ""; }
+}
+
+function groupRow(test) { return document.querySelector(`tr[data-grp-test="${CSS.escape(test)}"]`); }
+
+function watchGroup(test, gid) {
+    const row = groupRow(test);
+    if (!row) return;
+    row.dataset.gid = gid;
+    row.querySelector(".grp-cancel").style.display = "";
+    row.querySelector(".grp-start").disabled = true;
+    clearTimeout(_groupTimers[test]);
+    const tick = async () => {
+        try {
+            const g = await apiJSON(`/api/v1/groups/${encodeURIComponent(gid)}`, "GET");
+            const brief = { id: gid, phase: g.phase, outcome: g.outcome, abort: g.abort && g.abort.reason,
+                            members: Object.fromEntries(g.members.map(m => [m.name, { host: m.host, state: m.state, status: m.status }])) };
+            row.querySelector(".grp-latest").innerHTML = groupCell(brief);
+            if (GROUP_ACTIVE.has(g.phase)) { _groupTimers[test] = setTimeout(tick, 3000); return; }
+            row.querySelector(".grp-cancel").style.display = "none";
+            row.querySelector(".grp-start").disabled = false;
+        } catch (e) { _groupTimers[test] = setTimeout(tick, 6000); }
+    };
+    tick();
+}
+
+async function startGroup(btn) {
+    const row = btn.closest("tr"), test = row.dataset.grpTest;
+    const hosts = [...row.querySelectorAll(".grp-host:checked")].map(c => c.value);
+    btn.disabled = true;
+    try {
+        const d = await apiJSON(`/api/v1/groups`, "POST", { test, ...(hosts.length ? { hosts } : {}) });
+        row.querySelector(".grp-latest").innerHTML = `<span class="test-plan-note">queued on ${esc(Object.entries(d.planned_hosts).map(([m, h]) => m + "=" + h).join(", "))}</span>`;
+        watchGroup(test, d.group_id);
+    } catch (e) { alert(`Could not start ${test}: ${e.message}`); btn.disabled = false; }
+}
+
+async function cancelGroup(btn) {
+    const row = btn.closest("tr");
+    if (!row.dataset.gid || !confirm("Cancel this group? Running members are stopped immediately.")) return;
+    try { await apiJSON(`/api/v1/groups/${encodeURIComponent(row.dataset.gid)}/cancel`, "POST", { reason: "cancelled from the container page" }); }
+    catch (e) { alert(`Cancel failed: ${e.message}`); }
+}
+
+document.addEventListener("DOMContentLoaded", loadGroupTests);
+
+async function saveToolLabel(id, input) {
+    try {
+        await apiJSON(`${BUILDS_API}/tools/${id}`, "PATCH", { label: input.value });
+        input.style.borderColor = "#4caf50";
+        setTimeout(() => { input.style.borderColor = ""; }, 800);
+    } catch (e) {
+        input.style.borderColor = "#b00";
+        input.title = e.message;
+    }
+}
+
+async function hideTool(id) {
+    if (!confirm(`Hide tool build #${id}? (its snapshot is kept; the previous build of that token becomes the newest)`)) return;
+    try {
+        await apiJSON(`${BUILDS_API}/tools/${id}`, "PATCH", { hidden: true });
+        location.reload();
+    } catch (e) {
+        alert(e.message);
+    }
+}
+
+document.getElementById("bt-clear-old")?.addEventListener("click", async e => {
+    e.preventDefault();
+    // The table only lists the newest 25 builds: hiding some pulls older ones into view,
+    // so work from the full list, not from the rows on screen.
+    let all;
+    try {
+        all = await apiJSON(`${BUILDS_API}/builds?limit=500`, "GET");
+    } catch (err) { alert(err.message); return; }
+    const mine = all.builds.filter(b => b.container === CONTAINER_ID);
+    const type = b => `${b.output_key}|${b.platform || ""}`;
+    const newest = {};
+    mine.forEach(b => { if (!(type(b) in newest) || b.num > newest[type(b)]) newest[type(b)] = b.num; });
+    // a build selected for an A/B slot stays: hiding it would silently drop the pin
+    const selected = new Set(Object.values(all.ab || {}).flatMap(l => Object.values(l || {})));
+    const old = mine.filter(b => b.num !== newest[type(b)]);
+    const doomed = old.filter(b => !selected.has(b.num));
+    const kept = old.length - doomed.length;
+    if (!doomed.length) { alert("Nothing to clear: only the latest build of each type is registered" + (kept ? ` (${kept} older A/B-selected build(s) kept).` : ".")); return; }
+    if (!confirm(`Hide ${doomed.length} older build(s) from this list, keeping the latest of each type (${Object.keys(newest).length})?` +
+                 (kept ? `\n${kept} older A/B-selected build(s) are kept.` : "") +
+                 "\n\nSnapshots on disk and their reports are kept.")) return;
+    const failed = [];
+    for (const b of doomed) {
+        try { await apiJSON(`${BUILDS_API}/builds/${b.num}`, "PATCH", { hidden: true }); }
+        catch (err) { failed.push(`#${b.num}: ${err.message}`); }
+    }
+    if (failed.length) alert(`${failed.length} build(s) could not be hidden:\n` + failed.join("\n"));
+    location.reload();
+});
+
 async function hideBuild(id) {
     if (!confirm(`Hide build #${id} from the tracker? (its reports and snapshot are kept; it is unselected from A/B)`)) return;
     try {
@@ -1402,6 +2259,38 @@ async function hideBuild(id) {
         location.reload();
     } catch (e) {
         alert(e.message);
+    }
+}
+
+function pickSystemPreset(sel) {
+    const o = sel.selectedOptions[0];
+    if (!o || !o.dataset.command) return;
+    document.getElementById("bt-sys-command").value = o.dataset.command;
+    document.getElementById("bt-sys-key").value = o.dataset.key;
+}
+
+async function addSystemBuild(ev) {
+    ev.preventDefault();
+    const slot = document.getElementById("bt-sys-slot").value;
+    try {
+        const data = await apiJSON(`${BUILDS_API}/builds`, "POST", {
+            system:     true,
+            command:    document.getElementById("bt-sys-command").value.trim(),
+            output_key: document.getElementById("bt-sys-key").value.trim(),
+            label:      document.getElementById("bt-sys-label").value.trim(),
+            platform:   document.getElementById("bt-sys-platform").value,
+            slot:       slot,
+        });
+        let msg = `added #${data.build.num}` + (data.build.store_exists ? "" : " (not installed on this host)");
+        const sysPin = document.getElementById("bt-sys-pin");
+        if (slot && sysPin && sysPin.checked) {
+            await apiJSON(`${BUILDS_API}/ab`, "PUT", { [slot]: data.build.num });
+            msg += `, pinned to ${slot}`;
+        }
+        setMsg("bt-sys-status", msg);
+        setTimeout(() => location.reload(), 600);
+    } catch (e) {
+        setMsg("bt-sys-status", e.message, true);
     }
 }
 
@@ -1417,24 +2306,187 @@ async function addBuild(ev) {
             platform:   document.getElementById("bt-add-platform").value,
             slot:       document.getElementById("bt-add-slot").value,
         });
-        setMsg("bt-add-status", `registered #${data.build.id}`);
+        setMsg("bt-add-status", `registered #${data.build.num}`);
         setTimeout(() => location.reload(), 600);
     } catch (e) {
         setMsg("bt-add-status", e.message, true);
     }
 }
 
-function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g,
-        c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const statusCls = s => s === "PASS" ? "green" : s === "FAIL" ? "red" : s === "WARN" ? "warn" : "gray";
+
+// One row per test: {testname | A report + status | B report + status}, using
+// each slot's most recent run. Runs arrive newest first, so first seen wins.
+async function renderPairs() {
+    const box = document.getElementById("pairs-reports");
+    setMsg("groupby-note", "Loading...");
+    let data;
+    try {
+        data = await apiJSON(`${BUILDS_API}/build-runs`, "GET");
+    } catch (e) {
+        setMsg("groupby-note", e.message, true);
+        return;
+    }
+    const tests = new Map();
+    (data.runs || []).forEach(r => {
+        const slot = (r.slot || "").toUpperCase();
+        if (!BUILD_SLOTS.includes(slot)) return;
+        let t = tests.get(r.test_id);
+        if (!t) tests.set(r.test_id, t = Object.assign({ name: r.variant || r.test_id },
+                                                         ...BUILD_SLOTS.map(x => ({ [x]: null }))));
+        if (!t[slot]) t[slot] = r;
+    });
+    const cell = r => {
+        if (!r) return `<td class="gray" colspan="2" style="text-align:left;">no run</td>`;
+        const when = (r.report_path || "").split("/").slice(-2, -1)[0] || "";
+        return `<td><a href="/reports/${esc(r.report_path)}" target="_blank">${esc((r.report_path || "").split("/").pop())}</a>
+                    <div class="plan-id">${esc(when)}${r.duration == null ? "" : " · " + esc(r.duration)}</div></td>
+                <td class="${statusCls(r.status)}">${esc(r.status)}</td>`;
+    };
+    let html = `<table class="container-table reports-table"><colgroup>
+        <col style="width:24%">${BUILD_SLOTS.map(() => `<col style="width:30%"><col style="width:8%">`).join("")}</colgroup>
+        <thead><tr><th>Test</th>${BUILD_SLOTS.map(x => `<th>${x} report</th><th>${x} status</th>`).join("")}</tr></thead><tbody>`;
+    if (!tests.size) {
+        html += `<tr><td colspan="${1 + 2 * BUILD_SLOTS.length}" class="gray" style="text-align:left;">No A/B runs recorded yet.</td></tr>`;
+    }
+    tests.forEach(t => {
+        html += `<tr><td class="cell-variant" title="${esc(t.name)}">${esc(t.name)}</td>${BUILD_SLOTS.map(x => cell(t[x])).join("")}</tr>`;
+    });
+    box.innerHTML = html + `</tbody></table>`;
+    setMsg("groupby-note", `${tests.size} test(s), latest A/B run each`);
 }
 
-const statusCls = s => s === "PASS" ? "green" : s === "FAIL" ? "red" : s === "WARN" ? "warn" : "gray";
+// vm_matrix tests: the newest report per VM config (vm_type) per system type
+// (host_arch), as a nested grid of P/F letters. Main key "test": a head row
+// per test with its vm_types under it; "vm": a head row per vm_type with the
+// tests that run on it. A head row rolls its sub-rows up (any F -> F).
+const VMGRID_KEY    = "reportsvmgrid:" + CONTAINER_ID;
+const VMGRID_BY_KEY = "reportsvmgridby:" + CONTAINER_ID;
+const VMGRID_SLOTS_KEY = "reportsvmgridslots:" + CONTAINER_ID;
+const STATUS_RANK   = { FAIL: 4, ERROR: 4, WARN: 3, SKIP: 2, PASS: 1 };
+const statusLetter  = s => s === "ERROR" ? "E" : (s || "").charAt(0) || "";
+
+async function renderVmGrid() {
+    const box = document.getElementById("vmgrid-reports");
+    const by  = document.getElementById("vmgrid-key").value;
+    setMsg("groupby-note", "Loading...");
+    let data;
+    try {
+        data = await apiJSON(`${BUILDS_API}/vm-grid`, "GET");
+    } catch (e) {
+        setMsg("groupby-note", e.message, true);
+        return;
+    }
+    const systems = data.systems || [];
+    const tests   = (data.tests || []).filter(t => !t.error);
+    // Build-pin checkboxes (dynamic: one per slot of this container).
+    const allSlots = data.slots || [];
+    const slotBox = document.getElementById("vmgrid-slots");
+    let chosen = [];
+    try { chosen = JSON.parse(localStorage.getItem(VMGRID_SLOTS_KEY) || "[]"); } catch (e) {}
+    chosen = allSlots.filter(x => chosen.includes(x));
+    slotBox.innerHTML = allSlots.length ? "Build: " + allSlots.map(x =>
+        `<label style="margin-right:8px;"><input type="checkbox" class="vmgrid-slot" value="${esc(x)}"${chosen.includes(x) ? " checked" : ""}> ${esc(x)}</label>`).join("") : "";
+    slotBox.querySelectorAll(".vmgrid-slot").forEach(cb => cb.addEventListener("change", () => {
+        const now = [...slotBox.querySelectorAll(".vmgrid-slot:checked")].map(c => c.value);
+        try { localStorage.setItem(VMGRID_SLOTS_KEY, JSON.stringify(now)); } catch (e) {}
+        renderVmGrid();
+    }));
+    // Columns: one per system, or system × chosen slot.
+    const cols = chosen.length ? systems.flatMap(sys => chosen.map(slot => ({ sys, slot })))
+                               : systems.map(sys => ({ sys, slot: null }));
+    const runCell = run => {
+        if (!run) return `<td class="vg-cell gray">·</td>`;
+        const when = run.start ? new Date(run.start * 1000).toLocaleString() : "";
+        const tip  = [run.status, run.host, when].filter(Boolean).join(" · ");
+        return `<td class="vg-cell ${statusCls(run.status)}"><a href="/reports/${esc(run.path)}" target="_blank"
+                    title="${esc(tip)} · open report">${esc(statusLetter(run.status))}</a></td>`;
+    };
+    // Worst status over a group's runs on one system, unlinked.
+    const rollCell = runs => {
+        const worst = runs.filter(Boolean).sort((a, b) =>
+            (STATUS_RANK[b.status] || 0) - (STATUS_RANK[a.status] || 0))[0];
+        if (!worst) return `<td class="vg-cell gray"></td>`;
+        const n = runs.filter(r => r && r.status === worst.status).length;
+        return `<td class="vg-cell ${statusCls(worst.status)}" title="${n} of ${runs.filter(Boolean).length} ${esc(worst.status)}">${esc(statusLetter(worst.status))}</td>`;
+    };
+    const cellRun = (t, vm, c) => c.slot ? (((t.slot_cells || {})[c.slot] || {})[vm] || {})[c.sys]
+                                          : (t.cells[vm] || {})[c.sys];
+    // groups: [{head, subs: [{label, get(col) -> run}]}]
+    let groups;
+    if (by === "vm") {
+        groups = (data.vm_types || []).map(vm => ({
+            head: `<code>${esc(vm)}</code>`,
+            subs: tests.filter(t => vm in t.cells).map(t => ({
+                label: esc(t.label) + (t.default === vm ? `<span class="vg-default">default</span>` : ""),
+                title: t.label, get: c => cellRun(t, vm, c) })),
+        })).filter(g => g.subs.length);
+    } else {
+        groups = tests.map(t => ({
+            head: esc(t.label), title: t.label,
+            subs: Object.keys(t.cells).sort().map(vm => ({
+                label: `<code>${esc(vm)}</code>` + (t.default === vm ? `<span class="vg-default">default</span>` : ""),
+                title: vm, get: c => cellRun(t, vm, c) })),
+        }));
+    }
+    const ncols = 1 + cols.length;
+    const first = by === "vm" ? "vm_type / test" : "test / vm_type";
+    let html = `<table class="container-table reports-table vmgrid-table"><colgroup><col style="width:34%">` +
+        cols.map(() => `<col>`).join("") + `</colgroup><thead>` +
+        (chosen.length
+            ? `<tr><th rowspan="2">${first}</th>` +
+              systems.map(s => `<th class="vg-sys" colspan="${chosen.length}" title="system type (host arch)">${esc(s)}</th>`).join("") +
+              `</tr><tr>` + cols.map(c => `<th class="vg-sys" title="build pin ${esc(c.slot)}">${esc(c.slot)}</th>`).join("") + `</tr>`
+            : `<tr><th>${first}</th>` +
+              systems.map(s => `<th class="vg-sys" title="system type (host arch)">${esc(s)}</th>`).join("") + `</tr>`) +
+        `</thead><tbody>`;
+    if (!groups.length) {
+        html += `<tr><td colspan="${ncols}" class="gray" style="text-align:left;">No vm_matrix tests in this container.</td></tr>`;
+    } else if (!systems.length) {
+        html += `<tr><td colspan="${ncols}" class="gray" style="text-align:left;">No runs of vm_matrix tests recorded yet.</td></tr>`;
+    }
+    let nRuns = 0;
+    if (systems.length) groups.forEach(g => {
+        html += `<tr class="build-group-head"><td class="cell-variant" title="${esc(g.title || "")}">${g.head}</td>` +
+                cols.map(c => rollCell(g.subs.map(x => x.get(c)))).join("") + `</tr>`;
+        g.subs.forEach(x => {
+            nRuns += cols.filter(c => x.get(c)).length;
+            html += `<tr><td class="cell-variant vg-sub" title="${esc(x.title)}">${x.label}</td>` +
+                    cols.map(c => runCell(x.get(c))).join("") + `</tr>`;
+        });
+    });
+    box.innerHTML = html + `</tbody></table>`;
+    const bad = (data.tests || []).filter(t => t.error);
+    setMsg("groupby-note", `${tests.length} test(s) × ${(data.vm_types || []).length} vm_type(s) × ` +
+           `${systems.length} system(s), ${nRuns} latest report(s)` +
+           (bad.length ? ` — skipped: ${bad.map(t => `${t.label}: ${t.error}`).join("; ")}` : ""), !!bad.length);
+}
 
 async function renderGrouped(groupBy) {
     const grouped   = document.getElementById("grouped-reports");
     const ungrouped = document.getElementById("ungrouped-reports");
+    const pairs     = document.getElementById("pairs-reports");
+    const vmgrid    = document.getElementById("vmgrid-reports");
+    const vt        = document.getElementById("vmgrid-toggle");
+    const pt        = document.getElementById("pairs-toggle");
     try { localStorage.setItem(GROUPBY_KEY, groupBy); } catch (e) {}
+    vmgrid.style.display = "none";
+    const slotBox = document.getElementById("vmgrid-slots");
+    if (slotBox && !(vt && vt.checked)) slotBox.innerHTML = "";
+    if (vt && vt.checked) {
+        grouped.style.display = "none";
+        ungrouped.style.display = "none";
+        pairs.style.display = "none";
+        vmgrid.style.display = "";
+        return renderVmGrid();
+    }
+    if (pt && pt.checked) {
+        grouped.style.display = "none";
+        ungrouped.style.display = "none";
+        pairs.style.display = "";
+        return renderPairs();
+    }
+    pairs.style.display = "none";
     if (!groupBy) {
         grouped.style.display = "none";
         ungrouped.style.display = "";
@@ -1504,11 +2556,13 @@ function initBuildTracker() {
                                                 hour: "2-digit", minute: "2-digit" });
         td.title = d.toString();
     });
-    const toggle = document.getElementById("bt-add-toggle");
-    if (toggle) toggle.addEventListener("click", ev => {
-        ev.preventDefault();
-        const f = document.getElementById("bt-add");
-        f.style.display = f.style.display === "none" ? "flex" : "none";
+    [["bt-add-toggle", "bt-add"], ["bt-sys-toggle", "bt-sys"]].forEach(([link, form]) => {
+        const toggle = document.getElementById(link);
+        if (toggle) toggle.addEventListener("click", ev => {
+            ev.preventDefault();
+            const f = document.getElementById(form);
+            f.style.display = f.style.display === "none" ? "flex" : "none";
+        });
     });
     const order = document.getElementById("ab-order");
     if (order) {
@@ -1516,20 +2570,77 @@ function initBuildTracker() {
     }
     refreshSlotButtons();
     const gb = document.getElementById("groupby-select");
+    const pt = document.getElementById("pairs-toggle");
+    const vt = document.getElementById("vmgrid-toggle");
+    const vk = document.getElementById("vmgrid-key");
+    if (!gb && !vt) return;
+    const groupBy = () => (gb ? gb.value : "");
+    // The VM grid overrides Group by and A/B pairs; pairs override Group by.
+    const syncDisabled = () => {
+        if (gb) gb.disabled = (pt && pt.checked) || (vt && vt.checked);
+        if (pt) pt.disabled = !!(vt && vt.checked);
+        if (vk) vk.disabled = !(vt && vt.checked);
+    };
     if (gb) {
         let stored = "";
         try { stored = localStorage.getItem(GROUPBY_KEY) || ""; } catch (e) {}
         gb.value = stored;
+        try { pt.checked = localStorage.getItem(PAIRS_KEY) === "1"; } catch (e) {}
         gb.addEventListener("change", () => renderGrouped(gb.value));
-        if (gb.value) renderGrouped(gb.value);
+        pt.addEventListener("change", () => {
+            try { localStorage.setItem(PAIRS_KEY, pt.checked ? "1" : "0"); } catch (e) {}
+            syncDisabled();
+            renderGrouped(gb.value);
+        });
     }
+    if (vt) {
+        try { vt.checked = localStorage.getItem(VMGRID_KEY) === "1"; } catch (e) {}
+        try { vk.value = localStorage.getItem(VMGRID_BY_KEY) || "test"; } catch (e) {}
+        if (!vk.value) vk.value = "test";
+        vt.addEventListener("change", () => {
+            try { localStorage.setItem(VMGRID_KEY, vt.checked ? "1" : "0"); } catch (e) {}
+            syncDisabled();
+            renderGrouped(groupBy());
+        });
+        vk.addEventListener("change", () => {
+            try { localStorage.setItem(VMGRID_BY_KEY, vk.value); } catch (e) {}
+            renderGrouped(groupBy());
+        });
+    }
+    syncDisabled();
+    if (groupBy() || (pt && pt.checked) || (vt && vt.checked)) renderGrouped(groupBy());
 }
 
 document.addEventListener("DOMContentLoaded", () => {
     initViewSwitch();
+    initFailedOnly();
+    initBuildInputs();
     initBuildTracker();
     poll();
 });
+</script>
+<script>
+// Size each table's Action column to its widest set of buttons (Run A/B/C.., Edit), so a
+// container with more slots gets a wider column and one with fewer doesn't waste space.
+// The <colgroup> widths are percentages under table-layout:fixed, which can't follow content.
+function fitActionColumns() {
+    document.querySelectorAll("table.container-table").forEach(tbl => {
+        const cells = [...tbl.querySelectorAll("td.cell-actions")].filter(td => td.offsetParent);
+        const col = tbl.querySelector("colgroup col:nth-child(2)");
+        if (!cells.length || !col) return;
+        let need = 0;
+        cells.forEach(td => {
+            const btns = [...td.children].filter(c => c.offsetParent);
+            const w = btns.reduce((n, b) => n + b.offsetWidth, 0) + 4 * Math.max(0, btns.length - 1);
+            need = Math.max(need, w);
+        });
+        const cs = getComputedStyle(cells[0]);
+        col.style.width = Math.ceil(need + parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + 2) + "px";
+    });
+}
+window.addEventListener("load", fitActionColumns);
+window.addEventListener("resize", fitActionColumns);
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitActionColumns);
 </script>
 
 {% endblock %}

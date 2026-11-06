@@ -13,6 +13,23 @@
 #lv-modebar button:disabled:hover, #lv-ctl button:disabled:hover, #lv-pane button:disabled:hover,
 .lv-tools button:disabled:hover { background-color:#007bff; }
 .lv-lbl { color:#666; font-size:12px; margin-left:6px; }
+#lv-ab { display:inline-flex; align-items:center; gap:4px; margin-right:6px; }
+.lv-ab-seg { margin-right:2px; }
+.lv-ab-seg button { font-weight:bold; padding:4px 10px; }
+.lv-ab-seg button[data-slot="A"].on, .lv-ab-seg button[data-slot="A"].on:hover { background:#6f42c1; }
+.lv-ab-seg button[data-slot="B"].on, .lv-ab-seg button[data-slot="B"].on:hover { background:#d9480f; }
+.lv-ab-seg button.on, .lv-ab-seg button.on:hover { background:#0b7285; }   /* C and beyond */
+.lv-ab-seg button.bad:not(.on) { color:#b02a37; }
+.lv-ab-info { font-size:11px; color:#555; max-width:340px; overflow:hidden; text-overflow:ellipsis;
+              white-space:nowrap; }
+.lv-ab-info.bad { color:#b02a37; }
+.lv-repwhich { font-size:11px; color:#555; padding:2px 6px; border:1px solid #c3dcf5; background:#eef4fb;
+               border-radius:3px; max-width:420px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.lv-repwhich.none { color:#8a6d00; background:#fff3cd; border-color:#e0c46c; }
+.lv-repwhich a { color:inherit; }
+#tb-rep-arch option.st-fail { color:#b02a37; }
+#tb-rep-arch option.st-warn { color:#8a6d00; }
+#tb-rep-arch option.st-pass { color:#1e7e34; }
 .lv-badge { font-size:11px; padding:2px 6px; border-radius:3px; background:#fff3cd; border:1px solid #e0c46c; }
 .lv-badge.warn { background:#fbe3e1; border-color:#e5a3a0; color:#a3271f; }
 button.lv-go, button.lv-go:hover { background:#28a745; color:#fff; }
@@ -36,7 +53,7 @@ button.lv-stop:disabled:hover { background:#dc3545; }
 #lv-rightcol { flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; }
 #lv-rightcol #builder { flex:1 1 55%; }
 /* the viewer only exists in live mode (a run of this test is up) */
-#lv-rightcol:not(.live) #lv-split, #lv-rightcol:not(.live) #lv-pane { display:none; }
+#lv-rightcol:not(.live):not(.report) #lv-split, #lv-rightcol:not(.live):not(.report) #lv-pane { display:none; }
 #lv-split { flex:0 0 6px; background:#e3e3e3; cursor:row-resize; border-top:1px solid #ccc; border-bottom:1px solid #ccc; }
 #lv-pane { flex:0 0 42%; min-height:120px; display:flex; flex-direction:column; background:#fcfcfc; }
 #lv-pane-head { flex-shrink:0; display:flex; align-items:center; gap:6px; padding:3px 8px;
@@ -104,3 +121,89 @@ button.lv-stop:disabled:hover { background:#dc3545; }
 #lv-cmp tr.add td.r, #lv-cmp tr.del td.l { background:#e2f3e6; }
 .lv-cfg-lock { padding:6px 10px; background:#fff3cd; border:1px solid #e0c46c; color:#7a5a00;
                font-size:12px; margin-bottom:8px; border-radius:3px; }
+
+/* ── snapshot timeline (QEMU) ─────────────────────────────────────────── */
+.snap-cfg { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; padding:5px 8px;
+            border:1px solid #d6d6d6; border-radius:4px; background:#fafafa; font-size:0.72em; color:#555; }
+.snap-cfg.on { border-color:#8fb3d9; background:#eef5fc; color:#234; }
+.snap-cfg label { display:flex; align-items:center; gap:3px; cursor:pointer; }
+.snap-cfg-note { color:#888; font-style:italic; }
+.snap-store { flex-basis:100%; font-size:0.9em; color:#345; }
+.snap-store code { font-size:0.95em; }
+.snapbox { display:inline-flex; align-items:center; font-size:11px; margin-right:6px; cursor:pointer; white-space:nowrap; }
+.snapbox input { margin:0 1px 0 0; }
+.snapbox.off { opacity:.4; }
+
+#lv-snapbar { flex-shrink:0; display:flex; align-items:center; gap:8px; padding:4px 10px 16px;
+              border-bottom:1px solid #d9c8e6; background:#fbf8fd; font-size:12px; }
+#lv-snapbar.busy { opacity:.55; pointer-events:none; }
+#lv-snapbar label { display:flex; align-items:center; gap:3px; white-space:nowrap; }
+#lv-snapbar > button { padding:2px 8px; font-size:12px; }
+.snap-lbl { font-weight:700; color:#5b2d80; white-space:nowrap; }
+.snap-where { color:#5b2d80; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:320px; }
+.snap-track { position:relative; flex:1; min-width:160px; height:18px; margin:0 8px; }
+.snap-line { position:absolute; left:0; right:0; top:8px; height:2px; background:#cbb8da; border-radius:1px; }
+.snap-cursor { position:absolute; top:0; width:2px; height:18px; margin-left:-1px; background:#28a745; }
+.snap-cursor::after { content:"▼"; position:absolute; top:-11px; left:-4px; font-size:9px; color:#28a745; }
+.snap-dot { position:absolute; top:3px; width:12px; height:12px; margin-left:-6px; padding:0; border-radius:50%;
+            border:2px solid #7b3fa0; background:#fff; cursor:pointer; }
+.snap-dot:hover:not(:disabled) { background:#e5d3f2; }
+.snap-dot:disabled { cursor:default; }
+.snap-dot.head { background:#7b3fa0; box-shadow:0 0 0 3px rgba(123,63,160,.25); }
+.snap-dot.ahead { border-style:dashed; border-color:#a98bbf; }
+.snap-cap { position:absolute; top:13px; left:50%; transform:translateX(-50%); font-size:9px; color:#6d5a7c;
+            white-space:nowrap; pointer-events:none; max-width:70px; overflow:hidden; text-overflow:ellipsis; }
+.snap-dot.head .snap-cap { color:#5b2d80; font-weight:700; }
+.lv-snapchip { font-size:10px; padding:0 4px; margin:0 4px; border:1px solid #b89bd0; border-radius:3px;
+               background:#f6effb; color:#5b2d80; cursor:pointer; line-height:16px; }
+.lv-snapchip.head { background:#7b3fa0; color:#fff; border-color:#7b3fa0; }
+.lv-snapchip.ahead { border-style:dashed; background:#fff; }
+.lv-snapchip:disabled { cursor:default; opacity:.7; }
+.step.lv-rollback { opacity:1; border-left:4px solid #7b3fa0; background:#f8f2fc; }
+#lv-snapbar select { font-size:11px; padding:1px 2px; max-width:190px; }
+.lv-seekbtn { font-size:11px; padding:0 4px; margin:0 3px; border:1px solid #9bc3a5; border-radius:3px;
+              background:#f1faf3; color:#1e6b34; cursor:pointer; line-height:16px; }
+.lv-seekbtn:disabled { opacity:.35; cursor:default; }
+.lv-steplock { display:flex; align-items:center; gap:2px; font-size:11px; color:#5b2d80; margin-right:6px; white-space:nowrap; }
+.lv-pos { font-size:10px; font-weight:700; color:#666; background:#eee; border-radius:3px; padding:0 4px; margin-right:3px; }
+.step.lv-rewound { opacity:.4; text-decoration:line-through; text-decoration-color:#aaa; }
+.step.lv-rewound .lv-pos { text-decoration:none; }
+.snap-tracks { flex:1; min-width:160px; display:flex; flex-direction:column; gap:2px; }
+.snap-tracks .snap-track { flex:none; }
+.snap-branchrow { position:relative; height:10px; margin:0 8px; border-top:1px dashed #d9cce4; }
+.snap-bname { position:absolute; right:100%; margin-right:4px; top:-6px; font-size:9px; color:#998; white-space:nowrap; }
+.snap-dot.small { top:-5px; width:8px; height:8px; margin-left:-4px; border-width:1px; opacity:.7; }
+.snap-forkmark { position:absolute; top:-6px; width:1px; height:10px; background:#b89bd0; }
+.snap-viewbadge { font-weight:700; color:#fff; background:#5b2d80; border-radius:3px; padding:1px 6px; white-space:nowrap; }
+#lv-snapbar .snap-choice { padding:2px 8px; font-size:11px; white-space:nowrap; }
+#lv-tlchoice { position:fixed; inset:0; z-index:2200; background:rgba(0,0,0,.35); display:flex; align-items:center; justify-content:center; }
+#lv-tlchoice .tlc-box { background:#fff; border-radius:6px; padding:16px 18px; max-width:560px; width:92vw; box-shadow:0 8px 30px rgba(0,0,0,.3); font-size:13px; }
+#lv-tlchoice h3 { margin:0 0 8px; font-size:15px; color:#5b2d80; }
+#lv-tlchoice p { margin:0 0 10px; line-height:1.4; }
+.tlc-sync { display:block; margin:0 0 12px; padding:8px; background:#f6effb; border-radius:4px; line-height:1.4; }
+.tlc-warn { color:#a3711f; font-weight:600; }
+.tlc-opts { display:flex; flex-direction:column; gap:6px; }
+.tlc-opts button { display:flex; flex-direction:column; align-items:flex-start; text-align:left; padding:7px 10px; border:1px solid #cbb8da; border-radius:4px; background:#fbf8fd; cursor:pointer; }
+.tlc-opts button:hover { background:#efe3f7; }
+.tlc-opts button span { font-size:11px; color:#666; }
+.tlc-foot { text-align:right; margin-top:10px; }
+
+/* Row A: always-visible action bar above #lv-modebar (compact, like the
+   floating widget on the testlist page) */
+#tb-actionbar { flex-shrink:0; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+                padding:4px 10px; background:#e8eef6; border-bottom:2px solid #9db3cf;
+                box-shadow:0 1px 3px rgba(0,0,0,.12); font-size:12px; position:relative; z-index:5; }
+#tb-actionbar select, #tb-actionbar input[type=text], #tb-actionbar button { font-size:12px; }
+#tb-actionbar button { padding:3px 10px; border:1px solid #8a99ab; border-radius:12px; background:#fff; color:#222; cursor:pointer; }
+#tb-actionbar button:hover:not(:disabled) { background:#e7f3ff; color:#222; }
+#tb-actionbar button.tb-save { background:#28a745; border-color:#1f8a39; color:#fff; font-weight:600; }
+#tb-actionbar button:disabled { opacity:.4; cursor:default; }
+.tb-grp { display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap; }
+.tb-sep { width:1px; align-self:stretch; background:#9db3cf; margin:0 4px; }
+.tb-unsaved { margin-left:6px; background:#e8820c; color:#fff; border-radius:9px; padding:0 6px; font-size:11px; }
+/* report view per-step columns */
+.step .rv-pf, .step .rv-time { font-family:ui-monospace,monospace; font-size:11px; margin-left:6px; flex-shrink:0; }
+.step .rv-pf { font-weight:700; width:16px; text-align:center; border-radius:3px; color:#fff; }
+.step .rv-pf.P { background:#28a745; } .step .rv-pf.F { background:#dc3545; }
+.step .rv-pf.W { background:#e0a800; } .step .rv-pf.S { background:#999; }
+.step .rv-time { color:#555; min-width:42px; text-align:right; }

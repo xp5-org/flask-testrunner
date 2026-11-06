@@ -1,11 +1,15 @@
+import os as _os, sys as _sys
+_HELPERS = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "helpers")
+if _HELPERS not in _sys.path:
+    _sys.path.insert(0, _HELPERS)
 import sys
-# Several hosts (Linux containers, a macOS VM, a Windows service) run this
-# same app.py against pyhelpers/ over one shared NFS mount. A .pyc's cache
-# validity is keyed on the source file's mtime, and a host with a wrong
-# system clock (see nodestatus.py's system_clock reporting) can write one
-# with a mtime that outranks a genuinely newer source file
+# no bytecode writes into the shared tree
 sys.dont_write_bytecode = True
 
+import iotrace          # RUNNER_IOTRACE=1: per-call-site fs/sqlite op counters, see iotrace.py
+iotrace.install()
+
+import copy
 import os
 import re
 import threading
@@ -19,6 +23,7 @@ from flask import Flask, render_template, send_from_directory, jsonify, request,
 from jinja2 import ChoiceLoader, FileSystemLoader
 import apphelpers, test_runner
 import runhelper
+import hostflags
 import buildhelper
 import apphelpers as testid
 from dbhelper import ReportDB, db
@@ -31,8 +36,6 @@ from repair_config import repair_config, apply_step_param_fixes
 from newprojecthelper import copybuildtest, copy_sourcedir, update_config_in_file
 
 
-#######################################
-### config stuff #####################
 app = Flask(__name__)
 app.jinja_env.filters["linkify"] = apphelpers.linkify
 app.jinja_env.filters["render_description"] = apphelpers.render_description
@@ -40,11 +43,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORT_DIR = os.path.join(BASE_DIR, "reports")
 FLASKRUNNER_HELPERDIR = "/testrunnerapp/helpers"
 
-TESTLIST_ROOT     = "/testsrc/sourcedir"
-TESTSRC_HELPERDIR = "/testsrc/pyhelpers"
-PROJFILES_ROOT    = "/testsrc"   # project tree served read-only at /projfiles/
+import testsrcpaths
+TESTLIST_ROOT     = testsrcpaths.SOURCEDIR
+TESTSRC_HELPERDIR = testsrcpaths.PYHELPERS
+PROJFILES_ROOT    = testsrcpaths.TESTSRC_BASE  # served read-only at /projfiles/
 DB_PATH = os.path.join(BASE_DIR, "report.sqlite")
-#######################################
 if TESTSRC_HELPERDIR not in sys.path:
     sys.path.insert(0, TESTSRC_HELPERDIR)
 
@@ -62,14 +65,10 @@ def favicon():
     return app.send_static_file('favicon.ico')
 
 
-# inspection route for test steps to get their filesystem path
 @app.route("/api/teststeps/<path:module_path>", methods=["GET"])
 def get_test_steps(module_path):
     test_runner.reload_tests()
-    # Callers take ids from /api/v1/tests, which hands out slugs
-    # ("98se-isapc.98se-boot"), while the registry is keyed by module dot-path.
-    # Resolve first, or a slug misses the registry, finds no "__testlist__"
-    # segment to fall back on, and silently reports no steps at all.
+    # in: slug ("98se-isapc.98se-boot") or module dot-path; registry is keyed by dot-path
     modname = testid.resolve(module_path, apphelpers.testfile_registry.keys()) or module_path
     meta = apphelpers.testfile_registry.get(modname)
     testlist_path = meta.get("__full_path__") if meta else None
@@ -92,8 +91,6 @@ def get_test_steps(module_path):
     return jsonify(config.get("steps", []) if config else [])
 
 
-
-# attempt to look over steps for json errors or missing params. doesnt catch it all
 @app.route("/api/validate_steps", methods=["GET", "POST"])
 def api_validate_steps():
     import ast
@@ -158,10 +155,6 @@ def api_validate_steps():
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
-
-
-# index front page stuff
-
 _index_cache_lock = threading.Lock()
 _index_cache = {"report_id": None, "data": None}
 
@@ -198,25 +191,46 @@ def index():
 @nav("Reports")
 def reports_page():
     db_conn = ReportDB()
-    summaries = db_conn.get_all_reports_summary()
-    return render_template("reports.html", summaries=summaries)
+    if not apphelpers.testfile_registry:
+        test_runner.reload_tests()
+    rows = db_conn.get_reports_index()
+    for r in rows:
+        info = apphelpers.testfile_registry.get(r["test_id"]) or {}
+        r["system"] = (info.get("system") or "Unknown").upper()
+        r["platform"] = info.get("platform") or ""
+        r["host_flag"] = (hostflags.required_flag(r["test_id"]) if info else "") or ""
+    return render_template("reports.html", reports=rows)
 
 
 @app.route("/api/archive_reports", methods=["POST"])
 def api_archive_reports():
-    """Archive reports for one container. keep only its N most
-    recent or clearing all report. Keyed on testparentname
+    """Archive reports for one container: keep its N most recent (across variant testlists) or clear all.
+    Keyed on testparentname (as /test/<container> groups), not the live registry. DB/dir are removed only after the archive.db/reports_archive copy is verified (archivehelper.py).
     """
     body = request.get_json(silent=True) or {}
     testparentname = body.get("testparentname")
+    test_id = body.get("test_id")
     mode = body.get("mode")
 
-    if not testparentname or mode not in ("keep_n", "container"):
+    if mode == "ids":
+        ids = body.get("report_ids")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+            return jsonify({"status": "error", "message": "report_ids must be a non-empty list"}), 400
+        result = archivehelper.archive_reports(ids, ReportDB(), report_dir=REPORT_DIR)
+        with _index_cache_lock:
+            _index_cache["data"] = None
+        return jsonify({"status": "ok", "remaining": 0, **result})
+
+    if not (testparentname or test_id) or mode not in ("keep_n", "container"):
         return jsonify({"status": "error",
-                        "message": "testparentname and mode ('keep_n' or 'container') are required"}), 400
+                        "message": "testparentname (or test_id) and mode ('keep_n' or 'container') are required"}), 400
 
     db_conn = ReportDB()
-    report_ids = db_conn.get_report_ids_for_testparentname(testparentname)
+    # test_id: one testlist; testparentname: whole container
+    if test_id:
+        report_ids = db_conn.get_report_ids_for_test_id(test_id)
+    else:
+        report_ids = db_conn.get_report_ids_for_testparentname(testparentname)
 
     if mode == "keep_n":
         try:
@@ -227,8 +241,18 @@ def api_archive_reports():
             return jsonify({"status": "error", "message": "keep_n must be >= 0"}), 400
         report_ids = report_ids[keep_n:]
 
+    # "limit": batch cap; "remaining": go again?
+    remaining = 0
+    try:
+        limit = int(body.get("limit") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit > 0:
+        remaining = max(0, len(report_ids) - limit)
+        report_ids = report_ids[:limit]
+
     if not report_ids:
-        return jsonify({"status": "ok", "archived": [], "failed": [],
+        return jsonify({"status": "ok", "archived": [], "failed": [], "remaining": 0,
                         "message": "Nothing to archive"})
 
     result = archivehelper.archive_reports(report_ids, db_conn, report_dir=REPORT_DIR)
@@ -236,20 +260,27 @@ def api_archive_reports():
     with _index_cache_lock:
         _index_cache["data"] = None
 
-    return jsonify({"status": "ok", **result})
+    return jsonify({"status": "ok", "remaining": remaining, **result})
 
 
-
-
-
-
-
-# tools and other things
 @app.route("/cloneproj")
 @nav("Clone")
 def cloneproj():
-    test_runner.reload_tests()
+    """Compose a container from parts of another (static/compose.js; API /api/v1/compose)."""
     return render_template("cloneproj.html")
+
+
+@app.route("/add_from_git")
+def add_from_git():
+    """Add a project from a git URL: inspect (url, size, file count), then clone into sourcedir (API /api/v1/git/*)."""
+    return render_template("add_from_git.html", url=request.args.get("url", ""))
+
+
+@app.route("/cloneproj/legacy")
+def cloneproj_legacy():
+    """The old one-testlist clone wizard (POST /api/v1/tests)."""
+    test_runner.reload_tests()
+    return render_template("cloneproj_legacy.html")
 
 
 @app.route("/testbuilder", defaults={'test_id': None}, methods=["GET", "POST"])
@@ -272,7 +303,6 @@ def testbuilder(test_id):
         steps   = data.get("steps", [])
         CONFIG  = data.get("build_config", {})
 
-        # if it gets None, it will be cleared or emptied since javascript doesnt like "None" in the same way python does
         if data.get("description") is not None:
             CONFIG["description"] = data["description"]
 
@@ -289,8 +319,7 @@ def testbuilder(test_id):
         return jsonify({"status": "ok" if success else "error", "message": message}), \
                200 if success else 500
 
-    # match test module name "98SE_isapc.__testlist__98se_boot" or a slug
-    # "98se-isapc.98se-boot" as example
+    # in: module name "98SE_isapc.__testlist__98se_boot" or slug "98se-isapc.98se-boot"
     if test_id:
         mods = list(apphelpers.testfile_registry.keys())
         modname = testid.resolve(test_id, mods)
@@ -302,22 +331,17 @@ def testbuilder(test_id):
     return render_template("testbuilder.html", schema=action_schema, initial_testid=test_id)
 
 
-
-
-
-
-
-# test registry
 @app.route("/containeredit", defaults={"container": None})
 @app.route("/containeredit/<path:container>")
 @nav("Containers")
 def containeredit(container):
-    """Stripped-down editor for a directory's __testparent__.py.
-
-    edits the container summary and uses basic markdown support 
-    """
+    """Editor for a directory's __testparent__.py (blurb, batch buttons, page layout); a form over /api/v1/tests and /api/v1/containers/<id>/parent."""
     test_runner.reload_tests()
-    return render_template("containeredit.html", initial_container=container)
+    return render_template("containeredit.html", initial_container=container,
+                           arch_types=[a for a in hostflags.ARCH_TYPES if a != "NONE"],
+                           max_presets=apphelpers.MAX_BATCH_PRESETS,
+                           max_slots=buildhelper.MAX_SLOTS,
+                           default_slots=list(buildhelper.SLOTS))
 
 
 @app.route("/failed_tests")
@@ -353,27 +377,18 @@ def testfile_list():
     return jsonify(result)
 
 
-
-
-
-
-
-
-
-# test runner launcher
-
 @app.route("/run/<path:testname>")
 def run_named_tests(testname):
-    # old can get rid of soon, old api junk
     try:
         runhelper.launch_run(testname)
     except runhelper.RunBusyError:
         return "Error: test already running", 400
+    except runhelper.HostArchError as e:
+        return f"Error: {e}", 400
     return "Started"
 
 
 @app.route("/progress")
-# probably need to add a timer return on this , current step runtime vs all steps runtime? 
 def progress():
     return jsonify({
         "step":      progress_state.step,
@@ -385,7 +400,6 @@ def progress():
     })
 
 
-# generate the reports
 @app.route("/reports/<path:filepath>")
 def view_report(filepath):
     full_path = os.path.join(REPORT_DIR, filepath)
@@ -395,19 +409,32 @@ def view_report(filepath):
     return send_from_directory(directory, filename)
 
 
+@app.route("/batchreport/<batch_id>")
+def view_batch_report(batch_id):
+    """A distributed batch's results table, rendered fresh on every request."""
+    import batchreport, clusterhelper
+    batch = clusterhelper.get_batch(batch_id)
+    if not batch:
+        return "Batch not found", 404
+    return batchreport.render(batch)
+
+
+@app.route("/cluster/errors")
+def cluster_errors_page():
+    """The dispatch / queue error log, every host's (GET /api/v1/cluster/errors)."""
+    return render_template("cluster_errors.html")
+
+
 @app.route("/matrix/<path:test_id>")
 def matrix_viewer(test_id):
-    """step-matrix viewer and pause editor
-    """
+    """Bare step-matrix viewer (no base.html), opened by the floating widget (_step_matrix_widget.html); loads GET /api/v1/tests/<test_id>/matrix client-side."""
     return render_template("matrix_viewer.html", test_id=test_id)
 
 
 @app.route("/projfiles/<path:filepath>")
-# i forget what is using this, todo
 def serve_projfile(filepath):
     """pull file from the project dir"""
     full_path = os.path.normpath(os.path.join(PROJFILES_ROOT, filepath))
-    # Reject path-traversal that escapes the project root.
     if full_path != PROJFILES_ROOT and not full_path.startswith(PROJFILES_ROOT + os.sep):
         abort(403)
     if not os.path.isfile(full_path):
@@ -416,8 +443,6 @@ def serve_projfile(filepath):
     return send_from_directory(directory, filename)
 
 
-
-# a way to reload whole app after python code changes without having to use docker or rdp
 @app.route("/reload", methods=["GET", "POST"])
 def reload_app():
     """Re-exec this process in place to pick up code changes to app.py """
@@ -441,11 +466,6 @@ def reload_app():
     return jsonify({"status": "reloading", "pid": os.getpid()}), 200
 
 
-
-
-
-
-# loading test configs
 @app.route('/module_path')
 def module_path():
     import ast
@@ -478,7 +498,6 @@ def module_path():
         if cfg is None:
             return jsonify({"status": "error", "message": "No CONFIG found in file"}), 404
 
-        # run the same repair pass used at clone time
         repaired_cfg, repair_log = repair_config(cfg, cfg)
         if repair_log:
             print(f"[module_path] {len(repair_log)} repair(s) for {src_module}:")
@@ -490,13 +509,6 @@ def module_path():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
-
-
-
-
-
-# project clonetool
-# this is a good start but has many missign features around managing disks in qemu
 
 @app.route('/clone_as_new')
 def clone_as_new():
@@ -516,15 +528,12 @@ def clone_as_new():
 
         dst_dir_from_client = request.args.get('target_path')
 
-        # Build the identity overrides from the client
         SKIP = {'src_module', 'target_id', 'target_path', 'testlist_name', 'step_param_fixes'}
         client_overrides = {k: v for k, v in request.args.to_dict().items()
                             if k not in SKIP}
 
-        # Merge: module config as base, client values on top
         new_vars = {**module_config, **client_overrides}
 
-        # Apply step param fixes from the clone UI's Step 4 
         step_fixes = []
         raw_step_fixes = request.args.get('step_param_fixes')
         if raw_step_fixes:
@@ -535,8 +544,6 @@ def clone_as_new():
                 step_fixes = []
         fixed_config, ui_fix_log = apply_step_param_fixes(module_config, step_fixes)
 
-        # Run repair pass — fixes broken templates, known legacy step-param
-        # renames, and clears stale step params
         repaired_config, repair_log = repair_config(fixed_config, new_vars)
         repair_log = ui_fix_log + repair_log
 
@@ -546,7 +553,6 @@ def clone_as_new():
                 print(f"  [{entry['scope']}] {entry['key']}: "
                       f"{entry['old']!r} → {entry['new']!r}")
 
-        # Apply client overrides on top of repaired config
         for k, v in client_overrides.items():
             if k in repaired_config and k not in ('structure', 'steps'):
                 repaired_config[k] = v
@@ -574,19 +580,11 @@ def clone_as_new():
     }), 200
 
 
-
-
-
-
-# The container view: one page per __testparent__.py, listing its children.
 @app.route("/test/<path:container>")
 def test_details(container):
     report_name = request.args.get("report_name")
     test_runner.reload_tests()
 
-    # clears and rebuilds testfile_registry in place, so a snapshot taken
-    # without the lock can list a modname that's gone by the time it's
-    # indexed
     with apphelpers.registry_lock:
         children = testid.resolve_container(container, apphelpers.testfile_registry)
         if not children:
@@ -604,43 +602,50 @@ def test_details(container):
         container_batch_all    = bool((container_parent or {}).get("batch_run_all"))
         container_batch_failed = bool((container_parent or {}).get("batch_run_failed"))
         container_batch_tools  = bool((container_parent or {}).get("batch_run_tools"))
-        # A & B implies the tracker: the slots are picked from its rows.
         container_ab_testing   = bool((container_parent or {}).get("ab_testing"))
         container_build_tracker = (container_ab_testing
                                    or bool((container_parent or {}).get("build_tracker")))
-        # Which layout the page opens in. The switcher in the template lets a
-        # viewer flip it for themselves; this is only the default the stub
-        # declares, for containers where one layout is plainly the right one.
+        container_tool_registry = bool((container_parent or {}).get("tool_registry"))
+        container_vm_registry = bool((container_parent or {}).get("vm_registry"))
+        container_status_by_platform = bool((container_parent or {}).get("status_by_platform"))
+        container_hide_unreported = (container_parent or {}).get("status_hide_unreported") is not False
+        if request.args.get("hide_unreported") in ("0", "1"):
+            container_hide_unreported = request.args.get("hide_unreported") == "1"
+        # ?status=platform|latest: preview of an unsaved choice
+        requested_status = (request.args.get("status") or "").strip().lower()
+        if requested_status in ("platform", "latest"):
+            container_status_by_platform = requested_status == "platform"
         container_view = apphelpers.parent_view(container_parent)
-        # ?view=table|cards forces a layout for this request only: it is what
-        # the container editor previews an unsaved choice with, and it beats
-        # the viewer's own remembered preference so the preview is honest.
+        # ?view=table|cards: layout for this request only
         requested_view = (request.args.get("view") or "").strip().lower()
         view_forced = requested_view in apphelpers.CONTAINER_VIEWS
         if view_forced:
             container_view = requested_view
 
         all_summaries  = db.get_all_reports_summary(test_parent_name=human_label, per_parent_limit=3)
-        latest_summary = db.get_latest_namedteststatus(human_label)
+        latest_status_rows = db.get_latest_namedteststatus(human_label)
 
         summary_by_type = {}
-        for s in latest_summary:
+        for s in latest_status_rows:
             if s["testparentname"] != human_label:
                 continue
             types_field = s.get("types")
-            summary_types = types_field if isinstance(types_field, list) else [
-                t.strip() for t in (types_field or "").split(",") if t.strip()
-            ]
+            if isinstance(types_field, list):
+                summary_types = types_field
+            else:
+                summary_types = [t.strip() for t in (types_field or "").split(",") if t.strip()]
+                if types_field and types_field.strip() not in summary_types:
+                    summary_types.append(types_field.strip())
             for type_name in summary_types:
                 summary_by_type.setdefault(type_name, []).append(s)
 
-        all_mods = list(apphelpers.testfile_registry.keys())
-        matching_tests = []
+        _, mod_to_slug = testid.build_index(apphelpers.testfile_registry.keys())
+        matching_tests, child_cfgs = [], {}
         for modname in children:
             info = apphelpers.testfile_registry[modname]
             test_copy = dict(info)
             test_copy["module"] = modname
-            test_copy["slug"]   = testid.slug_for(modname, all_mods)
+            test_copy["slug"]   = mod_to_slug.get(modname, modname)
             test_copy["path"]   = apphelpers.project_relpath(info)
             test_copy["latest_status"] = {}
             for type_name in info.get("types", {}):
@@ -652,54 +657,76 @@ def test_details(container):
                 elif any(s["status"] == "WARN" for s in type_summary):
                     test_copy["latest_status"][type_name] = "WARN"
                 elif any(s["status"] == "SKIP" for s in type_summary):
-                    # A step skipped by an abort (e.g. a pause_on step cutting
-                    # the run short) means whatever it would have asserted
-                    # never ran -- must not fall through to PASS just because
-                    # nothing that DID run failed.
                     test_copy["latest_status"][type_name] = "SKIP"
                 else:
                     test_copy["latest_status"][type_name] = "PASS"
-            test_copy["pause_label"] = _pause_step_label(modname)
-            test_copy["discard_writes_label"] = _discard_writes_label(modname)
+            child_cfgs[modname] = _load_module_config(modname, shared=True) or {}
+            test_copy["pause_label"] = _pause_step_label(child_cfgs[modname])
+            test_copy["discard_writes_label"] = _discard_writes_label(child_cfgs[modname])
+            test_copy["host_flag"] = hostflags.required_flag(modname)
+            test_copy["host_flag_ok"] = (not test_copy["host_flag"]
+                                         or test_copy["host_flag"] in hostflags.host_flags())
             matching_tests.append(test_copy)
 
     container_plan = _container_plan_rows(children, container_dirpath)
 
-    # Build tracker / A&B. Keyed by the container id (the URL slug)
-    tracked_builds, ab_selection, slot_status = [], {"A": None, "B": None}, {}
-    ab_state = {s: {"build": None, "pinned": False, "newest": None} for s in buildhelper.SLOTS}
-    build_input = {"A": {}, "B": {}}
+    # keyed by container id (URL slug); per lane: {lane: {slot: state}}
+    tracked_builds, ab_selection = [], {}
+    tracked_extra = 0
+    ab_state = {}
+    # ?plat=: host type the A/B pins are viewed/edited for (default: this host)
+    pin_platform = request.args.get("plat")
+    if pin_platform not in buildhelper.PLATFORMS or pin_platform == "any":
+        pin_platform = buildhelper.host_platform()
+    build_slots = list(buildhelper.container_slots(container))
+    run_slots = []
+    build_input = {s: {} for s in build_slots}
+    slot_workdir = {s: (None, False) for s in build_slots}
     if container_build_tracker:
         tracked_builds = buildhelper.list_builds(container, limit=25)
-        ab_state       = buildhelper.slot_state(container)
-        ab_selection   = {s: st["build"] for s, st in ab_state.items()}
+        ab_state       = buildhelper.lane_state(container, pin_platform)
+        ab_selection   = {k: {s: st["build"] for s, st in lane.items()}
+                          for k, lane in ab_state.items()}
         build_input    = buildhelper.get_build_inputs(container)
-    if container_ab_testing:
-        slot_status = buildhelper.latest_by_slot(container)
-    for test_copy in matching_tests:
-        test_copy["slot_status"] = slot_status.get(test_copy["module"], {})
-
-    latest_summary = db.get_latest_report_summary(human_label)
-    failure_logs   = db.get_failed_steps_log(human_label)
-
-    build_artifacts = []
-    seen_artifacts  = set()
-    for modname in children:
-        found = db.get_latest_build_artifacts(modname)
-        if not found:
+        # a slot's resolved build can be older than the newest 25 (other host types, stale fallback): list it so its pill shows
+        listed = {b["id"] for b in tracked_builds}
+        for lane in ab_selection.values():
+            for b in lane.values():
+                if b and b["container"] == container and b["id"] not in listed:
+                    tracked_builds.append(b)
+                    listed.add(b["id"])
+                    tracked_extra += 1
+        tracked_builds.sort(key=lambda b: -b["id"])
+        run_slots = [sl for sl in build_slots if any(lane.get(sl) for lane in ab_selection.values())]
+        tool_cfgs = [(tc["module"], child_cfgs[tc["module"]])
+                     for tc in matching_tests if tc.get("build_tool")]
+        slot_workdir = {sl: buildhelper.slot_workdir(container, sl, tool_cfgs)
+                        for sl in build_slots}
+    tool_registry = []
+    if container_tool_registry:
+        declared = {n: m for m in children
+                    for n in (apphelpers.testfile_registry[m].get("tool_outputs") or [])
+                    if apphelpers.testfile_registry[m].get("tool_build")}
+        tool_registry = buildhelper.tool_registry(container, declared)
+    if container_ab_testing and ab_state:
+        container_lanes = list(ab_state)
+        for test_copy in matching_tests:
             try:
-                cfg = _load_module_config(modname)
-                if cfg:
-                    from repair_config import repair_config
-                    repaired, _ = repair_config(cfg, cfg)
-                    found = db.extract_build_artifacts(repaired)
+                cfg = child_cfgs[test_copy["module"]]
+                test_copy["build_lanes"] = buildhelper.consumed_keys(
+                    cfg, cfg.get("steps") or [], container_lanes)
             except Exception as e:
-                print(f"[test_details] artifact fallback failed for {modname}: {e}")
-        for a in (found or []):
-            key = repr(a)
-            if key not in seen_artifacts:
-                seen_artifacts.add(key)
-                build_artifacts.append(a)
+                print(f"[test_details] lanes for {test_copy['module']}: {e}")
+                test_copy["build_lanes"] = []
+    slot_runs, status_platforms = {}, []
+    if container_ab_testing:
+        slot_runs, run_platforms = buildhelper.latest_slot_runs(container)
+        if container_status_by_platform:
+            status_platforms = run_platforms
+    for test_copy in matching_tests:
+        test_copy["slot_runs"] = slot_runs.get(test_copy["module"], {})
+
+    failure_logs = db.get_failed_steps_log(human_label)
 
     reports_by_variant = {}
     for r in all_summaries:
@@ -715,8 +742,6 @@ def test_details(container):
             "timestamp": r[3],
         })
 
-    # bug : a run made while the host clock was skewed
-    # stamps a future start_time and sticks at the top of the list, disagreeing with the id-based status column.
 
     for test_copy in matching_tests:
         test_copy["reports"] = reports_by_variant.get(test_copy["module"], [])
@@ -727,31 +752,52 @@ def test_details(container):
         test_info=matching_tests,
         slug=container,
         project_path=apphelpers.project_relpath(meta),
+        proj_rel=lambda p, _d=(os.path.dirname(meta['__full_path__']) if meta and meta.get('__full_path__') else None):
+            (apphelpers.safe_relpath(p, _d) if _d and p and os.path.isabs(p) else p),
         container_description=container_description,
         container_batch_all=container_batch_all,
         container_batch_failed=container_batch_failed,
         container_batch_tools=container_batch_tools,
         container_build_tracker=container_build_tracker,
+        container_tool_registry=container_tool_registry,
+        tool_registry=tool_registry,
+        container_vm_registry=(container_vm_registry
+                               or any(t.get("vm_config") or t.get("vm_matrix") for t in matching_tests)),
         container_ab_testing=container_ab_testing,
+        status_platforms=status_platforms,
+        hide_unreported=container_hide_unreported,
         tracked_builds=tracked_builds,
+        tracked_extra=tracked_extra,
         ab_selection=ab_selection,
         ab_state=ab_state,
+        pin_platform=pin_platform,
+        build_store=buildhelper.BUILD_STORE,
+        pin_platforms=[p for p in buildhelper.PLATFORMS if p != 'any'],
+        system_presets=buildhelper.SYSTEM_PRESETS,
+        lane_labels={k: buildhelper.lane_label(k) for k in ab_state},
         host_platform=buildhelper.host_platform(),
+        host_flags=hostflags.host_flags(),
+        container_host_arch_gating=bool((container_parent or {}).get("host_arch_gating")),
+        container_distributed=bool((container_parent or {}).get("distributed_batch")),
+        container_batch_presets=apphelpers.batch_presets(container_parent),
         build_input=build_input,
+        build_slots=build_slots,
+        slot_labels=buildhelper.slot_labels(container),
+        ab_follow_latest=bool((container_parent or {}).get("ab_follow_latest")),
+        collapsed_sections=list((container_parent or {}).get("collapsed_sections") or []),
+        run_slots=run_slots,
+        slot_workdir=slot_workdir,
         ab_orders=list(buildhelper.AB_ORDERS),
         container_view=container_view,
         container_views=list(apphelpers.CONTAINER_VIEWS),
         view_forced=view_forced,
         container_plan=container_plan,
-        latest_summary=latest_summary,
         failure_logs=failure_logs,
-        build_artifacts=build_artifacts,
     )
 
 
 def _container_plan_rows(children, container_dirpath):
-    """The container's plan as table rows: what it defines, and who uses it.
-    """
+    """Container plan as table rows: one per template and matrix, with the testlists that reference it (counted from each child's UNEXPANDED steps)."""
     if not container_dirpath:
         return []
     try:
@@ -764,6 +810,8 @@ def _container_plan_rows(children, container_dirpath):
 
     import apiv1
     usage = {}
+    # first testlist using each item (target of "Edit steps")
+    usage_mods = {}
     for modname in children:
         with apphelpers.registry_lock:
             info = apphelpers.testfile_registry.get(modname) or {}
@@ -774,13 +822,13 @@ def _container_plan_rows(children, container_dirpath):
             cfg = apiv1._extract_config(full_path)
         except Exception:
             continue
-
         labels = sorted(info.get("types") or {}) or [modname.split(".")[-1]]
         for entry in (cfg.get("steps") or []):
             kind = stepplan.entry_kind(entry)
             key = entry.get("use") if kind == "template" else entry.get("matrix")
             if not key:
                 continue
+            usage_mods.setdefault(key, modname)
             for lbl in labels:
                 usage.setdefault(key, [])
                 if lbl not in usage[key]:
@@ -796,6 +844,7 @@ def _container_plan_rows(children, container_dirpath):
             "step_count": len(steps), "cell_count": None,
             "expands_to": len(steps),
             "used_by": usage.get(tid, []),
+            "edit_test": usage_mods.get(tid),
             "axes": [],
         })
     for mid, mtx in (plan.get("matrices") or {}).items():
@@ -811,6 +860,7 @@ def _container_plan_rows(children, container_dirpath):
             "step_count": len(steps), "cell_count": len(cells),
             "expands_to": sum(len(steps) - len(c.get("skip") or []) for c in cells),
             "used_by": usage.get(mid, []),
+            "edit_test": usage_mods.get(mid),
             "axes": _matrix_axis_summary(cells),
         })
     rows.sort(key=lambda r: (r["kind"] != "matrix", r["label"].lower()))
@@ -818,8 +868,7 @@ def _container_plan_rows(children, container_dirpath):
 
 
 def _matrix_axis_summary(cells):
-    """The varying values of a matrix, as (name, [values]) pairs.
-    """
+    """Varying values of a matrix as (name, [values]); derived from the cells, constants omitted."""
     skip = {"id", "label", "description", "override", "skip", "wav",
             "call_no", "prev_call", "prev_rate", "prev_bits", "slug",
             "verdict", "probe_verb"}
@@ -831,40 +880,20 @@ def _matrix_axis_summary(cells):
             seen.setdefault(k, [])
             if v not in seen[k]:
                 seen[k].append(v)
-    # "choices", not "values": Jinja resolves row.values to dict.values, the
-    # method, and renders a TypeError rather than the list.
     return [{"name": k, "choices": v} for k, v in seen.items()
             if 2 <= len(v) <= 12]
 
 
-def _pause_step_label(modname: str) -> str | None:
-    """First 'pause_on' step in a testlist's CONFIG
-
-    Step numbering matches test_runner.run_tests' enumerate(steps, 1), so
-    STEPx here lines up with the unique_name test_runner logs/reports for
-    that same step. None if the test has no pause_on step.
-    """
-    cfg = _load_module_config(modname)
-    if not cfg:
-        return None
+def _pause_step_label(cfg: dict) -> str | None:
+    """First 'pause_on' step label of a testlist's CONFIG (step number = enumerate(steps, 1) as test_runner.run_tests); None if none."""
     for i, step in enumerate(cfg.get("steps", []), 1):
         if test_runner._pause_flag(step.get("pause_on", False)):
             return f"PAUSE - STEP{i}"
     return None
 
 
-def _discard_writes_label(modname: str) -> str | None:
-    """'discard_writes' badge for a testlist with a step whose param explicitly
-    sets hdd1_persist to false.  
-    
-    When set to true, rebuilds C: overlay is rebuilt fresh from its
-    template every run
-
-    hdd1_persist lives inside a step's "param" dict
-    """
-    cfg = _load_module_config(modname)
-    if not cfg:
-        return None
+def _discard_writes_label(cfg: dict) -> str | None:
+    """'discard_writes' badge: testlist has a step whose param sets hdd1_persist false explicitly (C: overlay rebuilt each run, see dispatch_functions._prepare_hdd_overlay). Flag name only, no STEPx."""
     for step in cfg.get("steps", []):
         param = step.get("param", {})
         if "hdd1_persist" in param and not test_runner._pause_flag(param["hdd1_persist"]):
@@ -872,32 +901,33 @@ def _discard_writes_label(modname: str) -> str | None:
     return None
 
 
-# for testbuilder
-def _load_module_config(src_module: str) -> dict | None:
-    """
-    Accepts slug or module dot-path
-    Load and return the CONFIG dict from a testlist module.
-    Shared by module_path, test_details, and api_build_artifacts.
+_resolved_cfg_cache = {}  # src_module -> (source signature, resolved CONFIG)
 
-    Plan references are expanded, so the steps here are the ones that will
-    run. That matters for the callers that COUNT steps -- _pause_step_label
-    reports "PAUSE - STEP7" and has to mean the same step 7 the runner and the
-    report mean. Whoever needs the literal on-disk form (the editor, the
-    writer) goes through apiv1._raw_config instead.
+
+def _load_module_config(src_module: str, shared: bool = False) -> dict | None:
+    """CONFIG dict of a testlist module (slug or module dot-path), with plan references expanded. Shared by module_path, test_details, api_build_artifacts.
+    The literal on-disk form is apiv1._raw_config.
+    Resolved once per source signature (test_runner's stat of every registered dir's .py files, plans included),
+    not per page load. shared=True returns the cached dict itself: the caller must not modify it.
     """
     import apiv1
-    full_path = apiv1._full_path(src_module)
-    if not full_path:
-        return None
-    try:
-        cfg = apiv1._extract_config(full_path)
-    except ValueError:
-        return None
-    resolved, _notes = stepplan.resolve_config(cfg, full_path, strict=False)
-    return resolved
+    sig = test_runner._last_load[0] if test_runner._last_load else None
+    hit = _resolved_cfg_cache.get(src_module)
+    if sig is not None and hit and hit[0] == sig:
+        resolved = hit[1]
+    else:
+        full_path = apiv1._full_path(src_module)
+        if not full_path:
+            return None
+        try:
+            cfg = apiv1._extract_config(full_path)
+        except ValueError:
+            return None
+        resolved, _notes = stepplan.resolve_config(cfg, full_path, strict=False)
+        if sig is not None:
+            _resolved_cfg_cache[src_module] = (sig, resolved)
+    return resolved if (shared or resolved is None) else copy.deepcopy(resolved)
 
-
-# test desc
 
 @app.route("/api/test_description/<path:test_id>", methods=["GET", "POST"])
 def api_test_description(test_id):
@@ -927,8 +957,6 @@ def api_test_description(test_id):
                         "message": "'description' must be a string"}), 400
 
     try:
-        # update_config_in_file appends the key when the testlist predates it,
-        # so this works on a test that has never carried a description.
         update_config_in_file(full_path, {"description": description})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -939,15 +967,8 @@ def api_test_description(test_id):
 
 @app.route("/api/build_artifacts/<path:test_id>")
 def api_build_artifacts(test_id):
-    """
-    Return build artifacts for a test — from DB if available (most recent
-    run), otherwise derived live from the testlist's CONFIG.
+    """Build artifacts for a test (slug or dot-path): latest run from DB, else derived from the testlist's CONFIG (same as GET /api/v1/tests/<id>/artifacts).
     Response: {artifacts: [{artifact_key, artifact_path, exists_on_disk, file_size}]}
-
-    Accepts a slug or a module dot-path. Both the DB and testfile_registry are
-    keyed by dot-path, so the id has to be resolved first
-
-    See GET /api/v1/tests/<id>/artifacts, which does the same thing.
     """
     test_runner.reload_tests()
     test_id = testid.resolve(test_id, apphelpers.testfile_registry.keys()) or test_id
@@ -974,7 +995,6 @@ def teststep_dirlist():
     proj_dir  = config.get("projdir", "")
     full_path = os.path.abspath(os.path.join(base_dir, proj_dir))
 
-    # Multi-pass resolution via apphelpers (single source of truth)
     resolved_paths = apphelpers.resolve_meta(config, config)
 
     files_found = []
@@ -994,30 +1014,13 @@ def teststep_dirlist():
 
 @app.route("/api/scan_drivers", methods=["POST"])
 def scan_drivers():
-    """
-    Scan the project's src/ directory for cc65 driver binary files
-    (.emd, .mou, .ser, .joy, .tgi) and return pre-computed driver1_path /
-    driver1_label suggestions for each one found.
-
-    Expects the full CONFIG dict (or resolved vars) in the request body.
-    Returns:
-        {
-          "src_dir": "/resolved/src/path",
-          "exists":  true,
-          "drivers": [
-            {
-              "filename":    "c64-reu.emd",
-              "path_token":  "{src}c64-reu.emd",
-              "label":       "c64-reu",
-              "ext":         ".emd"
-            },
-            ...
-          ]
-        }
+    """Scan the project's src/ for cc65 driver binaries (.emd, .mou, .ser, .joy, .tgi).
+    Body: full CONFIG (or resolved vars).
+    Returns {"src_dir": "/resolved/src/path", "exists": true,
+             "drivers": [{"filename": "c64-reu.emd", "path_token": "{src}c64-reu.emd", "label": "c64-reu", "ext": ".emd"}, ...]}
     """
     config = request.json or {}
 
-    # Resolve {tokens} in src using apphelpers' multi-pass resolver
     resolved = apphelpers.resolve_meta(config, config)
     src_dir  = resolved.get("src", "").rstrip("/")
 
@@ -1047,13 +1050,8 @@ def scan_drivers():
 
 @app.route("/api/make_disk_image", methods=["POST"])
 def make_disk_image_route():
-    """Create a blank FAT disk image of a given size for the current project.
-
-    Body: {"size_mb": 16, "path": "...optional..."} or
-          {"size_mb": 16, "config": {...}}  (path derived as
-          {projbasedir}{projdir}/{hdd1_img}). Optional: label, overwrite,
-          image_name (override hdd1_img). Delegates to the project's
-          qemuhelpers.create_fat_disk_image (loaded from TESTSRC_HELPERDIR).
+    """Create a blank FAT disk image for the current project (qemuhelpers.create_fat_disk_image from TESTSRC_HELPERDIR).
+    Body: {"size_mb": 16, "path": "..."} or {"size_mb": 16, "config": {...}} (path = {projbasedir}{projdir}/{hdd1_img}); optional label, overwrite, image_name.
     """
     data      = request.json or {}
     size_mb   = data.get("size_mb")
@@ -1075,7 +1073,7 @@ def make_disk_image_route():
                         "message": "need size_mb and (path or config with projbasedir/projdir)"}), 400
 
     abspath = os.path.abspath(path)
-    if not abspath.startswith("/testsrc/sourcedir/"):
+    if not testsrcpaths.under_sourcedir(abspath):
         return jsonify({"status": "error",
                         "message": f"path must be under /testsrc/sourcedir/: {abspath}"}), 400
 
@@ -1100,10 +1098,7 @@ def make_disk_image_route():
 
 @app.route("/api/list_disk_images", methods=["GET"])
 def list_disk_images():
-    """Scan every registered testlist's CONFIG for disk-image file references
-    (values ending .img/.qcow2/…), resolve them to absolute paths, and return
-    the de-duplicated list with existence + size — so the UI can offer real
-    images to clone instead of typing paths."""
+    """Disk-image file references (.img/.qcow2/...) across all registered testlists' CONFIG -> de-duplicated list of absolute paths with existence + size."""
     import ast
     test_runner.reload_tests()
     IMG_EXTS = (".img", ".qcow2", ".qcow", ".vfd", ".ima")
@@ -1150,10 +1145,9 @@ def list_disk_images():
 
 @app.route("/api/clone_disk_image", methods=["POST"])
 def clone_disk_image_route():
-    """Clone an existing disk image into the project. Body:
-    {"source_path": "...", "config": {...}}  (dest = {projbasedir}{projdir}/{hdd1_img})
-    or {"source_path": "...", "path": "..."}. Optional: size_mb (grow — file-copy,
-    not bootable), image_name, overwrite. Exact copy when size_mb is omitted."""
+    """Clone a disk image into the project. Body: {"source_path": "...", "config": {...}} (dest {projbasedir}{projdir}/{hdd1_img}) or {"source_path": "...", "path": "..."};
+    optional size_mb (grow: file copy, not bootable), image_name, overwrite. Exact copy without size_mb.
+    """
     data      = request.json or {}
     src       = data.get("source_path")
     size_mb   = data.get("size_mb") or None
@@ -1172,7 +1166,7 @@ def clone_disk_image_route():
     if not src or not dst:
         return jsonify({"status": "error",
                         "message": "need source_path and (path or config with projbasedir/projdir)"}), 400
-    if not os.path.abspath(dst).startswith("/testsrc/sourcedir/"):
+    if not testsrcpaths.under_sourcedir(dst):
         return jsonify({"status": "error",
                         "message": f"destination must be under /testsrc/sourcedir/: {dst}"}), 400
 
@@ -1191,14 +1185,8 @@ def clone_disk_image_route():
                     "path": os.path.abspath(dst)}), (200 if ok else 500)
 
 
-
-
-
-# Disk artifact repo
-# this is a lazy attempt at making media reuseable by identifying it and tracking it throughout the registered tests
 def _load_artifacthelpers():
-    """Load the projects artifacthelpers module fresh.
-    Returns module, error_str."""
+    """Load the projects artifacthelpers module fresh -> (module, error_str)."""
     helper_file = os.path.join(TESTSRC_HELPERDIR, "mediahelpers.py")
     if not os.path.isfile(helper_file):
         return None, "project has no mediahelpers.py"
@@ -1214,7 +1202,7 @@ def _load_artifacthelpers():
 def _guard_sourcedir(path):
     """return abspath if it's under /testsrc/sourcedir/, else None."""
     ap = os.path.abspath(str(path))
-    return ap if ap.startswith("/testsrc/sourcedir/") else None
+    return ap if testsrcpaths.under_sourcedir(ap) else None
 
 
 @app.route("/diskbuilder")
@@ -1235,8 +1223,7 @@ def list_artifacts_route():
 
 @app.route("/api/capture_artifact", methods=["POST"])
 def capture_artifact_route():
-    """freeze a DOS dir from a disk image into a reusable artifact. Body:
-    {"name","source_img","dos_dir", optional "dest","description","overwrite"}."""
+    """Freeze a DOS dir from a disk image into a reusable artifact. Body: {"name","source_img","dos_dir", optional "dest","description","overwrite"}."""
     data = request.json or {}
     mod, err = _load_artifacthelpers()
     if err:
@@ -1256,8 +1243,7 @@ def capture_artifact_route():
 
 @app.route("/api/inject_artifact", methods=["POST"])
 def inject_artifact_route():
-    """copy an artifact into a disk image. Body: {"name","hdd_img_path",
-    optional "dest"} or {"name","config"} (path from projbasedir/projdir/hdd1_img)."""
+    """Copy an artifact into a disk image. Body: {"name","hdd_img_path", optional "dest"} or {"name","config"}."""
     data = request.json or {}
     mod, err = _load_artifacthelpers()
     if err:
@@ -1330,10 +1316,7 @@ def list_projects_route():
 
 @app.route("/api/create_disk", methods=["POST"])
 def create_disk_route():
-    """Create a new disk image in a testlist's parent dir. Body:
-    {"testlist_path","disk_name","media","fat_bits", "size_mb" or "size_kb",
-     optional "bootable","make_src_dir","overwrite"}.
-    or pass an explicit "dir" instead of testlist_path."""
+    """Create a disk image in a testlist's parent dir. Body: {"testlist_path" | "dir","disk_name","media","fat_bits","size_mb" | "size_kb", optional "bootable","make_src_dir","overwrite"}."""
     data = request.json or {}
     mod, err = _load_qemuhelpers()
     if err:
@@ -1344,7 +1327,7 @@ def create_disk_route():
     if not target_dir:
         return jsonify({"status": "error", "message": "need testlist_path or dir"}), 400
     target_dir = os.path.abspath(target_dir)
-    if not target_dir.startswith("/testsrc/sourcedir/") or not os.path.isdir(target_dir):
+    if not testsrcpaths.under_sourcedir(target_dir) or not os.path.isdir(target_dir):
         return jsonify({"status": "error",
                         "message": f"dir must be an existing dir under /testsrc/sourcedir/: {target_dir}"}), 400
 
@@ -1381,8 +1364,6 @@ def disk_toplevel_route():
         return jsonify({"status": "error", "message": res}), 500
     return jsonify({"status": "ok", "dirs": res})
 
-
-# ── Media library (whole floppy/ISO/hdd images dropped into /testsrc/images) ───
 
 def _load_medialibhelpers():
     """Load the project's medialibhelpers module fresh. Returns (module, error)."""
@@ -1434,8 +1415,7 @@ def update_media_route():
 
 @app.route("/api/forget_media", methods=["POST"])
 def forget_media_route():
-    """Drop the index row for an item whose file is gone. Body: {"id"}.
-    Never touches files on disk — index only."""
+    """Drop the index row for an item whose file is gone. Body: {"id"}. Index only."""
     data = request.json or {}
     mod, err = _load_medialibhelpers()
     if err:
@@ -1448,8 +1428,7 @@ def forget_media_route():
 
 @app.route("/api/export_media", methods=["POST"])
 def export_media_route():
-    """Copy a floppy from the library into a project dir. Body:
-    {"id", "testlist_path" or "dir", optional "dest_name","overwrite"}."""
+    """Copy a library floppy into a project dir. Body: {"id", "testlist_path" | "dir", optional "dest_name","overwrite"}."""
     data = request.json or {}
     mod, err = _load_medialibhelpers()
     if err:
@@ -1467,7 +1446,6 @@ def export_media_route():
     return jsonify({"status": "ok" if ok else "error", "message": msg}), (200 if ok else 500)
 
 
-# liveview helper
 @app.route("/instances")
 @nav("Instances")
 def instances_page():
@@ -1488,10 +1466,6 @@ def info_page():
     return render_template("info.html", content=render_info_markup(raw))
 
 
-
-
-
-# testbuilder helpers
 def get_dynamic_action_schema(output_data):
     return {
         func_name: output_data["schemas"].get(func_name, {})
@@ -1509,12 +1483,12 @@ def sync_test_data(module_name, new_steps, new_build_config):
         return False, f"File not found on disk: {file_path}"
 
     try:
-        updates = {**new_build_config, "steps": new_steps}
+        updates = {k: v for k, v in {**new_build_config, "steps": new_steps}.items()
+                   if k != "snap_registry"}
         update_config_in_file(file_path, updates)
         return True, "Successfully synced steps and build config to disk"
     except Exception as e:
         return False, str(e)
-
 
 
 app.register_blueprint(api_v1)
@@ -1527,7 +1501,7 @@ if os.path.isfile(route_file):
     spec.loader.exec_module(module)
     app.jinja_loader = ChoiceLoader([
         app.jinja_loader,
-        FileSystemLoader("/testsrc/flasktemplates"),
+        FileSystemLoader(testsrcpaths.FLASKTEMPLATES),
     ])
     if hasattr(module, 'register_routes'):
         module.register_routes(app)
@@ -1541,4 +1515,9 @@ if __name__ == "__main__":
         nodestatus.start_reporter_thread()
     except Exception as e:
         print(f"nodestatus reporter not started: {e}")
+    try:
+        import clusterhelper
+        clusterhelper.start_thread()
+    except Exception as e:
+        print(f"cluster worker not started: {e}")
     app.run(host="0.0.0.0", port=8080, debug=True, use_reloader=False)

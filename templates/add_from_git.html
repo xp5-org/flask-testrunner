@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+
+{% block content %}
+<h2>Add project from git</h2>
+<p style="max-width:48em;">Fetches the repository into a staging area first, so the size and file count below are real.
+   Nothing lands in sourcedir until you confirm.</p>
+
+<div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:0 0 12px;">
+    <input id="g-url" size="60" placeholder="https://github.com/owner/repo.git" value="{{ url }}"
+           autocomplete="off" spellcheck="false">
+    <input id="g-name" size="20" placeholder="directory name (optional)" autocomplete="off" spellcheck="false">
+    <label><input id="g-full" type="checkbox"> full history</label>
+    <button id="g-inspect" type="button">Inspect</button>
+    <a href="/">Cancel</a>
+</div>
+<div id="g-msg" style="margin:0 0 12px;"></div>
+
+<table id="g-info" hidden style="border-collapse:collapse;">
+    <tbody></tbody>
+</table>
+<p id="g-actions" hidden style="margin-top:12px;">
+    <button id="g-clone" type="button">Clone into sourcedir</button>
+    <button id="g-discard" type="button">Discard</button>
+</p>
+
+<script>
+let staged = null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmt = n => {
+    const u = ["B", "KiB", "MiB", "GiB"]; let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i ? n.toFixed(1) : n) + " " + u[i];
+};
+
+function msg(html, bad) { $("g-msg").innerHTML = bad ? `<span style="color:#b00;">${html}</span>` : html; }
+
+function reset() {
+    staged = null;
+    $("g-info").hidden = true;
+    $("g-actions").hidden = true;
+}
+
+async function api(path, opts) {
+    const res = await fetch("/api/v1" + path, opts);
+    const d = await res.json();
+    if (!res.ok) throw new Error((d.error && d.error.message) || res.statusText);
+    return d.data;
+}
+
+async function inspect() {
+    const url = $("g-url").value.trim();
+    if (!url) { msg("Enter a git URL.", true); return; }
+    if (staged) { api("/git/stage/" + staged.token, { method: "DELETE" }).catch(() => {}); }
+    reset();
+    $("g-inspect").disabled = true;
+    msg("Fetching… large repositories can take a few minutes.");
+    try {
+        const d = await api("/git/inspect", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url, name: $("g-name").value.trim() || undefined, depth: $("g-full").checked ? 0 : 1 }),
+        });
+        staged = d;
+        const rows = [
+            ["URL", esc(d.url)],
+            ["Branch / commit", `${esc(d.branch)} @ ${esc(d.commit)} (${d.depth ? "latest commit only" : "full history"})`],
+            ["Download size", `${fmt(d.download_bytes)} (${d.download_bytes.toLocaleString()} bytes)`],
+            ["File count", d.file_count.toLocaleString()],
+            ["Size on disk (files)", fmt(d.tree_bytes)],
+            ["Clones into", esc(d.dest)],
+            ["Test container", d.has_testparent ? "yes (__testparent__.py found)"
+                                                  : "no __testparent__.py in the tree; it will not register as a container"],
+        ];
+        $("g-info").querySelector("tbody").innerHTML = rows.map(r =>
+            `<tr><th style="text-align:left; padding:3px 14px 3px 0;">${r[0]}</th><td>${r[1]}</td></tr>`).join("");
+        $("g-info").hidden = false;
+        if (d.dest_exists) {
+            msg(`${esc(d.dest)} already exists. Choose another directory name and inspect again.`, true);
+        } else {
+            msg(`Fetched in ${d.took_ms} ms.`);
+            $("g-actions").hidden = false;
+        }
+    } catch (e) {
+        msg("Inspect failed: " + esc(e.message), true);
+    } finally {
+        $("g-inspect").disabled = false;
+    }
+}
+
+async function cloneIt() {
+    $("g-clone").disabled = true;
+    msg("Checking out…");
+    try {
+        const d = await api("/git/clone", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: staged.token, name: staged.name }),
+        });
+        staged = null;
+        $("g-actions").hidden = true;
+        const added = (d.scan && d.scan.added) || [];
+        msg(`Cloned to ${esc(d.dest)}. ` + (added.length
+            ? `Registered: ${added.map(a => esc(a.container || a.dir)).join(", ")}. `
+            : "No new container registered. ") + `<a href="/">Back to the list</a>`);
+    } catch (e) {
+        msg("Clone failed: " + esc(e.message), true);
+    } finally {
+        $("g-clone").disabled = false;
+    }
+}
+
+async function discard() {
+    if (staged) await api("/git/stage/" + staged.token, { method: "DELETE" }).catch(() => {});
+    reset();
+    msg("Discarded.");
+}
+
+$("g-inspect").onclick = inspect;
+$("g-clone").onclick = cloneIt;
+$("g-discard").onclick = discard;
+$("g-url").addEventListener("keydown", e => { if (e.key === "Enter") inspect(); });
+</script>
+{% endblock %}

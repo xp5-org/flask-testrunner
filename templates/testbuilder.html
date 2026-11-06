@@ -36,6 +36,24 @@ body {
 }
 
 /* The highlight rectangle */
+.step.unsaved { border-left: 4px solid #e8820c; }
+/* drag & drop reordering */
+.step[draggable="true"], .plan-band[draggable="true"] { cursor: grab; }
+.step.dragging, .plan-band.dragging { opacity: 0.4; }
+.step.drop-before, .plan-band.drop-before { box-shadow: 0 -3px 0 0 #007bff; }
+.step.drop-after,  .plan-band.drop-after  { box-shadow: 0  3px 0 0 #007bff; }
+/* VM configs (vmconfig.py) */
+.vm-panel { border: 1px solid #c9d8e8; border-radius: 4px; margin: 0 0 10px 0; background: #f8fbfe; }
+.vm-panel-head { font-size: 0.8em; font-weight: bold; color: #2c5d8f; padding: 4px 8px; border-bottom: 1px solid #c9d8e8; }
+.vm-dict { width: 100%; border-collapse: collapse; font-size: 0.8em; }
+.vm-dict th { text-align: left; color: #777; font-weight: normal; padding: 2px 6px; }
+.vm-dict td { padding: 1px 6px; border-top: 1px solid #eef2f6; }
+.vm-dict td input { width: 100%; box-sizing: border-box; font-size: 1em; }
+.vm-dict .vm-del { border: none; background: none; color: #b33; cursor: pointer; }
+.vm-add { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 8px; font-size: 0.8em; }
+.vm-add input { font-size: 1em; }
+#tb-vm select { max-width: 260px; }
+.unsaved-mark { color:#e8820c; margin-left:6px; font-size:0.9em; }
 .step.selected {
     border: 2px solid #007bff;
     background-color: #e7f3ff;
@@ -163,11 +181,28 @@ body {
 
     <!-- Dual-mode bar: Offline edit (the .py / the draft) vs Live run (a run of
          this test is up). Driven by static/livebuilder.js. -->
-    <div id="lv-modebar">
-        <div class="lv-seg">
-            <button id="lv-btn-offline" class="on" onclick="Live.setMode(false)">Offline edit</button>
-            <button id="lv-btn-live" onclick="Live.setMode(true)" disabled title="no run of this test is live">Live run</button>
-        </div>
+    <!-- Row A: always-visible action bar (page body never scrolls; only the
+         panes below do). Save / load / view / version info live here, apart
+         from the run controls in #lv-modebar. -->
+    <div id="tb-actionbar">
+        <button onclick="saveAndSync()" data-testid="save-sync-btn" class="tb-save">Save &amp; Sync<span id="tb-unsaved" class="tb-unsaved" style="display:none"></span></button>
+        <span class="tb-sep"></span>
+        <span class="tb-grp" id="tb-load">
+
+            <select id="system-filter" title="filter by system" style="max-width:110px;" name="system_filter" data-testid="system-select" aria-label="Filter by System" onchange="renderTests(this.value)">
+                <option value="all">All Systems</option>
+            </select>
+            <select id="tl-parent" data-testid="parent-select" aria-label="Parent container" onchange="onParentPick()" style="max-width:200px;"></select>
+            <select id="tl-list" data-testid="test-select-list" aria-label="Testlist" onchange="onListPick()" style="max-width:260px;"></select>
+            <select id="testlist" name="source_test" data-testid="test-select" onchange="updateFields()" style="display:none"></select>
+            <input type="text" id="test-search" data-testid="test-search"
+                oninput="renderTests(document.getElementById('system-filter').value)"
+                style="padding:2px 4px; min-width:110px; width:130px;" placeholder="search">
+        
+        </span>
+        <button id="view-detail-btn" onclick="viewTestDetail()" disabled title="open this testlist's detail page">View testlist</button>
+        <span class="tb-sep"></span>
+        <span class="tb-grp">
         <span class="lv-lbl">Active version:</span>
         <select id="lv-version" onchange="Live.chooseVersion(this.value)" disabled>
             <option value="lkg">Last-known-good (.py)</option>
@@ -179,6 +214,50 @@ body {
         <button id="lv-promote" onclick="Live.promote()" disabled title="write the draft into the .py">Promote draft</button>
         <button id="lv-discard" onclick="Live.discard()" disabled>Discard draft</button>
         <span id="lv-draft-badge" class="lv-badge" style="display:none"></span>
+        </span>
+    </div>
+    <div id="lv-modebar">
+        <!-- Build A/B toggle: only for a testlist the container's A/B pins
+             apply to (GET /tests/<id>/ab), and shown in every view. Picks which slot's latest report the
+             report view shows, and what Run launches (Run A / Run
+             B, or Build A / Build B for a build tool). livebuilder.js
+             loadAb / renderAb / setSlot. -->
+        <span id="lv-ab" style="display:none">
+            <span class="lv-lbl" style="margin-left:0">build</span>
+            <span class="lv-seg lv-ab-seg">
+            </span>
+            <span id="lv-ab-info" class="lv-ab-info"></span>
+        </span>
+        <div class="lv-seg">
+            <button id="lv-btn-offline" class="on" onclick="Live.setMode(false)">Offline edit</button>
+            <button id="lv-btn-live" onclick="Live.setMode(true)" disabled title="no run of this test is live">Live run</button>
+        </div>
+        <button id="lv-btn-report" onclick="Live.toggleReportView()" aria-pressed="false"
+                title="when no run is live, show the selected step's screenshot from the latest report">Report view: OFF</button>
+        <span id="tb-reparch" class="lv-lbl" style="display:none"
+              title="which host arch's report the report view works through: the newest report from a host of that arch, so a newer run on another arch doesn't hide it. Lists only arches the selected build slot has reports from">
+            arch
+            <select id="tb-rep-arch" onchange="Live.setRepArch(this.value)"><option value="">newest</option></select>
+        </span>
+        <span id="tb-reppick" class="lv-lbl" style="display:none"
+              title="which report the report view works through: the newest, or an older run -- e.g. one that got past the pause the newest stopped at">
+            report
+            <select id="tb-rep-pick" onchange="Live.setRepPick(this.value)"><option value="">newest</option></select>
+        </span>
+        <span id="tb-repwhich" class="lv-repwhich" style="display:none"></span>
+        <span id="tb-repcols" class="lv-lbl" style="display:none">
+            <label><input type="checkbox" id="tb-col-pf" onchange="Live.setReportCols()"> P/F</label>
+            <label><input type="checkbox" id="tb-col-time" onchange="Live.setReportCols()"> time</label>
+        </span>
+        <!-- VM configs (vmconfig.py): a vm_matrix test picks which VM config
+             Run uses (POST /runs "cell"); a VM config can save its VM dir's
+             nvr/ as its seed. renderVmBar / saveVmSeed. -->
+        <span id="tb-vm" style="display:none">
+            <span class="lv-lbl" id="tb-vm-lbl">VM</span>
+            <select id="tb-vm-cell" title="which VM config this run boots (the test's vm_matrix)"></select>
+            <button id="tb-vm-seed" type="button" onclick="saveVmSeed()"
+                    title="copy this VM config's VM dir nvr/ (CMOS, flash) into its vm_seed, so every later run -- its own and every test's that runs on it -- starts from this BIOS setup. 86Box writes nvr/ when it exits: stop the VM first.">Save NVR as seed</button>
+        </span>
         <span style="flex:1"></span>
         <span class="lv-lbl">mode</span>
         <select id="lv-run-mode"><option value="auto">auto</option><option value="step">single-step</option></select>
@@ -190,17 +269,21 @@ body {
     </div>
     <div id="lv-ctl" style="display:none">
         <span id="lv-state" class="lv-state"></span>
+        <button id="lv-stepback" title="wind the testlist back one step: the last step that ran runs next">&#9194; Step back</button>
+        <label id="lv-stepback-lock" class="lv-steplock" title="also roll the guest back: jump to the nearest earlier snapshot, steps and guest together (QEMU, snapshots on)"><input type="checkbox" id="lv-stepback-snap"> &#128274; snap</label>
         <button data-cmd="resume" class="lv-go">&#9654;&#9654; Resume</button>
         <button data-cmd="step">Step</button>
         <button data-cmd="retry">Retry</button>
         <button data-cmd="run_to" title="run until the selected pending step">Run to selected</button>
         <button data-cmd="pause">Pause</button>
         <button data-cmd="stop" class="lv-stop" title="skip the rest, run teardown steps">Stop</button>
-        <button data-cmd="abandon" title="skip everything, leave instances up">Abandon</button>
+        <button data-cmd="abandon" title="stop, run teardown, and discard this run: no report is saved (Stop keeps the results)">Abandon</button>
         <span style="flex:1"></span>
         <span id="lv-timer" class="lv-timer"></span>
         <button data-timeout="15">+15m</button><button data-timeout="60">+1h</button><button data-timeout="0">&#8734;</button>
     </div>
+    <!-- QEMU snapshot timeline for the live run (livebuilder.js renderSnapBar) -->
+    <div id="lv-snapbar" style="display:none"></div>
     <div id="lv-faultline" style="display:none"></div>
     <div id="lv-warnline" style="display:none"></div>
 
@@ -209,21 +292,23 @@ body {
         <!-- Timeline sidebar -->
         <div id="timeline" style="width:350px; border-right:1px solid #ccc; position:relative; padding:20px 10px 20px 60px; overflow-y:auto; background:#f4f4f4;">
             <div id="line" style="position:absolute; left:30px; top:0; bottom:0; width:2px; background:#bbb;"></div>
-            <div style="display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap;">
-                <button onclick="saveAndSync()" data-testid="save-sync-btn" style="background:#28a745;color:white;border:none;border-radius:4px;padding:6px 10px;">Save &amp; Sync</button>
-                <button id="view-detail-btn" onclick="viewTestDetail()" disabled
-                        style="background:#6c757d;color:white;border:none;border-radius:4px;padding:6px 10px;">View Test Details</button>
-            </div>
             <div id="plan-bar" style="display:none; margin-bottom:10px; padding:6px 8px;
                  border:1px solid #cfd8e3; border-radius:4px; background:#eef3f9; font-size:0.72em;">
                 <div id="plan-bar-summary" style="color:#33506e;"></div>
                 <div style="display:flex; gap:4px; margin-top:6px; flex-wrap:wrap; align-items:center;">
                     <span style="color:#7a8ba0;">promote</span>
-                    <input id="promote-from" type="number" min="1" style="width:44px;" title="first entry">
+                    <input id="promote-from" type="number" min="1" style="width:44px;" title="first step, numbered as on the cards">
                     <span style="color:#7a8ba0;">to</span>
-                    <input id="promote-to" type="number" min="1" style="width:44px;" title="last entry">
+                    <input id="promote-to" type="number" min="1" style="width:44px;" title="last step, numbered as on the cards">
                     <input id="promote-id" type="text" placeholder="template_id" style="width:96px;">
                     <button onclick="promoteRange()" style="padding:2px 8px;">Save as template</button>
+                </div>
+                <div style="display:flex; gap:4px; margin-top:6px; flex-wrap:wrap; align-items:center;">
+                    <span style="color:#7a8ba0;">insert</span>
+                    <select id="use-tid" style="max-width:150px;" title="an existing template from this container's __testplan__.py"></select>
+                    <span style="color:#7a8ba0;">after step</span>
+                    <input id="use-after" type="number" min="0" style="width:44px;" title="step number as on the cards; 0 = at the top, empty = at the end">
+                    <button onclick="insertTemplateRef()" style="padding:2px 8px;">Insert template</button>
                 </div>
             </div>
             <div id="plan-edit-bar" style="display:none; margin-bottom:10px; padding:6px 8px;
@@ -243,7 +328,9 @@ body {
                     <button onclick="cancelPlanEdit()" style="padding:3px 10px;">Cancel</button>
                 </div>
             </div>
-            <div style="font-size:0.7em; color:#888; margin-bottom:4px;">Pause on</div>
+            <!-- CONFIG["snapshots"] / ["snapshot_every_step"] -- QEMU tests only (livebuilder.js) -->
+            <div id="snap-cfg" style="display:none"></div>
+            <div id="steps-colhead" style="font-size:0.7em; color:#888; margin-bottom:4px;">Pause on</div>
             <div id="steps"></div>
         </div>
 
@@ -254,23 +341,6 @@ body {
 
             <!-- Controls at top of builder -->
 <div id="controls" style="flex-shrink:0; padding:20px; border-bottom:1px solid #eee; display:flex; flex-direction:column; gap:10px;">
-
-    <div class="row" style="display:flex; gap:20px; flex-wrap:wrap;">
-        <div class="group">
-            <label for="system-filter">System:</label>
-            <select id="system-filter" name="system_filter" data-testid="system-select" aria-label="Filter by System" onchange="renderTests(this.value)">
-                <option value="all">All Systems</option>
-            </select>
-
-            <label for="testlist" style="margin-left: 15px;">Source Test:</label>
-            <select id="testlist" name="source_test" data-testid="test-select" onchange="updateFields()"></select>
-
-            <label for="test-search" style="margin-left: 15px;">Search:</label>
-            <input type="text" id="test-search" data-testid="test-search"
-                oninput="renderTests(document.getElementById('system-filter').value)"
-                style="padding:4px; min-width:160px;">
-        </div>
-    </div>
 
     <div class="row" style="display:flex; gap:20px; flex-wrap:wrap;">
         <div class="group">
@@ -338,6 +408,14 @@ body {
                                 <tbody></tbody>
                             </table>
                         </div>
+
+                        <label for="step-title" style="margin-top:6px;">
+                            <strong>Step title:</strong>
+                        </label>
+                        <input id="step-title" data-testid="step-title" type="text"
+                            placeholder="short label shown in the step matrix and run log"
+                            style="width:100%; box-sizing:border-box; padding:4px 6px; font-family:inherit;
+                                   font-size:0.9em; border:1px solid #ccc; border-radius:4px;">
 
                         <label for="step-description" style="margin-top:6px;">
                             <strong>Step notes:</strong>
@@ -420,11 +498,7 @@ body {
 
 </div>
 
-<div id="config-dir" style="display:flex; flex-direction:column; margin-top:10px;">
-    <label style="margin-bottom:5px;"><strong>Structure/Paths (Read-only):</strong></label>
-    <textarea id="structure-display" readonly
-              style="height: 150px; width:100%; background:#f9f9f9; font-family:monospace; font-size:0.8em; border:1px solid #ccc; border-radius:4px; padding:10px; box-sizing:border-box; overflow:auto;"></textarea>
-</div>
+
 
 <style>
     .spreadsheet { display: table; width: 100%; border-collapse: collapse; font-family: sans-serif; }
@@ -513,9 +587,17 @@ body {
 const State = {
     currentSelectedAction: null,
     initialTestId: "{{ initial_testid or '' }}",
+    // ?plan=<template|matrix>:<id> opens that plan item's own steps once the
+    // test (or ?container=, for an item no test uses) has loaded.
+    initialPlan: new URLSearchParams(location.search).get("plan") || "",
+    initialContainer: new URLSearchParams(location.search).get("container") || "",
     schema: {{ schema|tojson }},
     steps: [],
     selectedIndex: null,
+    // Step objects edited in memory but not yet saved (marked on the cards).
+    // Keyed by object, not index, so add/delete/move can't misplace the mark.
+    dirty: new Set(),
+    formTouched: false,    // the param/notes form was edited since it was loaded
     allTestData: [],
     currentConfig: {},
     injectedKeys: new Set(),
@@ -528,9 +610,13 @@ const State = {
     // "this band is steps 13-24", since those are the numbers the runner and
     // the report use, and they are not the entry numbers.
     expanded: [],          // steps as the runner will see them
+    // Reference entry OBJECT -> the expanded steps it produced at load. Keyed
+    // by object, not position, so inserting/moving/deleting entries in the
+    // editor can't make a band claim some other entry's expansion.
+    refExpansion: new Map(),
     plan: null,            // container's templates/matrices/machines
     hasReferences: false,
-    openBands: new Set(),  // entry indices whose expansion is unfolded
+    openBands: new Set(),  // reference entry objects whose expansion is unfolded
     modal: null,           // {kind, index, draft} while the overlay is open
 
     containerId: null,     // container the loaded test belongs to
@@ -549,7 +635,6 @@ const DOM = {
     actionSearch: document.getElementById("action-search"),
     paramTableBody: document.querySelector("#param-table tbody"),
     configContainer: document.getElementById('dynamic-config-container'),
-    structureDisplay: document.getElementById('structure-display'),
     systemFilter: document.getElementById('system-filter'),
 //    output: document.getElementById("output"),
     stepsContainer: document.getElementById("steps"),
@@ -561,6 +646,7 @@ const DOM = {
     description: document.getElementById('test-description'),
     descriptionStatus: document.getElementById('description-status'),
     stepDescription: document.getElementById('step-description'),
+    stepTitle: document.getElementById('step-title'),
     tags: document.getElementById('test-tags'),
     tagsStatus: document.getElementById('tags-status'),
     testSearch: document.getElementById('test-search')
@@ -745,12 +831,32 @@ async function loadTests() {
                                        || t.id === State.initialTestId);
             if (target) {
                 DOM.testListSel.value = target.module;
-                updateFields();  // handles both steps and config now
+                syncPickers();
+                await updateFields();  // handles both steps and config now
             }
         }
+        await openInitialPlanItem();
     } catch (e) {
         console.error("Failed to load tests", e);
     }
+}
+
+async function openInitialPlanItem() {
+    if (!State.initialPlan) return;
+    const sep  = State.initialPlan.indexOf(":");
+    const kind = State.initialPlan.slice(0, sep);
+    const name = State.initialPlan.slice(sep + 1);
+    State.initialPlan = "";             // once: a later test switch must not reopen it
+    if (sep < 1 || !name || !["template", "matrix"].includes(kind)) {
+        alert(`Bad ?plan= link "${kind}:${name}" — expected template:<id> or matrix:<id>.`);
+        return;
+    }
+    const container = State.containerId || State.initialContainer;
+    if (!container) {
+        alert(`Can't open ${kind} "${name}": no test or ?container= in the link.`);
+        return;
+    }
+    await openPlanItem(container, kind, name);
 }
 
 async function fetchBuildConfig(testModule) {
@@ -761,6 +867,7 @@ async function fetchBuildConfig(testModule) {
         if (res.data && res.data.config) {
             State.currentConfig = res.data.config;
             renderConfigEditor(res.data.config);
+            renderVmBar(res.data.config, testModule);
             injectMissingParamKeys();  // <-- add this
             renderDiskAssembly();
         }
@@ -809,9 +916,182 @@ function onTagsInput() {
 }
 window.onTagsInput = onTagsInput;
 
+/* ── VM configs (vmconfig.py) ───────────────────────────────────────────
+   box_cfg: the 86Box cfg as {section: {key: value}} -- a VM config's machine,
+   or the part of it a vm_matrix test owns (ports, payload floppy).
+   vm_meta: a VM config's queryable scalars (cpu_class, uart, ...). Both are
+   edited here as tables and written back as dicts by sendSteps. */
+function renderVmPanels(config) {
+    const isVm = !!config.vm_config;
+    if (!isVm && config.box_cfg === undefined && config.vm_meta === undefined) return;
+    if (config.box_cfg !== undefined || isVm)
+        DOM.configContainer.appendChild(dictPanel("box_cfg", "86Box cfg (box_cfg)", true, isVm));
+    if (isVm)
+        DOM.configContainer.appendChild(dictPanel("vm_meta", "VM meta (vm_meta: queryable)", false, false));
+}
+
+/* 86box.cfg keys 86Box reads, per section (load_* in 86Box src/config.c),
+   offered by box_cfg's add row. A key left out of box_cfg is not "off":
+   86Box picks its own default, e.g. no Storage controllers.hdc_1 means the
+   machine's internal HDC, so write "none" to get no controller. */
+const BOX_CFG_KEYS = {
+    "Machine": ["machine", "cpu_family", "cpu_speed", "cpu_multi", "cpu_use_dynarec", "cpu_waitstates", "fpu_type", "fpu_softfloat", "mem_size", "time_sync", "pit_mode"],
+    "Video": ["gfxcard", "gfxcard_2", "voodoo", "8514a", "xga"],
+    "Input devices": ["keyboard_type", "mouse_type", "tablet_type", "joystick_type"],
+    "Sound": ["sndcard", "sndcard2", "midi_device", "mpu401_standalone", "fm_driver"],
+    "Network": ["net_01_card", "net_01_net_type", "net_01_host_device", "net_01_link"],
+    "Ports (COM & LPT)": ["serial1_enabled", "serial1_device", "serial2_enabled", "serial2_device", "lpt1_enabled", "lpt1_device", "gameport1_enabled"],
+    "Storage controllers": ["fdc", "hdc_1", "hdc_2", "scsicard_1", "cdrom_interface", "cassette_enabled"],
+    "Hard disks": ["hdd_01_parameters", "hdd_01_fn", "hdd_01_speed", "hdd_01_ide_channel", "hdd_01_xta_channel", "hdd_01_mfm_channel"],
+    "Floppy and CD-ROM drives": ["fdd_01_type", "fdd_01_fn", "fdd_01_turbo", "fdd_01_writeprot", "fdd_02_type", "fdd_02_fn", "fdd_02_turbo", "cdrom_01_parameters", "cdrom_01_image_path"],
+    "Other peripherals": ["isartc_type", "isamem1_type", "postcard_enabled"],
+    "General": ["vid_renderer"],
+};
+
+function dictPanel(key, title, twoLevel, withImport) {
+    const wrap = document.createElement("div");
+    wrap.className = "vm-panel";
+    const obj = State.currentConfig[key] = (typeof State.currentConfig[key] === "object" && State.currentConfig[key]) || {};
+    const rows = [];
+    if (twoLevel) Object.entries(obj).forEach(([sec, ent]) =>
+        Object.entries(ent || {}).forEach(([k, v]) => rows.push([sec, k, v])));
+    else Object.entries(obj).forEach(([k, v]) => rows.push([null, k, v]));
+    const head = twoLevel ? "<th>section</th><th>key</th><th>value</th><th></th>" : "<th>key</th><th>value</th><th></th>";
+    wrap.innerHTML = `<div class="vm-panel-head">${escHtml(title)}</div>
+        <table class="vm-dict"><thead><tr>${head}</tr></thead><tbody>${rows.map((r, i) =>
+            `<tr data-i="${i}">${twoLevel ? `<td>${escHtml(r[0])}</td>` : ""}<td><code>${escHtml(r[1])}</code></td>
+             <td><input value="${escHtml(r[2] ?? "")}" data-i="${i}"></td>
+             <td><button type="button" class="vm-del" data-i="${i}" title="remove">✖</button></td></tr>`).join("")}
+        </tbody></table>
+        <div class="vm-add">${twoLevel ? `<input class="vm-add-sec" placeholder="section, e.g. Machine" list="vm-sections-${key}">
+            <datalist id="vm-sections-${key}">${[...new Set([...Object.keys(obj), ...Object.keys(BOX_CFG_KEYS)])].map(x => `<option value="${escHtml(x)}">`).join("")}</datalist>` : ""}
+            <input class="vm-add-key" placeholder="key" list="vm-keys-${key}"><datalist id="vm-keys-${key}"></datalist><input class="vm-add-val" placeholder="value">
+            <button type="button" class="vm-add-btn">add</button>
+            ${withImport ? `<span class="vm-import"><input class="vm-imp-dir" placeholder="import 86box.cfg from VM dir" list="vm-dirs-dl" size="34">
+            <datalist id="vm-dirs-dl"></datalist><button type="button" class="vm-imp-btn">Import</button></span>` : ""}
+        </div>`;
+    const setVal = (r, v) => {
+        if (twoLevel) obj[r[0]][r[1]] = v; else obj[r[1]] = coerceScalar(v);
+        State.currentConfig[key] = obj;
+    };
+    wrap.querySelectorAll("tbody input").forEach(inp => inp.addEventListener("input", (e) => {
+        setVal(rows[+inp.dataset.i], e.target.value);
+    }));
+    wrap.querySelectorAll(".vm-del").forEach(btn => btn.onclick = () => {
+        const r = rows[+btn.dataset.i];
+        if (twoLevel) { delete obj[r[0]][r[1]]; if (!Object.keys(obj[r[0]]).length) delete obj[r[0]]; }
+        else delete obj[r[1]];
+        renderConfigEditor(State.currentConfig);
+    });
+    const addSec = wrap.querySelector(".vm-add-sec");
+    if (addSec) addSec.addEventListener("input", () => {
+        const have = obj[addSec.value.trim()] || {};
+        wrap.querySelector(`#vm-keys-${key}`).innerHTML = (BOX_CFG_KEYS[addSec.value.trim()] || [])
+            .filter(k => !(k in have)).map(k => `<option value="${escHtml(k)}">`).join("");
+    });
+    wrap.querySelector(".vm-add-btn").onclick = () => {
+        const k = wrap.querySelector(".vm-add-key").value.trim();
+        const v = wrap.querySelector(".vm-add-val").value;
+        if (!k) return;
+        if (twoLevel) {
+            const sec = wrap.querySelector(".vm-add-sec").value.trim();
+            if (!sec) return alert("section?");
+            (obj[sec] = obj[sec] || {})[k] = v;
+        } else obj[k] = coerceScalar(v);
+        renderConfigEditor(State.currentConfig);
+    };
+    if (withImport) {
+        const dl = wrap.querySelector("#vm-dirs-dl");
+        fetch(`/api/v1/containers/${encodeURIComponent(vmContainerOf())}/vmdirs`).then(r => r.ok ? r.json() : null)
+            .then(j => { if (j && dl) dl.innerHTML = j.data.dirs.map(x => `<option value="${escHtml(x)}">`).join(""); })
+            .catch(() => {});
+        wrap.querySelector(".vm-imp-btn").onclick = async () => {
+            const dir = wrap.querySelector(".vm-imp-dir").value.trim();
+            if (!dir) return;
+            try {
+                const r = await fetch(`/api/v1/vmconfigs/import?vm_dir=${encodeURIComponent(dir)}`);
+                const j = await r.json();
+                if (!r.ok) throw new Error(j.error ? j.error.message : r.status);
+                if (Object.keys(obj).length && !confirm(`Replace box_cfg with ${j.data.cfg_path}?`
+                        + (j.data.nvr_files.length ? `\n(its nvr/ holds ${j.data.nvr_files.join(", ")} -- copy those into vm_seed/nvr to keep that BIOS setup)` : "")))
+                    return;
+                State.currentConfig[key] = j.data.box_cfg;
+                renderConfigEditor(State.currentConfig);
+            } catch (e) { alert("Import failed: " + e.message); }
+        };
+    }
+    return wrap;
+}
+
+function coerceScalar(v) {
+    // vm_meta values are scalars: keep numbers numeric so where-filters on
+    // them read naturally; everything else stays text.
+    return (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim())) ? Number(v) : v;
+}
+
+function vmContainerOf() {
+    // container id of the selected testlist (module is DOM.testListSel's value)
+    const t = (DOM.testListSel && DOM.testListSel.value) || "";
+    const sel = (State.allTestData || []).find(x => x.module === t);
+    return sel ? sel.container_id : "";
+}
+
+async function renderVmBar(config, testModule) {
+    const bar = document.getElementById("tb-vm");
+    if (!bar) return;
+    const sel = document.getElementById("tb-vm-cell");
+    const seed = document.getElementById("tb-vm-seed");
+    sel.innerHTML = "";
+    sel.style.display = "none";
+    seed.style.display = "none";
+    bar.style.display = "none";
+    if (config.vm_config) {
+        bar.style.display = "";
+        seed.style.display = "";
+        document.getElementById("tb-vm-lbl").textContent = `VM ${config.vm_id || ""}`;
+        return;
+    }
+    if (!config.vm_matrix) return;
+    bar.style.display = "";
+    sel.style.display = "";
+    document.getElementById("tb-vm-lbl").textContent = "VM";
+    try {
+        const r = await fetch(`/api/v1/tests/${encodeURIComponent(testModule)}/cells`);
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error ? j.error.message : r.status);
+        const def = j.data.default;
+        sel.innerHTML = j.data.cells.map(c =>
+            `<option value="${escHtml(c.cell)}" ${c.cell === def ? "selected" : ""}>${escHtml(c.cell)}${c.cell === def ? " (default)" : ""}${c.latest ? " · " + escHtml(c.latest.status) : ""}</option>`).join("");
+    } catch (e) {
+        sel.innerHTML = `<option value="">VM configs: ${escHtml(e.message)}</option>`;
+    }
+}
+window.renderVmBar = renderVmBar;
+
+async function saveVmSeed(force) {
+    const t = DOM.testListSel.value;
+    if (!t) return;
+    try {
+        const r = await fetch(`/api/v1/vmconfigs/${encodeURIComponent(t)}/seed`, {
+            method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify(force ? {force: true} : {})});
+        const j = await r.json();
+        if (r.status === 409 && !force) {
+            if (confirm(j.error.message + "\n\nSave the current nvr/ anyway?")) return saveVmSeed(true);
+            return;
+        }
+        if (!r.ok) throw new Error(j.error ? j.error.message : r.status);
+        alert(`Seed saved: ${j.data.files.join(", ")}\n-> ${j.data.seed}`);
+    } catch (e) { alert("Save NVR as seed failed: " + e.message); }
+}
+window.saveVmSeed = saveVmSeed;
+
 function renderConfigEditor(config) {
     DOM.configContainer.innerHTML = '';
-    const metaKeys = ['structure', 'steps', 'paths', 'description', 'tags'];
+    State.badJson = new Set();
+    // box_cfg (86Box cfg as {section: {key: value}}) and vm_meta (VM config
+    // scalars) are edited in their own tables below, not as one JSON line.
+    const metaKeys = ['structure', 'steps', 'paths', 'description', 'tags', 'box_cfg', 'vm_meta'];
     const viewOnly = {};
 
     const originalKeys = [];
@@ -842,14 +1122,25 @@ function renderConfigEditor(config) {
             <div class="cell">
                 <input type="text" class="config-field" data-key="${key}"
                     placeholder="${isInjected ? 'missing — fill in or leave blank' : ''}"
-                    value='${(typeof val === 'object' && val !== null) ? JSON.stringify(val) : (val ?? "")}'>
+                    value="${escHtml((typeof val === 'object' && val !== null) ? JSON.stringify(val) : (val ?? ""))}">
             </div>`;
+        const isObj = typeof val === 'object' && val !== null;
         row.querySelector('input').addEventListener('input', (e) => {
             State.currentConfig[key] = e.target.value;
+            // A dict/list key is written back as JSON: refuse to save it as a
+            // plain string when the edit no longer parses (sendSteps checks).
+            if (isObj) {
+                let okJson = true;
+                try { JSON.parse(e.target.value); } catch (err) { okJson = false; }
+                if (okJson) State.badJson.delete(key); else State.badJson.add(key);
+                e.target.style.borderColor = okJson ? '' : '#c0392b';
+                e.target.title = okJson ? '' : 'not valid JSON -- this key holds a dict/list';
+            }
         });
         return row;
     }
 
+    renderVmPanels(config);
     originalKeys.forEach(key => DOM.configContainer.appendChild(makeRow(key, false)));
 
     if (injectedKeys.length) {
@@ -898,7 +1189,6 @@ function renderConfigEditor(config) {
             });
         });
     }
-    DOM.structureDisplay.value = JSON.stringify(viewOnly, null, 4);
 }
 
 function renderTests(filter) {
@@ -926,10 +1216,75 @@ function renderTests(filter) {
         if (test.description) opt.title = test.description;
         DOM.testListSel.add(opt);
     });
+    buildPickers(filtered);
+}
+
+// Source Test is two short dropdowns -- parent container, then the testlist id
+// within it -- instead of one list of long display names. #testlist stays as
+// the hidden source of truth (module path) that the rest of the page reads.
+function splitModule(t) {
+    const m = /^(.*?)\.__testlist__(.+)$/.exec(t.module || '');
+    return m ? [m[1], m[2]] : [t.container_id || '(other)', t.module || t.id];
+}
+function buildPickers(filtered) {
+    const par = document.getElementById('tl-parent');
+    if (!par) return;
+    const groups = {};
+    filtered.forEach(t => { const [p, id] = splitModule(t); (groups[p] = groups[p] || []).push({id, t}); });
+    State.pickerGroups = groups;
+    const keep = par.value;
+    par.innerHTML = "<option value=''>-- parent --</option>";
+    Object.keys(groups).sort().forEach(p => par.add(new Option(`${p} (${groups[p].length})`, p)));
+    par.value = groups[keep] ? keep : '';
+    fillListPicker();
+    syncPickers();
+}
+function fillListPicker() {
+    const par = document.getElementById('tl-parent'), lst = document.getElementById('tl-list');
+    const keep = lst.value;
+    lst.innerHTML = "<option value=''>-- testlist --</option>";
+    (State.pickerGroups[par.value] || []).sort((a, b) => a.id.localeCompare(b.id)).forEach(({id, t}) => {
+        const o = new Option(id, t.module);
+        o.title = (t.id || '') + (t.description ? ' — ' + t.description : '');
+        lst.add(o);
+    });
+    lst.value = keep;
+    if (lst.selectedIndex < 0) lst.value = '';
+}
+// Point the two pickers at whatever #testlist currently holds.
+function syncPickers() {
+    const par = document.getElementById('tl-parent'), lst = document.getElementById('tl-list');
+    if (!par) return;
+    const t = State.allTestData.find(x => x.module === DOM.testListSel.value);
+    if (!t) { lst.value = ''; return; }
+    const [p] = splitModule(t);
+    if (par.value !== p) { par.value = p; fillListPicker(); }
+    lst.value = t.module;
+}
+function onParentPick() {
+    fillListPicker();
+    const lst = document.getElementById('tl-list');
+    // a parent with a single testlist loads straight away
+    if (lst.options.length === 2) { lst.selectedIndex = 1; onListPick(); }
+}
+function onListPick() {
+    const lst = document.getElementById('tl-list');
+    const prev = DOM.testListSel.value;
+    DOM.testListSel.value = lst.value;
+    if (!lst.value) return;
+    updateFields();
+    // updateFields backs out (restores loadedSlug) if the user declines to discard edits
+    if (DOM.testListSel.value !== lst.value) syncPickers();
 }
 
 function renderParamTable(template, current = {}) {
     DOM.paramTableBody.innerHTML = "";
+
+    // test_ocrwordsearch grew a notphrase param; a server that loaded its step
+    // schema before that still lacks it, so always offer the "+ not" row.
+    if (template && 'successphrase' in template && !('notphrase' in template)) {
+        template = Object.assign({}, template, {notphrase: null});
+    }
 
     // Classify param keys for suggestion logic
     const PATH_RE   = /(_path|_dir|_file)$/;
@@ -1133,6 +1488,44 @@ function renderParamTable(template, current = {}) {
             return;
         }
 
+        // successphrase / notphrase hold one phrase or a list of them: extra
+        // inputs (same data-param-key) are added with "+ and" / "+ not" and
+        // getParams() folds them back into a list. whilephrase is the old name
+        // for notphrase, shown only on steps that still carry it.
+        if (key === 'whilephrase' && !(key in current)) return;
+        if (key === 'successphrase' || key === 'notphrase' || key === 'whilephrase') {
+            const label = key === 'successphrase' ? '+ and' : '+ not';
+            const vals = Array.isArray(currentVal) ? currentVal.map(String)
+                : [(currentVal === null || currentVal === undefined || String(currentVal) === 'None') ? '' : String(currentVal)];
+            if (!vals.length) vals.push('');
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+                <td><label for="${inputId}">${escHtml(key)}</label></td>
+                <td><div class="multi-phrase" data-multi-key="${key}"></div>
+                    <button type="button" class="multi-add" style="margin-top:3px;">${label}</button></td>`;
+            const box = tr.querySelector('.multi-phrase');
+            const addInput = (value, first) => {
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex; gap:4px; margin-bottom:3px;';
+                row.innerHTML = `<input type="text" data-param-key="${key}" autocomplete="off"
+                    value="${escHtml(value)}" style="flex:1; box-sizing:border-box;"
+                    placeholder="${first ? '' : (key === 'successphrase' ? 'and also' : 'and not')}">`;
+                const inp = row.querySelector('input');
+                inp.id = first ? inputId : `${inputId}__${box.children.length + 1}`;
+                if (!first) {
+                    const x = document.createElement('button');
+                    x.type = 'button'; x.textContent = '×'; x.title = 'remove';
+                    x.onclick = () => row.remove();
+                    row.appendChild(x);
+                }
+                box.appendChild(row);
+            };
+            vals.forEach((v, i) => addInput(v, i === 0));
+            tr.querySelector('.multi-add').onclick = () => addInput('', false);
+            DOM.paramTableBody.appendChild(tr);
+            return;
+        }
+
         // Decide display value: use currentVal if set, else empty (let placeholder guide)
         const displayVal = (currentVal !== null && currentVal !== undefined
             && String(currentVal) !== 'None' && String(currentVal) !== '')
@@ -1188,6 +1581,15 @@ window.applySuggestion = applySuggestion;
 function updateFields() {
     const slug = DOM.testListSel.value;
     if (!slug) return;
+    commitSelected();
+    if (State.dirty.size && !confirm(`${State.dirty.size} step(s) have unsaved edits. Discard them and load this test?`)) {
+        // put the picker back on the test being edited
+        if (State.loadedSlug) { DOM.testListSel.value = State.loadedSlug; syncPickers(); }
+        return;
+    }
+    State.dirty.clear();
+    State.formTouched = false;
+    State.loadedSlug = slug;
     document.getElementById('view-detail-btn').disabled = false;
     State.injectedKeys.clear();
     State.currentConfig = {};  // clear stale config from previous selection
@@ -1205,6 +1607,8 @@ function updateFields() {
             State.expanded      = data.data.steps_expanded || data.data.steps;
             State.plan          = data.data.plan || null;
             State.hasReferences = !!data.data.has_references;
+            State.refExpansion  = mapRefExpansion(State.steps, State.expanded);
+            State.savedOrder    = State.steps.slice();
             if ((data.data.expansion_notes || []).length) {
                 console.warn("plan expansion notes:", data.data.expansion_notes);
             }
@@ -1284,6 +1688,8 @@ function addStep() {
         action: State.currentSelectedAction, param: getParams(), subaction: "",
         description: getStepDescription(),
     };
+    const title = getStepTitle();
+    if (title) step.title = title;
     // A step added to a template needs an id: that is how a use site's
     // override or skip addresses it, and positional addressing would shift
     // under every later insert.
@@ -1294,6 +1700,39 @@ function addStep() {
     render();
 }
 
+// Fold the open form into State.steps (in memory) when the user moves to
+// another card, so edits accumulate across steps until Save & Sync. Only a
+// form the user actually touched is committed: re-reading an untouched form
+// could change value types and mark the step dirty for nothing.
+function commitSelected() {
+    const idx = State.selectedIndex;
+    if (idx === null || !State.formTouched) return;
+    const prev = State.steps[idx];
+    if (!prev || isPlanRef(prev)) return;
+    const step = {
+        ...prev,
+        action: State.currentSelectedAction,
+        param: getParams(),
+        subaction: "",
+        description: getStepDescription(),
+    };
+    const title = getStepTitle();
+    if (title) step.title = title; else delete step.title;
+    State.formTouched = false;
+    if (JSON.stringify(step) === JSON.stringify(prev)) return;
+    State.dirty.delete(prev);
+    State.steps[idx] = step;
+    State.dirty.add(step);
+}
+
+document.addEventListener('input', markFormTouched);
+document.addEventListener('change', markFormTouched);
+function markFormTouched(e) {
+    if (e.target.closest && e.target.closest('#param-table, #step-title, #step-description')) {
+        State.formTouched = true;
+    }
+}
+
 function updateStep() {
     if (State.selectedIndex === null) return;
     // Only the keys this form owns are rewritten; everything else the step
@@ -1302,13 +1741,16 @@ function updateStep() {
     // id/overridable are what its callers' overrides address -- rebuilding
     // the step from the form alone would silently drop all of them.
     const prev = State.steps[State.selectedIndex] || {};
-    State.steps[State.selectedIndex] = {
+    const step = {
         ...prev,
         action: State.currentSelectedAction,
         param: getParams(),
         subaction: "",
         description: getStepDescription(),
     };
+    const title = getStepTitle();
+    if (title) step.title = title; else delete step.title;
+    State.steps[State.selectedIndex] = step;
     render();
 }
 
@@ -1316,8 +1758,16 @@ function getStepDescription() {
     return DOM.stepDescription ? DOM.stepDescription.value : '';
 }
 
-function renderStepDescription(text) {
+// The title box rides along with the notes box: every caller that clears or
+// loads a step's notes does the same to its title, so passing only `text`
+// (the clear-on-deselect callers) blanks both.
+function renderStepDescription(text, title) {
     if (DOM.stepDescription) DOM.stepDescription.value = text || '';
+    if (DOM.stepTitle) DOM.stepTitle.value = title || '';
+}
+
+function getStepTitle() {
+    return DOM.stepTitle ? DOM.stepTitle.value.trim() : '';
 }
 
 // Single save action: folds in whatever step is currently selected (if any),
@@ -1329,7 +1779,10 @@ function saveAndSync() {
     // would copy the template into one test and detach it from the rest.
     if (State.planEdit) { savePlanSteps(); return; }
     updateStep();
+    State.formTouched = false;
     sendSteps();
+    State.dirty.clear();
+    render();
     renderDiskAssembly();
 }
 window.saveAndSync = saveAndSync;
@@ -1337,13 +1790,15 @@ window.saveAndSync = saveAndSync;
 function selectStep(index) {
     // A reference entry has no action and no param of its own -- what is
     // editable about it is its overrides, which live in their own overlay.
-    if (isPlanRef(State.steps[index])) { openPlanEditor(index); return; }
+    if (isPlanRef(State.steps[index])) { commitSelected(); openPlanEditor(index); return; }
+    commitSelected();
+    State.formTouched = false;
     State.selectedIndex = (State.selectedIndex === index) ? null : index;
     if (State.selectedIndex !== null) {
         const s = State.steps[State.selectedIndex];
         selectAction(s.action);   // selectAction already calls scanDrivers if applicable
         renderParamTable(State.schema[s.action] || {}, s.param);
-        renderStepDescription(s.description);
+        renderStepDescription(s.description, s.title);
     } else {
         renderParamTable({}, {});
         renderStepDescription('');
@@ -1354,12 +1809,59 @@ function selectStep(index) {
 
 function moveStep() {
     if (State.selectedIndex === null || State.steps.length < 2) return;
-    const target = parseInt(DOM.moveTarget.value);
-    const item = State.steps.splice(State.selectedIndex, 1)[0];
-    const adjusted = target > State.selectedIndex ? target - 1 : target;
-    State.steps.splice(adjusted, 0, item);
-    State.selectedIndex = adjusted;
+    moveEntry(State.selectedIndex, parseInt(DOM.moveTarget.value));
+}
+
+// Move entry `from` so it lands before the entry currently at `to` (0..length;
+// length = the end). The selection follows the step object it was on, so the
+// open form keeps editing the same step wherever it ends up.
+function moveEntry(from, to) {
+    if (from === null || isNaN(to) || to === from || to === from + 1) return;
+    const sel = State.selectedIndex === null ? null : State.steps[State.selectedIndex];
+    const item = State.steps.splice(from, 1)[0];
+    State.steps.splice(to > from ? to - 1 : to, 0, item);
+    if (sel) State.selectedIndex = State.steps.indexOf(sel);
     render();
+}
+
+/* Click & drag reordering. The drop lands above or below the hovered card
+   depending on which half the pointer is in; a plan band moves as one unit. */
+function makeDraggable(el, index) {
+    el.draggable = true;
+    el.addEventListener('dragstart', (e) => {
+        State.dragFrom = index;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(index));
+        el.classList.add('dragging');
+    });
+    el.addEventListener('dragend', () => {
+        State.dragFrom = null;
+        DOM.stepsContainer.querySelectorAll('.dragging, .drop-before, .drop-after')
+            .forEach(n => n.classList.remove('dragging', 'drop-before', 'drop-after'));
+    });
+    const after = (e) => {
+        const r = el.getBoundingClientRect();
+        return e.clientY > r.top + r.height / 2;
+    };
+    el.addEventListener('dragover', (e) => {
+        if (State.dragFrom === null || State.dragFrom === undefined) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const a = after(e);
+        el.classList.toggle('drop-after', a);
+        el.classList.toggle('drop-before', !a);
+    });
+    el.addEventListener('dragleave', (e) => {
+        if (el.contains(e.relatedTarget)) return;
+        el.classList.remove('drop-before', 'drop-after');
+    });
+    el.addEventListener('drop', (e) => {
+        if (State.dragFrom === null || State.dragFrom === undefined) return;
+        e.preventDefault();
+        const from = State.dragFrom;
+        State.dragFrom = null;
+        moveEntry(from, after(e) ? index + 1 : index);
+    });
 }
 
 /* --- Driver file discovery --- */
@@ -1487,7 +1989,13 @@ function getParams() {
         // (e.g. test_sendcommand's key_delay: int(key_delay) blew up on a
         // untouched, saved-as-"" field). Skip blank fields entirely so the
         // step only carries params the user actually set.
-        if (i.value !== "") vals[i.dataset.paramKey] = i.value;
+        // successphrase / notphrase may have several inputs: one stays a plain
+        // string (old files unchanged), more than one becomes a list.
+        if (i.value === "") return;
+        const k = i.dataset.paramKey;
+        if (!(k in vals)) vals[k] = i.value;
+        else if (Array.isArray(vals[k])) vals[k].push(i.value);
+        else vals[k] = [vals[k], i.value];
     });
     return vals;
 }
@@ -1577,17 +2085,23 @@ function render() {
 
     State.steps.forEach((s, i) => {
         if (isPlanRef(s)) {
-            DOM.stepsContainer.appendChild(renderPlanBand(s, i, ranges[i]));
-            DOM.moveTarget.add(new Option(`${i + 1}. Position ${i + 1}`, i));
+            const band = renderPlanBand(s, i, ranges[i]);
+            makeDraggable(band, i);
+            DOM.stepsContainer.appendChild(band);
+            DOM.moveTarget.add(new Option(`Before step ${ranges[i][0]}`, i));
             return;
         }
         const d = document.createElement("div");
-        d.className = `step ${i === State.selectedIndex ? 'selected' : ''}`;
+        const isDirty = State.dirty.has(s);
+        d.className = `step ${i === State.selectedIndex ? 'selected' : ''}${isDirty ? ' unsaved' : ''}`;
+        if (isDirty) d.title = "Unsaved edits — Save & Sync to write them";
         const noteMark = s.description
             ? `<span title="${escHtml(s.description)}" style="color:#007bff; cursor:help;"> 📝</span>` : '';
         const rng = ranges[i];
         const num = (State.hasReferences && rng) ? `${rng[0]}` : `${i + 1}`;
-        d.innerHTML = `<div class="dot"></div><span>Step ${num}: ${s.action}</span>${noteMark}`;
+        const titleText = s.title ? ` — ${escHtml(s.title)}` : '';
+        const dirtyMark = isDirty ? `<span class="unsaved-mark" title="unsaved edits">●</span>` : '';
+        d.innerHTML = `<div class="dot"></div><span>Step ${num}: ${s.action}${titleText}</span>${noteMark}${dirtyMark}`;
 
         const pauseBox = document.createElement("input");
         pauseBox.type = "checkbox";
@@ -1606,6 +2120,7 @@ function render() {
         del.onclick = (e) => {
             e.stopPropagation();
             if (confirm("Delete?")) {
+                State.dirty.delete(State.steps[i]);
                 State.steps.splice(i, 1);
                 if (State.selectedIndex === i) {
                     State.selectedIndex = null;
@@ -1616,17 +2131,21 @@ function render() {
         };
         d.appendChild(del);
         d.onclick = () => selectStep(i);
+        makeDraggable(d, i);
         DOM.stepsContainer.appendChild(d);
-        
-        DOM.moveTarget.add(new Option(`${i + 1}. Position ${i + 1}`, i));
-    });
-    
-    DOM.moveTarget.add(new Option(`${State.steps.length + 1}. The end`, State.steps.length));
-    DOM.moveTarget.disabled = State.selectedIndex === null;
-    DOM.insertLabel.textContent = State.selectedIndex === null 
-        ? `Insert at end (${State.steps.length} total)` 
-        : `Editing Step ${State.selectedIndex + 1}`;
 
+        DOM.moveTarget.add(new Option(`Before step ${ranges[i][0]}`, i));
+    });
+
+    const total = State.steps.length ? ranges[State.steps.length - 1][1] : 0;
+    DOM.moveTarget.add(new Option(`The end`, State.steps.length));
+    DOM.moveTarget.disabled = State.selectedIndex === null;
+    DOM.insertLabel.textContent = State.selectedIndex === null
+        ? `Insert at end (${total} total)`
+        : `Editing Step ${ranges[State.selectedIndex][0]}`;
+
+    const ub = document.getElementById('tb-unsaved');
+    if (ub) { ub.style.display = State.dirty.size ? '' : 'none'; ub.textContent = State.dirty.size; }
     renderDiskAssembly();
     filterActions();
 }
@@ -1638,6 +2157,9 @@ function sendSteps() {
     const mod = DOM.testListSel.value;
     if (!mod) return alert("Select a source");
 
+    if (State.badJson && State.badJson.size) return alert(
+        "Not saved: these config keys hold a dict/list and their text is not valid JSON:\n"
+        + [...State.badJson].join(", "));
     const normalizedConfig = {};
     Object.keys(State.currentConfig || {}).forEach(key => {
         let val = State.currentConfig[key];
@@ -1670,6 +2192,7 @@ function sendSteps() {
     })
     .then(r => r.json())
     .then(d => {
+        if (d.data) State.savedOrder = State.steps.slice();
         if (d.data && DOM.descriptionStatus) {
             DOM.descriptionStatus.textContent = 'saved';
             DOM.descriptionStatus.style.color = '#28a745';
@@ -1774,40 +2297,58 @@ function isPlanRef(entry) {
 function refKind(entry) { return entry.use ? "template" : "matrix"; }
 function refName(entry) { return entry.use || entry.matrix || "inline"; }
 
-/* Which expanded step numbers each on-disk entry produced. Derived from the
-   expansion's own provenance rather than recomputed here, so the editor can
-   never disagree with the runner about where a band starts. */
-function expandedRanges() {
-    const ranges = {};
-    if (!State.hasReferences) {
-        State.steps.forEach((s, i) => { ranges[i] = [i + 1, i + 1]; });
-        return ranges;
-    }
+/* Pair each reference entry with the expanded steps it produced, using the
+   expansion's own provenance, so the editor can never disagree with the
+   runner about what a band holds. Done ONCE, against the list exactly as
+   loaded: the entry numbers stamped in _origin are positions in that list,
+   and stop meaning anything the moment a step is inserted above a band. */
+function mapRefExpansion(steps, expanded) {
+    const map = new Map();
     let ei = 0;
-    State.steps.forEach((entry, i) => {
-        if (!isPlanRef(entry)) { ei += 1; ranges[i] = [ei, ei]; return; }
-        const start = ei + 1;
+    steps.forEach((entry, i) => {
+        if (!isPlanRef(entry)) { ei += 1; return; }
+        const start = ei;
         const name  = refName(entry);
-        while (ei < State.expanded.length) {
-            const o = State.expanded[ei] && State.expanded[ei]._origin;
+        while (ei < expanded.length) {
+            const o = expanded[ei] && expanded[ei]._origin;
             if (!o) break;
             // Prefer the entry number the expansion stamped on the step over
             // matching template names: a testlist that uses one template
             // twice in a row would otherwise fold both uses into the first
-            // band, and every step number shown from here on -- including
-            // "PAUSE_ON at step N" -- would be counted off the wrong start.
+            // band.
             if (o.entry !== undefined ? o.entry !== i + 1 : o.source !== name) break;
             ei += 1;
         }
-        ranges[i] = [start, ei];
+        map.set(entry, expanded.slice(start, ei));
+    });
+    return map;
+}
+
+/* Expanded step count of one reference entry: what it produced at load, or,
+   for an entry the loaded expansion never saw, the plan's own step count. */
+function refStepCount(entry) {
+    const got = State.refExpansion.get(entry);
+    if (got) return got.length;
+    const def = planDef(entry);
+    return (def && Number(def.step_count)) || 0;
+}
+
+/* Which expanded step numbers each on-disk entry produces, counted off the
+   CURRENT list -- so inserts, deletes and moves renumber everything after
+   them instead of leaving a gap or two cards claiming the same number. */
+function expandedRanges() {
+    const ranges = {};
+    let ei = 0;
+    State.steps.forEach((entry, i) => {
+        const n = (State.hasReferences && isPlanRef(entry)) ? refStepCount(entry) : 1;
+        ranges[i] = [ei + 1, ei + n];
+        ei += n;
     });
     return ranges;
 }
 
 function expandedFor(index) {
-    const r = expandedRanges()[index];
-    if (!r) return [];
-    return State.expanded.slice(r[0] - 1, r[1]);
+    return State.refExpansion.get(State.steps[index]) || [];
 }
 
 function renderPlanBar() {
@@ -1824,6 +2365,11 @@ function renderPlanBar() {
     bar.style.display = "";
     const t = Object.keys((State.plan || {}).templates || {}).length;
     const m = Object.keys((State.plan || {}).matrices || {}).length;
+    const sel = document.getElementById("use-tid");
+    const tids = Object.keys((State.plan || {}).templates || {}).sort();
+    const keep = sel.value;
+    sel.innerHTML = tids.map(t => `<option value="${escHtml(t)}">${escHtml(t)}</option>`).join("");
+    if (tids.includes(keep)) sel.value = keep;
     document.getElementById("plan-bar-summary").innerHTML =
         `<strong>${State.steps.length}</strong> entries → ` +
         `<strong>${State.expanded.length}</strong> steps &nbsp;·&nbsp; ` +
@@ -1873,13 +2419,22 @@ function renderPlanBand(entry, index, range) {
         b.onclick = (e) => { e.stopPropagation(); fn(); };
         return b;
     };
-    actions.appendChild(btn(State.openBands.has(index) ? "▾ steps" : "▸ steps",
+    actions.appendChild(btn(State.openBands.has(entry) ? "▾ steps" : "▸ steps",
                             () => toggleBand(index), "#6c757d"));
     actions.appendChild(btn(kind === "matrix" ? "Edit matrix" : "Overrides",
                             () => openPlanEditor(index)));
-    actions.appendChild(btn("Edit steps", () => editPlanSteps(index), "#0a7b53"));
-    actions.appendChild(btn("Full expansion ↗", () => openFullExpansion(), "#5a6b7c"));
-    actions.appendChild(btn("Flatten", () => flattenRef(index), "#b9670a"));
+    if (def && def.vm_test) {
+        // vm_boot: the steps are the default VM config testlist's own, and
+        // flattening would cut the test loose from its vm_matrix.
+        actions.appendChild(btn("Edit VM config", () => {
+            window.open(`/testbuilder/${encodeURIComponent(def.vm_test)}`, "_blank");
+        }, "#0a7b53"));
+        actions.appendChild(btn("Full expansion ↗", () => openFullExpansion(), "#5a6b7c"));
+    } else {
+        actions.appendChild(btn("Edit steps", () => editPlanSteps(index), "#0a7b53"));
+        actions.appendChild(btn("Full expansion ↗", () => openFullExpansion(), "#5a6b7c"));
+        actions.appendChild(btn("Flatten", () => flattenRef(index), "#b9670a"));
+    }
     wrap.appendChild(actions);
 
     // A pause inside a band is one key, inside one cell's override, inside one
@@ -1897,7 +2452,7 @@ function renderPlanBand(entry, index, range) {
         wrap.appendChild(note);
     }
 
-    if (State.openBands.has(index)) {
+    if (State.openBands.has(entry)) {
         const list = document.createElement("div");
         list.className = "plan-band-steps";
         expandedFor(index).forEach((s, k) => {
@@ -1907,9 +2462,18 @@ function renderPlanBand(entry, index, range) {
                 ? ` <span class="ovr">±${o.overridden.join(",")}</span>` : "";
             const where = o.cell ? `${o.cell}/` : "";
             const pause = pauseFlag(s.pause_on) ? ` <span class="pausetag">PAUSE_ON</span>` : "";
-            list.innerHTML +=
-                `<div>${n}. <span class="plan-locked">${escHtml(where + (o.step_id || o.index))}</span> ` +
-                `${escHtml(s.action)}${over}${pause}</div>`;
+            const row = document.createElement("div");
+            row.innerHTML =
+                `${n}. <span class="plan-locked">${escHtml(where + (o.step_id || o.index))}</span> ` +
+                `${escHtml(s.action)}${over}${pause}`;
+            if (!(def && def.vm_test) && o.step_id) {
+                // open the template with this step selected: its params, and
+                // in report view its shot from the latest report
+                row.className = "plan-band-step-link";
+                row.title = "edit this step in the template";
+                row.onclick = (e) => { e.stopPropagation(); editPlanStep(index, o.step_id); };
+            }
+            list.appendChild(row);
         });
         wrap.appendChild(list);
     }
@@ -1937,9 +2501,17 @@ function pausedInBand(index, range) {
     return out;
 }
 
+async function editPlanStep(index, stepId) {
+    await editPlanSteps(index);
+    if (!State.planEdit) return;
+    const k = State.steps.findIndex(s => s && s.id === stepId);
+    if (k >= 0) selectStep(k);
+}
+
 function toggleBand(index) {
-    if (State.openBands.has(index)) State.openBands.delete(index);
-    else State.openBands.add(index);
+    const entry = State.steps[index];
+    if (State.openBands.has(entry)) State.openBands.delete(entry);
+    else State.openBands.add(entry);
     render();
 }
 
@@ -2011,11 +2583,12 @@ function renderOverrideTable() {
                 const cur = (over[key] || {})[pk];
                 const inherited = (step.param || {})[pk];
                 const val = cur !== undefined ? cur : "";
+                const show = x => (x !== null && typeof x === "object") ? JSON.stringify(x) : String(x);
                 html += `<label style="display:block;margin-bottom:4px;">
                     <span style="font-size:0.85em;color:#555;">${escHtml(pk)}</span>
                     <textarea data-sid="${escHtml(key)}" data-pk="${escHtml(pk)}"
-                        placeholder="${escHtml(String(inherited === undefined ? "" : inherited))}"
-                        >${escHtml(String(val))}</textarea></label>`;
+                        placeholder="${escHtml(inherited === undefined ? "" : show(inherited))}"
+                        >${escHtml(show(val))}</textarea></label>`;
             });
             html += `<div class="plan-inherited" style="font-size:0.75em;">
                      empty = inherit the template's value</div>`;
@@ -2071,11 +2644,6 @@ function renderMatrixGrid() {
         const key = sid || String(i + 1);
         const titled = cells.some(c => ((c.override || {})[key] || {}).title !== undefined);
         if (titled) cols.push({type: "override", sid: key, pk: "title"});
-        // pause_on is a FREE_STEP_KEY (stepplan.py) -- always overridable per
-        // cell regardless of the template's own overridable list, and it's
-        // the only way to pause a run at one specific expanded step inside a
-        // matrix, so always offer the column rather than only when already set.
-        cols.push({type: "override", sid: key, pk: "pause_on"});
         ((def.overridable || {})[key] || []).forEach(
             pk => cols.push({type: "override", sid: key, pk}));
     });
@@ -2183,6 +2751,11 @@ function applyPlanModal() {
         draft.cells = cells;
     }
 
+    // The draft replaces the entry object, so hand it the old one's loaded
+    // expansion and open state -- both are keyed by object.
+    const prev = State.steps[index];
+    if (State.refExpansion.has(prev)) State.refExpansion.set(draft, State.refExpansion.get(prev));
+    if (State.openBands.delete(prev)) State.openBands.add(draft);
     State.steps[index] = draft;
     closePlanModal();
     render();
@@ -2229,6 +2802,8 @@ function mergeOverrides(existing, controlledCols, edits) {
    editor does, kept here so "30" does not become the string "30" in a param
    whose sibling cells hold numbers. */
 function coercePlanValue(v) {
+    // A dict/list override (a vm_boot cfg step's box_cfg_over) is typed as JSON.
+    if (/^[\[{]/.test(v)) { try { return JSON.parse(v); } catch (e) { /* plain text */ } }
     if (v === "true")  return true;
     if (v === "false") return false;
     if (/^-?\d+$/.test(v))        return parseInt(v, 10);
@@ -2259,16 +2834,44 @@ function nextPlanStepId() {
 async function editPlanSteps(index) {
     const entry = State.steps[index];
     if (!isPlanRef(entry)) return;
-    const kind = refKind(entry);
-    const name = refName(entry);
     if (!State.containerId) {
         alert("Still loading this test's container — try again in a moment.");
         return;
     }
+    return openPlanItem(State.containerId, refKind(entry), refName(entry), index);
+}
+
+/* Where the template's steps sit in the testlist's report. Report view numbers
+   the EXPANDED steps of the test, so while State.steps is the template, card k
+   must look up the report step its band produced for that step id -- not k+1,
+   which points at whatever the test ran there (the VM boot, mostly). Taken off
+   the band the editor was entered from, or the first band that uses it; for a
+   matrix, the first cell's copy. */
+function planReportMap(kind, name, bandIndex) {
+    if (State.planEdit) return null;          // State.steps is not a testlist
+    let idx = bandIndex;
+    if (idx == null || !isPlanRef(State.steps[idx]))
+        idx = State.steps.findIndex(e => isPlanRef(e) && refKind(e) === kind && refName(e) === name);
+    if (idx < 0) return null;
+    const range = expandedRanges()[idx];
+    if (!range) return null;
+    const byId = {};
+    expandedFor(idx).forEach((s, k) => {
+        const id = s._origin && s._origin.step_id;
+        if (id && byId[id] == null) byId[id] = range[0] + k;
+    });
+    return {offset: range[0] - 1, byId, entryNo: idx + 1};
+}
+
+/* Edit a plan item's steps by name rather than from a band. This is what the
+   container page's per-row "Edit steps" lands on (?plan=template:<id>), so a
+   template is edited here, where its steps can be run against live preview
+   and OCR, and not in a form. `kind` is "template" or "matrix". */
+async function openPlanItem(container, kind, name, bandIndex) {
     // The plan's step BODIES are not in the per-test plan summary, only their
     // counts and ids, so fetch the container's plan itself.
     const r = await fetch(
-        `/api/v1/containers/${encodeURIComponent(State.containerId)}/plan`);
+        `/api/v1/containers/${encodeURIComponent(container)}/plan`);
     const d = await r.json();
     if (!r.ok || !d.data) {
         alert("Could not load the container plan: "
@@ -2284,20 +2887,23 @@ async function editPlanSteps(index) {
     }
 
     State.planEdit = {
-        container: State.containerId,
+        container,
         kind, section, id: name, def,
         file:   d.data.file || "__testplan__.py",
         plan,
         usedBy: ((d.data.used_by || {})[section] || {})[name] || [],
         returnSteps:    State.steps,
         returnExpanded: State.expanded,
+        returnRefExp:   State.refExpansion,
         returnHasRefs:  State.hasReferences,
         returnSelected: State.selectedIndex,
-        returnBands:    State.openBands
+        returnBands:    State.openBands,
+        reportMap:      planReportMap(kind, name, bandIndex)
     };
 
     State.steps         = JSON.parse(JSON.stringify(def.steps || []));
     State.expanded      = State.steps;
+    State.refExpansion  = new Map();
     State.hasReferences = false;
     State.openBands     = new Set();
     State.selectedIndex = null;
@@ -2360,6 +2966,7 @@ function cancelPlanEdit() {
     if (!pe) return;
     State.steps         = pe.returnSteps;
     State.expanded      = pe.returnExpanded;
+    State.refExpansion  = pe.returnRefExp;
     State.hasReferences = pe.returnHasRefs;
     State.openBands     = pe.returnBands;
     State.selectedIndex = null;
@@ -2420,13 +3027,31 @@ async function savePlanSteps() {
         return;
     }
     State.planEdit = null;
-    updateFields();                     // reload the test with the new expansion
+    if (DOM.testListSel.value) {
+        updateFields();                 // reload the test with the new expansion
+    } else {
+        // Opened from the container with no test behind it: nothing to
+        // reload, so just step out of the template.
+        State.planEdit = pe;
+        cancelPlanEdit();
+    }
     alert(`Saved to ${pe.file}.`);
 }
 
 /* ── flatten / promote ───────────────────────────────────────────────────── */
 
+/* Flatten/promote address entries by their position in the file on disk, and
+   reload the test afterwards: an unsaved insert, delete or reorder would point
+   them at the wrong entry, and any unsaved edit would be thrown away. */
+function orderUnsaved() {
+    const saved = State.savedOrder || [];
+    if (saved.length === State.steps.length && saved.every((s, i) => s === State.steps[i])) return false;
+    alert("This test has unsaved step changes — Save & Sync first.");
+    return true;
+}
+
 async function flattenRef(index) {
+    if (orderUnsaved()) return;
     const entry = State.steps[index];
     const name  = refName(entry);
     const n = expandedFor(index).length;
@@ -2446,16 +3071,76 @@ async function flattenRef(index) {
     updateFields();
 }
 
+/* Add a reference to a template that already exists (promoteRange can only
+   make a new one). Server-side like flatten/promote, so it can't land on a
+   stale position, and it is checked to expand before it is written. */
+async function insertTemplateRef() {
+    if (orderUnsaved()) return;
+    const tid = document.getElementById("use-tid").value;
+    if (!tid) return alert("This container's __testplan__.py has no templates.");
+    const raw = document.getElementById("use-after").value.trim();
+    const ranges = expandedRanges();
+    let position;                         // 1-based on-disk index for the new entry
+    if (raw === "") position = State.steps.length + 1;
+    else if (Number(raw) === 0) position = 1;
+    else {
+        const i = State.steps.findIndex((e, k) => ranges[k][1] === Number(raw));
+        if (i < 0) return alert(`Step ${raw} isn't the end of a whole entry here -- ` +
+                                `you can't insert inside a template band.`);
+        position = i + 2;
+    }
+    // knobs the template declares without a default must be passed in "with"
+    const def = ((State.plan || {}).templates || {})[tid] || {};
+    const withArgs = {};
+    for (const [k, v] of Object.entries(def.params || {})) {
+        if (v !== null && v !== undefined) continue;
+        const val = prompt(`Template "${tid}" needs a value for "${k}":`);
+        if (val === null) return;
+        withArgs[k] = val;
+    }
+    const slug = DOM.testListSel.value;
+    const r = await fetch(`/api/v1/tests/${encodeURIComponent(slug)}/use`, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({template_id: tid, position, with: withArgs})
+    });
+    const d = await r.json();
+    if (!r.ok) { alert("Insert failed: " + (d.error && d.error.message)); return; }
+    document.getElementById("use-after").value = "";
+    updateFields();
+}
+
 async function promoteRange() {
-    const from = parseInt(document.getElementById("promote-from").value, 10);
-    const to   = parseInt(document.getElementById("promote-to").value, 10);
-    const tid  = (document.getElementById("promote-id").value || "").trim();
-    if (!from || !to || !tid) {
-        alert("Fill in first entry, last entry and a template id.");
+    if (orderUnsaved()) return;
+    const first = parseInt(document.getElementById("promote-from").value, 10);
+    const last  = parseInt(document.getElementById("promote-to").value, 10);
+    const tid   = (document.getElementById("promote-id").value || "").trim();
+    if (!first || !last || !tid) {
+        alert("Fill in first step, last step and a template id.");
         return;
     }
+    // The boxes take the step numbers on the cards (the runner's numbering);
+    // the server wants 1-based positions in the file, which differ after any
+    // template band. Translate, and refuse a range that cuts into a band.
+    const ranges = expandedRanges();
+    const fi = State.steps.findIndex((e, i) => ranges[i][0] === first);
+    const li = State.steps.findIndex((e, i) => ranges[i][1] === last);
+    if (fi < 0 || li < 0 || li < fi) {
+        alert(`Steps ${first}-${last} don't line up with whole steps here — ` +
+              `a range can't start or end inside a template band.`);
+        return;
+    }
+    const refs = State.steps.slice(fi, li + 1).filter(isPlanRef).map(refName);
+    if (refs.length) {
+        alert(`Steps ${first}-${last} include template "${refs.join('", "')}". ` +
+              `A template can't contain another one — pick a range around it.`);
+        return;
+    }
+    const from = fi + 1, to = li + 1;
+    const label = (e) => e.title || e.action;
     if (!confirm(
-        `Move entries ${from}-${to} into this container's __testplan__.py as ` +
+        `Move steps ${first}-${last} (${to - from + 1} steps: ` +
+        `"${label(State.steps[fi])}" … "${label(State.steps[li])}") ` +
+        `into this container's __testplan__.py as ` +
         `"${tid}", and replace them here with one reference?\n\n` +
         `Other testlists in the container can then use the same template. ` +
         `What this test runs does not change -- that is checked before ` +
@@ -2477,8 +3162,10 @@ window.openPlanEditor  = openPlanEditor;
 window.closePlanModal  = closePlanModal;
 window.applyPlanModal  = applyPlanModal;
 window.flattenRef      = flattenRef;
+window.insertTemplateRef = insertTemplateRef;
 window.promoteRange    = promoteRange;
 window.editPlanSteps   = editPlanSteps;
+window.openPlanItem    = openPlanItem;
 window.savePlanSteps   = savePlanSteps;
 window.cancelPlanEdit  = cancelPlanEdit;
 
@@ -2501,8 +3188,8 @@ window.sendSteps = sendSteps;
 
 document.addEventListener('DOMContentLoaded', init);
 </script>
-<link rel="stylesheet" href="{{ url_for('static', filename='livebuilder.css') }}">
-<script src="{{ url_for('static', filename='livebuilder.js') }}"></script>
+<link rel="stylesheet" href="{{ url_for('static', filename='livebuilder.css') }}?v=20261008d">
+<script src="{{ url_for('static', filename='livebuilder.js') }}?v=20261009c"></script>
 
 <!-- Plan overlay: override table for a template use, grid for a matrix. Kept
      outside #builder so it can sit over the whole editor. -->
@@ -2535,6 +3222,8 @@ document.addEventListener('DOMContentLoaded', init);
 .plan-band-steps { margin-top:6px; border-top:1px dashed #b9c9da; padding-top:5px;
                    font-size:0.72em; color:#44566b; max-height:220px; overflow:auto; }
 .plan-band-steps div { padding:1px 0; }
+.plan-band-steps .plan-band-step-link { cursor:pointer; }
+.plan-band-steps .plan-band-step-link:hover { background:#e3edf7; }
 .plan-band-steps .ovr { color:#b9670a; }
 .plan-band-steps .pausetag { color:#7b3fa0; font-weight:700; }
 .plan-band-pause { margin-top:5px; padding:3px 6px; border-radius:3px;

@@ -1,4 +1,3 @@
-# this is in its own file so it can be imported easily
 import os
 import re
 import threading
@@ -8,19 +7,12 @@ from markupsafe import escape, Markup
 class ProgressState:
     def __init__(self):
         self.step = "Idle"
-        self.testname = ""   # dot path old
-        self.testid = ""     # new - name with spaces included
-        self.testtype = ""   # info like build test or test1 test type - for button label
+        self.testname = ""  # dot path
+        self.testid = ""  # display name
+        self.testtype = ""  # button label
         self.step_name = ""
         self.run_id = ""     # set by runhelper.launch_run(); see current_reports_dir()
-        self.live_results = []  # (name, status, color, output, stdout, duration, info)
-                                 # tuples appended in step order as the active
-                                 # run completes each one -- test_runner.run_tests
-                                 # writes it, /api/v1/runs/current reads it, so
-                                 # the step-matrix viewer can show real PASS/FAIL
-                                 # per step while a run is still in flight rather
-                                 # than only after populate_sqlite() writes the
-                                 # finished report at the very end.
+        self.live_results = []  # [(name, status, color, output, stdout, duration, info)]: test_runner.run_tests -> /api/v1/runs/current
 
 progress_state = ProgressState()
 
@@ -28,11 +20,7 @@ REPORTS_DIR = "/testrunnerapp/reports"
 
 
 def current_reports_dir() -> str:
-    """Where in-flight screenshots/gifs/logs for the active run should be written.
-
-    Keyed by run_id into its own subdirectory so two runs with a shared testrunner dir writing to this same
-    mount at once do not collide. 
-    """
+    """current_reports_dir(run_id) -> per-run dir for in-flight screenshots/gifs/logs"""
     run_id = progress_state.run_id
     d = os.path.join(REPORTS_DIR, run_id) if run_id else REPORTS_DIR
     os.makedirs(d, exist_ok=True)
@@ -50,7 +38,6 @@ class ProcessRegistry:
             cls._instance._rlock = threading.RLock()
         return cls._instance
 
-# appstate.py - updated ProcessRegistry methods
 
     def register(self, key: str, proc, source: str = "") -> None:
         with self._rlock:
@@ -80,12 +67,7 @@ class ProcessRegistry:
         return any(self.alive().values())
 
     def kill_all(self, escalate_after: float = 3.0) -> list[str]:
-        """Terminate every registered process; SIGKILL whatever ignores it.
-
-        register()/unregister() below are what actually populate this now
-        (every emulator backend registers on start() / unregisters on
-        stop()). a stop-click reaches real PIDs instead
-        """
+        """Terminate every registered process; SIGKILL what ignores it."""
         with self._rlock:
             entries = list(self._procs.items())
             for k, v in entries:
@@ -131,16 +113,8 @@ def unregister(name):
 
 
 class RunRegistry:
-    """Tracks test runs by run_id so a run started over the API has a durable
-    handle that outlives the fire-and-forget worker thread.
-
-    A run row: {run_id, test_id, status, started_at, finished_at,
-                report_id, report_path, error}
-    status is one of: "running", "done", "error".
-
-    Singleton + thread-locked, mirroring ProcessRegistry above. Kept in memory
-    only (cleared on process restart); the durable record of a completed run is
-    the report row in report.sqlite, which `report_id` points at.
+    """run_id -> run row {run_id, test_id, status, started_at, finished_at, report_id, report_path, error}.
+    status: running | done | error. In-memory singleton; durable record is the report.sqlite row at report_id.
     """
     _instance = None
     _lock = threading.Lock()
@@ -196,12 +170,7 @@ run_registry = RunRegistry()
 
 
 class BatchRegistry:
-    """Tracks in-flight batch runs
-
-    Same shape as RunRegistry (rows keyed by id, singleton + thread-locked)
-    but also tracks which item the batch is currently on and whether a stop
-    has been requested
-    """
+    """In-flight batch runs: id -> row, plus current item and stop-requested flag. Singleton, thread-locked."""
     _instance = None
     _lock = threading.Lock()
 
@@ -268,8 +237,7 @@ class BatchRegistry:
             return dict(row) if row else None
 
     def current(self):
-        """The most recently created batch still marked running, or None.
-        """
+        """Most recent batch still running, or None."""
         with self._rlock:
             running = [r for r in self._batches.values() if r["status"] == "running"]
             return dict(running[-1]) if running else None
@@ -278,12 +246,7 @@ batch_registry = BatchRegistry()
 
 
 class LiveContextRegistry:
-    """manages current run context dict so API request can reach
-    the live emulator objects
-
-    some tests are stashed as `context[name] = instance` and the
-    context is stored in the test_runner.run_testfile. testlist py file
-    """
+    """Live run context dict (context[name] = instance, set in test_runner.run_testfile) so API requests reach live emulator objects."""
     _instance = None
 
     def __new__(cls):
@@ -316,12 +279,12 @@ class LiveContextRegistry:
 live_context = LiveContextRegistry()
 
 
-# nav bar button builder
 def build_nav(app):
     items = []
     for endpoint, view in app.view_functions.items():
         label = getattr(view, "nav_label", None)
-        if label:
+        when = getattr(view, "nav_when", None)
+        if label and (when is None or when()):
             items.append({
                 "name": label,
                 "endpoint": endpoint,
@@ -329,17 +292,17 @@ def build_nav(app):
             })
     return items
 
-def nav(label, align="left"):
+def nav(label, align="left", when=None):
+    """Nav button for a view; `when` (optional callable) is checked per request and hides the button on False."""
     def decorator(f):
         f.nav_label = label
         f.nav_align = align
+        f.nav_when = when
         return f
     return decorator
 
 
-# tiny hand-editable text format for the info page: plain text with
-# blank-line paragraphs, "# "/"## " headers, "- " list items,
-# **bold**, *italic*, and bare URLs auto-linked. No external deps.
+# in: text, blank-line paragraphs, '# '/'## ' headers, '- ' items, **bold**, *italic*, bare URLs
 _INFO_URL_RE = re.compile(r"(https?://[^\s<]+)")
 _INFO_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 _INFO_ITALIC_RE = re.compile(r"\*(.+?)\*")

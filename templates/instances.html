@@ -57,6 +57,30 @@
     text-transform:uppercase; padding:2px 10px 3px 0; border-bottom:1px solid #eee; white-space:nowrap; }
   #hosts-table td { padding:2px 10px 2px 0; font-family:monospace; white-space:nowrap; line-height:1.6; }
   #hosts-table td.host { font-family:sans-serif; font-weight:600; }
+  #hosts-table select.arch { font-size:0.72rem; font-family:monospace; padding:0 2px; }
+  #hosts-table select.arch.unset { border:1px solid #c77700; background:#fff6e5; }
+  #hosts-table .arch-src { color:#999; font-size:0.66rem; margin-left:4px; }
+  #hosts-table .url-edit { font-size:0.7rem; padding:0 4px; margin-left:4px; cursor:pointer; }
+  #hosts-table .url-cands { margin-top:2px; }
+  #hosts-table .url-chip { display:inline-block; font-size:0.66rem; padding:0 4px; margin:1px 2px 0 0;
+                           border-radius:3px; border:1px solid #ccc; color:#777; }
+  #hosts-table .url-chip.cur { border:none; padding:0; margin:0; font-size:0.8rem; }
+  #hosts-table .url-chip.ok { border-color:#2e7d46; color:#2e7d46; }
+  #hosts-table .url-chip.ok:not(.cur) { cursor:pointer; }
+  #hosts-table .url-chip.other { border-color:#c77e1d; color:#c77e1d; }
+  #hosts-table .url-chip.fail { border-color:#e0b0a8; color:#b02a1a; text-decoration:line-through; }
+  #hosts-table .url-chip.wait { color:#bbb; }
+  #hosts-table tr.pri td.host::after { content:" ★"; color:#c77700; }
+  #hosts-table .pending { color:#c77700; font-size:0.66rem; margin-left:4px; font-style:italic; }
+  #hosts-table .mgr-now { color:#fff; background:#2a6db0; border-radius:3px; padding:0 3px; font-size:0.66rem; margin-left:4px; }
+  #cluster-settings { font-size:0.72rem; margin-top:5px; color:#666; }
+  #cluster-settings .wait { color:#c77700; }
+  #pri-group { font-size:0.72rem; margin-top:5px; color:#666; }
+  #pri-group .pri-chip { display:inline-block; font-family:monospace; background:#fff6e5; border:1px solid #e6c48a;
+    border-radius:3px; padding:0 4px; margin:0 4px 2px 0; }
+  #pri-group .pri-chip.off { opacity:.55; }
+  #pri-group .pri-chip button { border:none; background:none; cursor:pointer; color:#b02a1a; padding:0 0 0 3px; }
+  #pri-group input { font-size:0.72rem; font-family:monospace; width:14em; }
 </style>
 
 <div id="ic-wrap">
@@ -66,8 +90,11 @@
       <h3 style="margin:0; border:none; padding:0;">Self &amp; Friends</h3>
       <button class="db refresh" style="padding:2px 7px; font-size:0.7rem;" onclick="loadNodes()">↻</button>
     </div>
-    <div class="sub">Hosts sharing these NFS mounts, checked in within 30s.</div>
+    <div class="sub">Hosts sharing these NFS mounts, checked in within 30s.
+      <a href="/cluster/errors" target="_blank" title="dispatch / queue errors from every host, and workers running stale app code">cluster errors ⤢</a></div>
     <div id="hosts-body"><em style="color:#999;">loading…</em></div>
+    <div id="pri-group"></div>
+    <div id="cluster-settings"></div>
   </div>
 
   <h2>Live Instances</h2>
@@ -362,21 +389,38 @@ async function loadNodes() {
     el.innerHTML = `<span style="color:#b02a1a;">${esc(j.error.message)}</span>`;
     return;
   }
+  // A 5s refresh rewrites the table; don't yank a dropdown out from under
+  // someone mid-pick.
+  if (el.contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
   const nodes = j.data.nodes || [];
+  lastNodes = nodes;
+  renderPriority(j.data.priority_hosts || [], nodes);
+  renderClusterSettings(j.data.cluster_settings || {});
+  const roleTypes = j.data.role_types || [];
+  const archTypes = j.data.arch_types || [];
   if (!nodes.length) {
     el.innerHTML = '<em style="color:#999;">no hosts checked in</em>';
     return;
   }
   el.innerHTML = `<table id="hosts-table"><thead><tr>
-      <th>Host</th><th>OS</th><th>Mem</th><th>CPU</th><th>Local disk free</th><th>NAS free</th><th>System clock</th>
+      <th>Host</th><th title="where a browser reaches this host's pages and API -- a queued run's live view and controls are on the host it runs on. ✎ pins one (needed for docker: the container can't see its port mapping); the chips are the addresses the host reports, checked from THIS browser (green = answered as that host; click one to pin it)">UI URL</th><th title="priority group: dispatched and batch tests queue on these hosts first">Priority</th><th title="preferred queue manager: the manager lease is handed to this host whenever it's up and the cluster is idle">Pref Mgr</th><th title="WORKER takes tests, MANAGER may run the queue; applied when the cluster is idle">Role</th><th title="take part in cluster time sync from the manager; applied when the cluster is idle">NTP</th><th>OS</th><th>Flags</th><th>Mem</th><th>CPU</th><th>Local disk free</th><th>NAS free</th><th>System clock</th>
     </tr></thead><tbody>${nodes.map(n => {
       // age_seconds is (this server's now) - (that host's reported timestamp),
       // so a big magnitude either way means a clock is off somewhere -- flag it.
-      const skewed = n.age_seconds != null && Math.abs(n.age_seconds) > 10;
+      // node_flags TIME_ERR is the server's verdict on the same thing, and
+      // is how a host with a far-off clock stays listed as alive.
+      const timeErr = (n.node_flags || []).includes("TIME_ERR");
+      const skewed = timeErr || (n.age_seconds != null && Math.abs(n.age_seconds) > 10);
       return `
-      <tr>
-        <td class="host">${esc(n.hostname)}</td>
+      <tr class="${n.priority ? "pri" : ""}">
+        <td class="host">${esc(n.hostname)}${n.is_manager ? ' <span class="mgr-now" title="holds the manager lease now">MGR</span>' : ""}${timeErr ? ' <span style="color:#b02a1a; font-weight:bold; font-size:0.8em;" title="Alive (its status file is still being rewritten) but its system clock is wrong">TIME_ERR</span>' : ""}</td>
+        <td>${urlCell(n)}</td>
+        <td>${priorityCell(n, j.data.priority_hosts || [])}</td>
+        <td>${prefMgrCell(n)}</td>
+        <td>${roleCell(n, roleTypes)}</td>
+        <td>${ntpCell(n)}</td>
         <td>${esc(n.os)}</td>
+        <td>${archCell(n, archTypes)}</td>
         <td>${n.mem ? esc(n.mem.percent) + "%" : "—"}</td>
         <td>${n.cpu_percent == null ? "—" : esc(n.cpu_percent) + "%"}</td>
         <td>${n.disk && n.disk.local ? esc(n.disk.local.free_gb) + "G" : "—"}</td>
@@ -384,6 +428,238 @@ async function loadNodes() {
         <td${skewed ? ' style="color:#b02a1a; font-weight:bold;" title="This host\'s clock disagrees with the reporting server\'s by ' + esc(n.age_seconds) + 's"' : ""}>${n.system_clock ? esc(n.system_clock) : "—"}</td>
       </tr>`;
     }).join("")}</tbody></table>`;
+}
+
+// Flags cell: a dropdown mapping the host to an arch type in the shared host
+// map (cluster/host_arch.json on the NFS mount). "auto" unmaps it, back to
+// whatever the host detects about itself. Blank (nothing known) is
+// highlighted so it's obvious which hosts still need picking.
+function archCell(n, archTypes) {
+  const src = n.host_flags_source;
+  const flags = n.host_flags ? (n.host_flags.join(" ") || "none") : "";
+  if (src === "env") {
+    return `${esc(flags)}<span class="arch-src" title="TESTRUNNER_HOST_FLAGS on that host overrides the map">env</span>`
+         + archEditBtn(n, "");
+  }
+  const manual = src === "manual" ? n.host_arch : "";
+  const autoLabel = src === "manual" ? "auto" : `auto (${flags || "—"})`;
+  const unset = !manual && !flags;
+  const opts = [`<option value=""${manual ? "" : " selected"}>${esc(autoLabel)}</option>`]
+    .concat(archTypes.map(a => `<option value="${esc(a)}"${a === manual ? " selected" : ""}>${esc(a)}</option>`));
+  if (manual && !archTypes.includes(manual)) {   // custom spec, e.g. OPENSOLARIS+SOL_OMNIOS
+    opts.push(`<option value="${esc(manual)}" selected>${esc(manual)}</option>`);
+  }
+  return `<select class="arch${unset ? " unset" : ""}" data-host="${esc(n.hostname)}"
+            title="Which tests this host may run when a container has host_arch_gating on"
+            onchange="setArch(this)">${opts.join("")}</select>`
+       + archEditBtn(n, manual)
+       + (manual ? `<span class="arch-src">${esc(flags)}</span>` : "");
+}
+
+function archEditBtn(n, manual) {
+  return `<button class="url-edit" title="type this host's flags: an arch type, or several joined with + where an unknown name is a custom flag (e.g. OPENSOLARIS+SOL_OMNIOS). Empty = back to automatic"
+            onclick="editArch(${esc(JSON.stringify(n.hostname))}, ${esc(JSON.stringify(manual || ""))})">✎</button>`;
+}
+
+async function editArch(host, current) {
+  const v = prompt(`Flags for ${host}: an arch type, or types/custom flags joined with + (e.g. OPENSOLARIS+SOL_OMNIOS).\nEmpty = automatic.`, current || "");
+  if (v === null) return;
+  const r = await fetch(`/api/v1/nodes/${encodeURIComponent(host)}/arch`, {
+    method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({arch: v.trim().toUpperCase() || null})});
+  const j = await r.json();
+  if (j.error) alert(`${host}: ${j.error.message}`);
+  loadNodes();
+}
+
+// UI URL (clusterhelper.host_url): pinned on this page (cluster/host_urls.json),
+// declared by the host's deploy (RUNNER_PUBLIC_URL), or its LAN address on
+// app.py's port. Each address is checked from this browser, since "reachable"
+// depends on where the viewer is -- GET /api/v1/ping answers any origin.
+const urlProbe = {};   // url -> {state: "wait"|"ok"|"other"|"fail", host, at}
+const URL_PROBE_EVERY = 60000;
+
+function probeUrl(url) {
+  const p = urlProbe[url];
+  if (p && (p.state === "wait" || Date.now() - p.at < URL_PROBE_EVERY)) return;
+  urlProbe[url] = {state: "wait", at: Date.now()};
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 2500);
+  fetch(url + "/api/v1/ping", {signal: ctl.signal, cache: "no-store"})
+    .then(r => r.json())
+    .then(j => { urlProbe[url] = {state: "ok", host: j.data && j.data.host, at: Date.now()}; })
+    .catch(() => { urlProbe[url] = {state: "fail", at: Date.now()}; })
+    .finally(() => { clearTimeout(t); renderUrlCells(); });
+}
+
+function probeChip(n, url, current) {
+  const p = urlProbe[url] || {state: "wait"};
+  const same = p.state === "ok" && String(p.host || "").toLowerCase() === String(n.worker_name || n.hostname).toLowerCase();
+  const cls = p.state === "wait" ? "wait" : same ? "ok" : p.state === "ok" ? "other" : "fail";
+  const tip = cls === "ok" ? "answered from this browser" + (current ? "" : " -- click to pin")
+            : cls === "other" ? `answered, but as ${p.host}` : cls === "fail" ? "no answer from this browser" : "checking...";
+  return `<span class="url-chip ${cls}${current ? " cur" : ""}" title="${esc(tip)}"
+            ${cls === "ok" && !current ? `onclick="setHostUrl(${esc(JSON.stringify(n.worker_name || n.hostname))}, ${esc(JSON.stringify(url))})"` : ""}>${esc(url.replace(/^https?:\/\//, ""))}</span>`;
+}
+
+function urlCell(n) {
+  const host = n.worker_name || n.hostname;
+  const urls = [...new Set([n.url, ...(n.url_candidates || [])].filter(Boolean))];
+  urls.forEach(probeUrl);
+  const cur = n.url
+    ? `<a href="${esc(n.url)}" target="_blank">${esc(n.url.replace(/^https?:\/\//, ""))}</a>`
+    : '<span style="color:#b02a1a;">none</span>';
+  const src = n.url_source && n.url_source !== "auto" ? `<span class="arch-src" title="${esc(n.url_source)}">${esc(n.url_source.split(":")[0])}</span>` : "";
+  // only addresses that answered (or are still being checked): an unreachable one is noise
+  const chips = (n.url_candidates || []).filter(u => u !== n.url && (urlProbe[u] || {}).state !== "fail")
+    .map(u => probeChip(n, u, false)).join("");
+  return `<span class="url-cell" data-host="${esc(host)}">${n.url ? probeChip(n, n.url, true).replace(/>[^<]*<\/span>$/, ">●</span>") : ""} ${cur}${src}
+      <button class="url-edit" title="pin the URL browsers use for ${esc(host)} (empty = back to automatic)"
+              onclick="editHostUrl(${esc(JSON.stringify(host))}, ${esc(JSON.stringify(n.url_source === "manual" ? n.url : ""))})">✎</button>
+      ${chips ? `<div class="url-cands">${chips}</div>` : ""}</span>`;
+}
+
+// Probe answers arrive between table refreshes: redraw just from the last data.
+let lastNodes = null;
+function renderUrlCells() {
+  if (!lastNodes) return;
+  document.querySelectorAll(".url-cell").forEach(el => {
+    const n = lastNodes.find(x => (x.worker_name || x.hostname) === el.dataset.host);
+    if (n) el.outerHTML = urlCell(n);
+  });
+}
+
+function editHostUrl(host, current) {
+  const url = prompt(`URL browsers should use for ${host} (http://address:port).\nEmpty = automatic.`, current || "http://");
+  if (url === null) return;
+  setHostUrl(host, url.trim() === "http://" ? "" : url);
+}
+
+async function setHostUrl(host, url) {
+  const r = await fetch("/api/v1/cluster/host-urls", {
+    method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({host, url})});
+  const j = await r.json();
+  if (j.error) alert(`${host}: ${j.error.message}`);
+  loadNodes();
+}
+
+// Priority group (cluster/host_priority.json): tests any eligible host
+// could run are planned onto a live member first, and only spill onto
+// other hosts while no member that can run them is up. Members are kept by
+// name, so a host that's down stays in the group; a glob covers hosts that
+// haven't appeared yet.
+function priorityCell(n, entries) {
+  const exact = entries.some(e => e.toLowerCase() === String(n.hostname).toLowerCase());
+  if (n.priority && !exact) {
+    return `<input type="checkbox" checked disabled title="in the group by a pattern -- remove the pattern below">`;
+  }
+  return `<input type="checkbox" ${n.priority ? "checked" : ""} data-host="${esc(n.hostname)}"
+            title="queue tests on this host before non-priority hosts" onchange="setPriority(this.dataset.host, this.checked)">`;
+}
+
+function renderPriority(entries, nodes) {
+  const el = document.getElementById("pri-group");
+  if (el.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+  const live = new Set(nodes.map(n => String(n.hostname).toLowerCase()));
+  const chips = entries.map(e => {
+    const glob = /[*?[]/.test(e);
+    const up = glob ? nodes.filter(n => n.priority).length : live.has(e.toLowerCase());
+    return `<span class="pri-chip${up ? "" : " off"}" title="${glob ? "pattern" : up ? "checked in" : "not checked in -- stays in the group"}">${esc(e)}<button
+              onclick="setPriority(${esc(JSON.stringify(e))}, false)" title="remove from the priority group">✕</button></span>`;
+  }).join("");
+  el.innerHTML = `<b>Priority group</b> ${chips || '<span style="color:#999;">none -- every eligible host is equal</span>'}
+    <input id="pri-add" placeholder="hostname or glob, e.g. my86boxtest-*"
+           onkeydown="if (event.key === 'Enter') setPriority(this.value, true)">`;
+}
+
+async function setPriority(host, on) {
+  host = String(host || "").trim();
+  if (!host) return;
+  const r = await fetch("/api/v1/cluster/priority", {
+    method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(on ? {add: host} : {remove: host})});
+  const j = await r.json();
+  if (j.error) alert(`${host}: ${j.error.message}`);
+  if (document.activeElement) document.activeElement.blur();
+  loadNodes();
+}
+
+// Roles / preferred manager / NTP (cluster/host_settings.json). A change is
+// requested, and only goes into effect once no test is active and the queue
+// is idle -- until then the cell shows what it's waiting to become.
+function pendingTag(now, want) {
+  return now === want ? "" : `<span class="pending" title="applies when the cluster is idle">→ ${esc(want)}</span>`;
+}
+
+function prefMgrCell(n) {
+  const canManage = String(n.role || "").includes("MANAGER");
+  return `<input type="radio" name="pref-mgr" ${n.preferred_manager_wanted ? "checked" : ""}
+            ${canManage || n.preferred_manager_wanted ? "" : "disabled"} data-host="${esc(n.hostname)}"
+            title="${canManage ? "hand the manager lease to this host whenever it's up" : "needs a MANAGER role"}"
+            onclick="setClusterSetting(this, {preferred_manager: this.checked ? this.dataset.host : null})">`
+       + (n.preferred_manager_wanted ? `<button style="border:none;background:none;cursor:pointer;color:#b02a1a;padding:0 2px;"
+            title="no preferred manager" onclick="setClusterSetting(this, {preferred_manager: null})">✕</button>` : "")
+       + pendingTag(n.preferred_manager ? "yes" : "no", n.preferred_manager_wanted ? "yes" : "no");
+}
+
+function roleCell(n, roleTypes) {
+  const manual = n.role_wanted || "";
+  const autoLabel = n.role_source === "auto" && n.role ? `auto (${n.role})` : "auto";
+  const opts = [`<option value=""${manual ? "" : " selected"}>${esc(autoLabel)}</option>`]
+    .concat(roleTypes.map(r => `<option value="${esc(r)}"${manual === r ? " selected" : ""}>${esc(r)}</option>`));
+  const mappedNow = n.role_source === "manual" ? n.role : "";
+  return `<select class="arch" data-host="${esc(n.hostname)}" onchange="setClusterSetting(this, {host: this.dataset.host, role: this.value || null})">${opts.join("")}</select>`
+       + pendingTag(mappedNow || "auto", manual || "auto");
+}
+
+function ntpCell(n) {
+  return `<input type="checkbox" ${n.ntp_wanted ? "checked" : ""} data-host="${esc(n.hostname)}"
+            onchange="setClusterSetting(this, {host: this.dataset.host, ntp: this.checked})">`
+       + pendingTag(n.ntp ? "on" : "off", n.ntp_wanted ? "on" : "off")
+       + ntpStatus(n.ntp_status);
+}
+
+// What the host's own NTP daemon says (probed every 30s, unprivileged).
+function ntpStatus(st) {
+  if (!st) return "";
+  const color = st.synced === true ? "#2a7a2a" : st.synced === false ? "#b02a1a" : "#999";
+  const mark = st.synced === true ? "✓" : st.synced === false ? "✗" : "?";
+  const detail = [st.daemon || "no daemon", st.source ? "← " + st.source : "",
+                  st.offset_ms != null ? st.offset_ms + "ms" : "", st.stratum != null ? "st " + st.stratum : "",
+                  st.note || ""].filter(Boolean).join(" ");
+  return `<span class="arch-src" style="color:${color};" title="${esc(detail)}">${mark} ${esc(st.daemon || "none")}</span>`;
+}
+
+function renderClusterSettings(cs) {
+  const el = document.getElementById("cluster-settings");
+  const parts = [`<b>Queue manager</b> ${cs.manager ? esc(cs.manager) : '<span class="wait">none elected</span>'}`];
+  if (cs.active && cs.active.preferred_manager) parts.push(`preferred ${esc(cs.active.preferred_manager)}`);
+  if (cs.handover_wait) parts.push(`<span class="wait">${esc(cs.handover_wait)}</span>`);
+  if (cs.pending) parts.push(`<span class="wait">role/NTP changes pending${cs.pending_wait ? " -- waiting: " + esc(cs.pending_wait) : ""}</span>`);
+  el.innerHTML = parts.join(" · ");
+}
+
+async function setClusterSetting(el, change) {
+  el.disabled = true;
+  const r = await fetch("/api/v1/cluster/settings", {
+    method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(change)});
+  const j = await r.json();
+  el.blur();
+  if (j.error) alert(j.error.message);
+  loadNodes();
+}
+
+async function setArch(sel) {
+  const host = sel.dataset.host;
+  sel.disabled = true;
+  const r = await fetch(`/api/v1/nodes/${encodeURIComponent(host)}/arch`, {
+    method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({arch: sel.value || null})});
+  const j = await r.json();
+  sel.blur();
+  if (j.error) alert(`${host}: ${j.error.message}`);
+  loadNodes();
 }
 
 loadChoices().then(() => loadInstances());

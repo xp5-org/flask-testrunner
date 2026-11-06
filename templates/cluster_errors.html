@@ -1,0 +1,151 @@
+{% extends "base.html" %}
+
+{% block content %}
+<style>
+  /* plain body font / size and the stylesheet's table look, like the home page */
+  #ce-wrap .sub { color:#666; margin-bottom:12px; line-height:1.35; }
+  #ce-filters { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+  #ce-filters input, #ce-filters select, #ce-filters button { font-size:1rem; padding:3px 6px; }
+  #ce-actions { display:flex; gap:10px; align-items:center; margin-bottom:12px; }
+  #ce-actions button { font-size:1rem; padding:4px 12px; }
+  #ce-clear { color:#b02a1a; }
+  #ce-stale { display:none; background:#fff6e5; border:1px solid #e6c48a; color:#8a5a00;
+    border-radius:4px; padding:8px 10px; margin-bottom:12px; }
+  #ce-table td { vertical-align:top; line-height:1.3; }
+  #ce-table td.nw { white-space:nowrap; }
+  #ce-table tr.warn td.lvl { color:#c77700; }
+  #ce-table tr.error td.lvl { color:#b02a1a; font-weight:600; }
+  #ce-table tr.acked td { color:#aaa; }
+  #ce-table tr.acked td.lvl { color:#aaa; font-weight:normal; }
+  #ce-table pre { background:#fafafa; border:1px solid #e2e2e2; border-radius:4px; padding:6px; margin:6px 0 0;
+    max-height:200px; overflow:auto; font-size:0.85rem; white-space:pre-wrap; display:none; }
+  #ce-table tr.open pre { display:block; }
+  #ce-table .more { cursor:pointer; color:#1a5fd4; }
+  #ce-table button.ack { font-size:0.9rem; white-space:nowrap; }
+  .muted { color:#999; }
+</style>
+
+<div id="ce-wrap">
+  <h2>Cluster errors</h2>
+  <div class="sub">Dispatch / queue errors from every host (<code>cluster/errors/&lt;host&gt;.jsonl</code>),
+    newest first: planning, dispatch, claim, refusals before step 1, failed steps, merge problems,
+    lost items and workers running stale app code.</div>
+  <div id="ce-stale"></div>
+  <div id="ce-filters">
+    <label>host <input id="f-host" size="14"></label>
+    <label>test <input id="f-test" size="22" placeholder="id or label substring"></label>
+    <label>level <select id="f-level"><option value="">all</option><option>error</option><option>warn</option></select></label>
+    <label>phase <select id="f-phase"><option value="">all</option></select></label>
+    <label>limit <input id="f-limit" size="4" value="200"></label>
+    <button onclick="load()">↻</button>
+    <label><input type="checkbox" id="f-auto" checked> auto-refresh</label>
+    <label><input type="checkbox" id="f-acked"> show acknowledged</label>
+    <label><input type="checkbox" id="f-cleared"> show cleared</label>
+  </div>
+  <div id="ce-actions">
+    <button id="ce-ackall" onclick="ackAll()" title="acknowledge every entry listed: they drop out of the queue widget's Recent fails">✓ Acknowledge all shown</button>
+    <button id="ce-clear" onclick="clearAll()" title="hide every host's entries up to now (the log files are kept; 'show cleared' brings them back)">✕ Clear all errors</button>
+    <span id="ce-count" class="muted"></span>
+  </div>
+  <table id="ce-table">
+    <thead><tr><th>When</th><th>Lvl</th><th>Phase</th><th>Host</th><th>Test</th><th>Reason</th><th>Links</th><th></th></tr></thead>
+    <tbody id="ce-body"><tr><td colspan="8" class="muted">loading…</td></tr></tbody>
+  </table>
+</div>
+
+<script>
+const PHASES = ["plan","dispatch","claim","start","refused","step_fail","ingest","merge","timeout","worker_lost","version","tick"];
+const phaseSel = document.getElementById("f-phase");
+PHASES.forEach(p => phaseSel.insertAdjacentHTML("beforeend", `<option>${p}</option>`));
+const params = new URLSearchParams(location.search);
+for (const k of ["host", "test", "level", "phase", "limit"]) {
+  if (params.get(k)) document.getElementById("f-" + k).value = params.get(k);
+}
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function short(t) { return String(t || "").split(".").pop().replace(/^__testlist__/, ""); }
+function when(ts) {
+  const d = new Date(ts * 1000), age = Date.now() / 1000 - ts;
+  const rel = age < 90 ? Math.round(age) + "s ago" : age < 5400 ? Math.round(age / 60) + "m ago"
+            : age < 129600 ? Math.round(age / 3600) + "h ago" : Math.round(age / 86400) + "d ago";
+  return `<span title="${esc(d.toLocaleString())}">${d.toLocaleTimeString()}</span> <span class="muted">${rel}</span>`;
+}
+
+async function load() {
+  const q = new URLSearchParams();
+  for (const k of ["host", "test", "level", "phase", "limit"]) {
+    const v = document.getElementById("f-" + k).value.trim();
+    if (v) q.set(k, v);
+  }
+  history.replaceState(null, "", "?" + q.toString());
+  if (!document.getElementById("f-acked").checked) q.set("acked", "0");
+  if (document.getElementById("f-cleared").checked) q.set("cleared", "1");
+  let j;
+  try { j = await (await fetch("/api/v1/cluster/errors?" + q)).json(); }
+  catch (e) { document.getElementById("ce-count").textContent = String(e); return; }
+  if (j.error) { document.getElementById("ce-count").textContent = j.error.message; return; }
+  const d = j.data;
+  const stale = document.getElementById("ce-stale");
+  const notes = [];
+  if (d.stale_hosts.length) notes.push("Running different app code than the manager"
+    + (d.manager ? " (" + esc(d.manager) + ", " + esc(d.code_fp) + ")" : "") + ": "
+    + d.stale_hosts.map(h => `<b>${esc(h.host)}</b> (${esc(h.code_fp || "no fingerprint: old app.py")})`).join(", ")
+    + " — restart app.py there.");
+  if (d.disk_code_fp && d.code_fp && d.disk_code_fp !== d.code_fp)
+    notes.push(`Runner code on disk (${esc(d.disk_code_fp)}) changed since the manager started (${esc(d.code_fp)}).`);
+  stale.innerHTML = notes.join("<br>");
+  stale.style.display = notes.length ? "block" : "none";
+  shown = d.entries;
+  document.getElementById("ce-count").textContent = d.count + " entr" + (d.count === 1 ? "y" : "ies")
+    + (d.cleared_before ? " · cleared up to " + new Date(d.cleared_before * 1000).toLocaleString() : "");
+  document.getElementById("ce-ackall").disabled = !d.entries.some(e => !e.acked);
+  const open = new Set([...document.querySelectorAll("#ce-body tr.open")].map(tr => tr.dataset.k));
+  document.getElementById("ce-body").innerHTML = d.entries.map(e => {
+    const k = e.id;
+    const links = [];
+    if (e.report) links.push(`<a href="${esc(e.report)}" target="_blank">report</a>`);
+    if (e.batch_id) links.push(`<a href="/batchreport/${encodeURIComponent(e.batch_id)}" target="_blank" title="${esc(e.batch_id)}">batch</a>`);
+    if (e.run_id) links.push(`<a href="/api/v1/runs/${encodeURIComponent(e.run_id)}" target="_blank" title="${esc(e.run_id)}">run</a>`);
+    const detail = (e.step != null ? `step: ${e.step}\n${e.output || ""}\n` : "")
+                 + (e.note ? `note: ${e.note}\n` : "")
+                 + (e.run_id ? `run: ${e.run_id}\n` : "") + (e.batch_id ? `batch: ${e.batch_id}\n` : "")
+                 + `logged by ${e.logged_by}` + (e.manager ? `, manager ${e.manager}` : "");
+    return `<tr class="${esc(e.level)}${e.acked ? " acked" : ""}${open.has(k) ? " open" : ""}" data-k="${esc(k)}">
+      <td class="nw">${when(e.ts)}</td><td class="lvl">${esc(e.level)}</td>
+      <td>${esc(e.phase)}</td><td>${esc(e.host)}</td>
+      <td title="${esc(e.test_id)}">${esc(e.label || short(e.test_id))}</td>
+      <td class="reason">${esc(e.reason)} <span class="more" onclick="this.closest('tr').classList.toggle('open')">details</span>
+        <pre>${esc(detail)}</pre></td>
+      <td class="nw">${links.join(" · ")}</td>
+      <td><button class="ack" onclick="ack(this.closest('tr').dataset.k, ${!e.acked})">${e.acked ? "↶ un-ack" : "✓ ack"}</button></td></tr>`;
+  }).join("") || '<tr><td colspan="8" class="muted">no entries</td></tr>';
+}
+
+let shown = [];
+async function post(path, body) {
+  try {
+    const j = await (await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"},
+                                        body: JSON.stringify(body)})).json();
+    if (j.error) alert(j.error.message);
+  } catch (e) { alert(String(e)); }
+  load();
+}
+function ack(id, acked) { post("/api/v1/cluster/errors/ack", {ids: [id], acked: acked}); }
+function ackAll() {
+  const ids = shown.filter(e => !e.acked).map(e => e.id);
+  if (ids.length) post("/api/v1/cluster/errors/ack", {ids: ids, acked: true});
+}
+function clearAll() {
+  if (confirm("Clear all cluster errors (every host) up to now?\nThe log files are kept; tick 'show cleared' to see them again."))
+    post("/api/v1/cluster/errors/clear", {});
+}
+
+document.querySelectorAll("#ce-filters input, #ce-filters select").forEach(el =>
+  el.addEventListener("change", () => { if (el.id !== "f-auto") load(); }));
+setInterval(() => { if (document.getElementById("f-auto").checked) load(); }, 10000);
+load();
+</script>
+{% endblock %}

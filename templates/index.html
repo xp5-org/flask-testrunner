@@ -71,6 +71,14 @@ td:last-child {
 </select>
 
 <h2>Available Tests</h2>
+<div id="scan-row" style="display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:0 0 8px;">
+    <button id="scan-btn" type="button" onclick="scanContainers()"
+            title="Look under sourcedir for container directories (a dir with __testparent__.py) that were copied or git-cloned in, and register them. The test list only reads registered directories.">
+        Scan for new containers
+    </button>
+    <a href="/add_from_git" title="Clone a git repository into sourcedir and register it">+add_from_git</a>
+    <span id="scan-status" style="font-size:0.9em;"></span>
+</div>
 <div id="failed-tests-container"></div>
 <div id="testfile-container"></div>
 
@@ -78,6 +86,38 @@ td:last-child {
 
 <script>
 const failedColor = "#f7c5c5";
+
+// POST /api/v1/containers/scan: register container dirs copied/cloned into sourcedir
+async function scanContainers() {
+    const btn = document.getElementById("scan-btn");
+    const status = document.getElementById("scan-status");
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+    btn.disabled = true;
+    status.textContent = "Scanning…";
+    try {
+        const res = await fetch("/api/v1/containers/scan", { method: "POST" });
+        const body = await res.json();
+        if (!res.ok) {
+            status.innerHTML = `<span style="color:#b00;">${esc((body.error || {}).message || res.statusText)}</span>`;
+            return;
+        }
+        const d = body.data;
+        const parts = [`${d.added.length} new`, `${d.removed.length} removed`, `${d.kept} unchanged`];
+        let html = `Scan done in ${d.took_ms} ms: ${parts.join(", ")}.`;
+        if (d.added.length) html += ` New: ${d.added.map(a => `<code>${esc(a.container || a.dir)}</code>`).join(", ")}.`;
+        if (d.removed.length) html += ` Removed: ${d.removed.map(a => `<code>${esc(a.dir)}</code>`).join(", ")}.`;
+        if (d.errors.length) html += ` <span style="color:#b00;">Stub errors: ${d.errors.map(a => `<code>${esc(a.dir)}</code> ${esc(a.error)}`).join("; ")}.</span>`;
+        if (d.orphans.length) html += ` <span style="color:#8a6d00;">Testlists without a __testparent__.py (not loaded): ${d.orphans.map(o => `<code>${esc(o)}</code>`).join(", ")}.</span>`;
+        if (d.added.length || d.removed.length) html += ` <a href="/">Reload the list</a>`;
+        status.innerHTML = html;
+    } catch (e) {
+        status.innerHTML = `<span style="color:#b00;">Scan failed: ${esc(e)}</span>`;
+    } finally {
+        btn.disabled = false;
+    }
+}
 
 document.addEventListener("DOMContentLoaded", async () => {
     const failedContainer = document.getElementById("failed-tests-container");
@@ -159,22 +199,50 @@ document.addEventListener("DOMContentLoaded", async () => {
             const response = await fetch(`/api/v1/runs`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ test: file })
+                body: JSON.stringify({ test: file, host: "any" })
             });
             
-            if (response.ok) {
+            const started = response.ok ? ((await response.json()).data || {}) : {};
+            if (started.dispatched) {
+                statusEl.textContent = `Progress: ${displayName} queued on ${started.host}`
+                    + (started.manager ? "" : " (waiting for a queue manager)");
+                window.dispatchEvent(new Event("cluster:dispatched"));
+                if (started.host === started.me) waitForStart(started.batch_id);
+            } else if (response.ok) {
                 if (!isPolling) {
                     isPolling = true;
                     pollProgress();
                 }
             } else {
-                statusEl.textContent = `Progress: Error (${response.status})`;
+                let msg = `Error (${response.status})`;
+                try { const b = await response.json(); if (b.error) msg = b.error.message; } catch (e) {}
+                statusEl.textContent = `Progress: ${msg}`;
             }
         } catch (err) {
             console.error("Fetch error:", err);
             statusEl.textContent = "Progress: Connection failed.";
         }
     };
+
+    // Queued onto this host: once the queue manager has started it here,
+    // hand over to the local progress poll.
+    async function waitForStart(batchId) {
+        let b = null;
+        try {
+            const r = await fetch(`/api/v1/batches/${encodeURIComponent(batchId)}`);
+            if (r.ok) b = (await r.json()).data;
+        } catch (e) { /* retry */ }
+        const item = b && b.items[0];
+        if (item && item.state === "running") {
+            if (!isPolling) { isPolling = true; pollProgress(); }
+            return;
+        }
+        if (b && (b.state === "done" || (item && ["pass", "fail", "error", "refused", "lost", "cancelled"].includes(item.state)))) {
+            setTimeout(() => location.reload(), 1500);
+            return;
+        }
+        setTimeout(() => waitForStart(batchId), 2000);
+    }
 
     async function pollProgress() {
         const statusEl = document.getElementById("progress-text");
