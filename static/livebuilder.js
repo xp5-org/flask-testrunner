@@ -122,7 +122,7 @@ window.updateFields = function () {
 window.selectAction = function (name, el) {
     orig.selectAction(name, el);
     // OCR preview needs the live instance, so it only exists in live mode
-    $("lv-ocr-bar").style.display = (Live.on && name === "test_ocrwordsearch") ? "" : "none";
+    $("lv-ocr-bar").style.display = (Live.on && canonAction(name) === "screen.find_text") ? "" : "none";
 };
 window.renderConfigEditor = function (config) {
     orig.renderConfigEditor(config);
@@ -277,7 +277,7 @@ function decorateOfflineTimeline() {
 /* ── snapshots (QEMU only) ───────────────────────────────────────────── */
 
 const snapFlag = (v) => typeof v === "boolean" ? v : ["1", "true", "yes", "on"].includes(String(v ?? "").trim().toLowerCase());
-const isQemuSteps = (steps) => (steps || []).some(s => s && s.action === "test_startqemu");
+const isQemuSteps = (steps) => (steps || []).some(s => s && canonAction(s.action) === "qemu.start_emu");
 
 function decorateOfflineSnaps() {
     const cfgBox = $("snap-cfg"), head = $("steps-colhead");
@@ -346,7 +346,7 @@ async function showSnapStore(reset) {
             : d.resumable ? `Play resumes at <b>#${esc(last.id)} ${esc(last.tag)}</b> (${esc(last.step_title || last.label)})`
                           : `last one can't be resumed (disk missing) — Play archives and starts fresh`;
         $("snap-store").innerHTML = `📦 ${n} saved snapshot${n > 1 ? "s" : ""}: ${what}
-            <a href="/diskbuilder#snaps=${encodeURIComponent(m)}" target="_blank" title="snapshot registry and archive">table</a>`;
+            <a href="/store#snaps=${encodeURIComponent(m)}" target="_blank" title="snapshot registry and archive">table</a>`;
     };
     if (SnapStoreCache.mod === m && Date.now() - SnapStoreCache.at < 5000) { render(SnapStoreCache.data); return; }
     try {
@@ -570,7 +570,7 @@ Live.compare = function () {
         let m = $("lv-cmp");
         if (!m) { m = document.createElement("div"); m.id = "lv-cmp"; document.body.appendChild(m); }
         m.innerHTML = `<div id="lv-cmp-head"><b style="flex:1">Last-known-good vs draft r${Live.draft.revision}</b>
-            <span style="font-size:12px;color:#777">${nchg} change(s) — yellow: changed · green: only on that side</span>
+            <span style="font-size:12px;color:var(--muted, #777)">${nchg} change(s) — yellow: changed · green: only on that side</span>
             <button onclick="document.getElementById('lv-cmp').remove()">Close</button></div>
             <div id="lv-cmp-body"><table><tr><th>#</th><th>.py (${lkg.length})</th><th>draft (${dft.length})</th></tr>${rows}</table></div>`;
     });
@@ -588,8 +588,10 @@ Live.compare = function () {
 
 const slotKey = () => "tb-ab-slot:" + mod();
 const abKind = () => (Live.ab && Live.ab.mod === mod()) ? Live.ab.kind : null;
-const abShown = () => !!abKind();
-const curSlot = () => abShown() ? Live.slot : "";
+// a build tool with one Build button, CONFIG build_buttons: the slot it launches, "" = plain; null = toggle
+const abSingle = () => (abKind() === "build_tool" && Live.ab.single_slot != null) ? Live.ab.single_slot : null;
+const abShown = () => !!abKind() && abSingle() === null;
+const curSlot = () => abShown() ? Live.slot : (abSingle() || "");
 
 async function loadAb() {
     const m = mod();
@@ -623,6 +625,10 @@ function renderAb() {
     run.title = !slot ? "" : kind === "build_tool"
         ? `build into slot ${slot} with slot ${slot}'s build input (container page)`
         : `run against the container's slot ${slot} build`;
+    if (abSingle() !== null) {
+        run.innerHTML = "&#9654; Build";
+        run.title = slot ? `every build of this testlist goes to slot ${slot}` : "";
+    }
     if (!abShown()) { $("lv-btn-report").title = REPORT_TITLE; return; }
     const slots = Live.ab.slots || {};
     // one button per slot the container declares (PARENT build_slots)
@@ -1043,7 +1049,7 @@ function selectLive(uid, step, editable) {
     Live.selStep = step;
     const view = ed ? {...step, ...ed} : step;
     orig.selectAction(view.action);
-    $("lv-ocr-bar").style.display = (view.action === "test_ocrwordsearch") ? "" : "none";
+    $("lv-ocr-bar").style.display = (canonAction(view.action) === "screen.find_text") ? "" : "none";
     renderParamTable(State.schema[view.action] || {}, view.param || {});
     renderStepDescription(view.description || "", view.title || "");
     // a restored edit is still unsaved: leaving again must stash it again
@@ -1552,7 +1558,7 @@ function showCropFromParams() {
     const box = $("lv-crop"), img = $("lv-img");
     const val = (k) => { const el = document.getElementById(`p_${k}`); return el ? el.value : ""; };
     const v = ["startx", "starty", "stopx", "stopy"].map(k => parseFloat(val(k)));
-    const isOcr = State.currentSelectedAction === "test_ocrwordsearch";
+    const isOcr = canonAction(State.currentSelectedAction) === "screen.find_text";
     if (!isOcr || v.some(isNaN) || !img.naturalWidth || !Live.ocr) { box.style.display = "none"; return; }
     const k = (img.clientWidth / img.naturalWidth) * scaleOf();
     box.style.left = (v[0] * k) + "px"; box.style.top = (v[1] * k) + "px";
@@ -1566,7 +1572,7 @@ document.addEventListener("input", (e) => { if (e.target.closest && e.target.clo
     const pt = (e) => { const r = img.getBoundingClientRect();
         return [Math.max(0, Math.min(r.width, e.clientX - r.left)), Math.max(0, Math.min(r.height, e.clientY - r.top))]; };
     wrap.addEventListener("mousedown", (e) => {
-        if (!Live.ocr || State.currentSelectedAction !== "test_ocrwordsearch") return;
+        if (!Live.ocr || canonAction(State.currentSelectedAction) !== "screen.find_text") return;
         e.preventDefault();
         Live.cropDrag = pt(e);
         wrap.classList.add("cropping");
@@ -1622,16 +1628,16 @@ function keySteps(inst, text, keys, shot) {
     const name = inst.id.startsWith("run:") ? inst.id.slice(4) : inst.label;
     if (inst.kind === "qemu" || inst.kind === "basilisk") {
         const out = [];
-        if (text) out.push({action: "test_sendkeyboardinput", title: `manual: type "${text}"`,
+        if (text) out.push({action: "qemu.type_text", title: `manual: type "${text}"`,
                             param: {name, inputstring: text, takeascreenshot: shot && !keys.length}});
-        if (keys.length) out.push({action: "test_sendspecialkeys", title: `manual: ${keys.join(", ")}`,
+        if (keys.length) out.push({action: "qemu.press_keys", title: `manual: ${keys.join(", ")}`,
                                    param: {name, keys: keys.map(k => QEMU_KEY[k] || k.toLowerCase()), takeascreenshot: shot}});
         return out;
     }
     const param = {name, takeascreenshot: shot};
     if (text) param.cmd_text = text;
     if (keys.length) param.special_keys = keys.slice();
-    return [{action: "test_sendcommand", title: `manual: ${[text && `"${text}"`, ...keys].filter(Boolean).join(" + ")}`, param}];
+    return [{action: "pc.type_text", title: `manual: ${[text && `"${text}"`, ...keys].filter(Boolean).join(" + ")}`, param}];
 }
 
 Live.sendKeys = async function () {

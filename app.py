@@ -3,8 +3,12 @@ _HELPERS = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "helpers"
 if _HELPERS not in _sys.path:
     _sys.path.insert(0, _HELPERS)
 import sys
-# no bytecode writes into the shared tree
-sys.dont_write_bytecode = True
+import tempfile as _tempfile
+# bytecode goes to a per-host local dir, never into the shared tree: testlists and helpers live on the NAS, and
+# without a cache every registry reload recompiles all of them from there
+sys.pycache_prefix = (_os.environ.get("RUNNER_PYCACHE")
+                      or _os.path.join(_tempfile.gettempdir(), "testrunner-pycache"))
+sys.dont_write_bytecode = False
 
 import iotrace          # RUNNER_IOTRACE=1: per-call-site fs/sqlite op counters, see iotrace.py
 iotrace.install()
@@ -13,18 +17,22 @@ import copy
 import os
 import re
 import threading
+import time
 import json
 import apphelpers
 import dispatchhelper
 import stepplan
 import importlib.util
 from appstate import progress_state
-from flask import Flask, render_template, send_from_directory, jsonify, request, abort
+from flask import Flask, render_template, send_from_directory, jsonify, request, abort, redirect, url_for
 from jinja2 import ChoiceLoader, FileSystemLoader
 import apphelpers, test_runner
 import runhelper
 import hostflags
+import uitheme
+import homeview
 import buildhelper
+import activityreport
 import apphelpers as testid
 from dbhelper import ReportDB, db
 import archivehelper
@@ -40,14 +48,13 @@ app = Flask(__name__)
 app.jinja_env.filters["linkify"] = apphelpers.linkify
 app.jinja_env.filters["render_description"] = apphelpers.render_description
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-REPORT_DIR = os.path.join(BASE_DIR, "reports")
+import storagepaths
 FLASKRUNNER_HELPERDIR = "/testrunnerapp/helpers"
 
 import testsrcpaths
 TESTLIST_ROOT     = testsrcpaths.SOURCEDIR
 TESTSRC_HELPERDIR = testsrcpaths.PYHELPERS
 PROJFILES_ROOT    = testsrcpaths.TESTSRC_BASE  # served read-only at /projfiles/
-DB_PATH = os.path.join(BASE_DIR, "report.sqlite")
 if TESTSRC_HELPERDIR not in sys.path:
     sys.path.insert(0, TESTSRC_HELPERDIR)
 
@@ -56,7 +63,8 @@ if TESTSRC_HELPERDIR not in sys.path:
 def inject_nav_and_paths():
     return {
         "nav_actions": build_nav(app),
-        "paths": {}
+        "paths": {},
+        "theme_css": uitheme.css_vars(),
     }
 
 
@@ -180,11 +188,8 @@ def get_index_summaries(db_conn):
 @app.route("/")
 @nav("Home")
 def index():
-    if not os.path.exists(REPORT_DIR):
-        os.makedirs(REPORT_DIR)
-    db_conn = ReportDB()
-    latest_summary = get_index_summaries(db_conn)
-    return render_template("index.html", latest_summary=latest_summary)
+    os.makedirs(storagepaths.path("testlistruns"), exist_ok=True)
+    return render_template("index.html", home_mode=homeview.load())
 
 
 @app.route("/reports")
@@ -199,13 +204,17 @@ def reports_page():
         r["system"] = (info.get("system") or "Unknown").upper()
         r["platform"] = info.get("platform") or ""
         r["host_flag"] = (hostflags.required_flag(r["test_id"]) if info else "") or ""
+        node = (r.get("tags") or {}).get("release_node") if isinstance(r.get("tags"), dict) else None
+        node = node or info.get("release_node")
+        if node:
+            r["host"] = f"{node} via {r.get('host') or 'unknown'}"
     return render_template("reports.html", reports=rows)
 
 
 @app.route("/api/archive_reports", methods=["POST"])
 def api_archive_reports():
     """Archive reports for one container: keep its N most recent (across variant testlists) or clear all.
-    Keyed on testparentname (as /test/<container> groups), not the live registry. DB/dir are removed only after the archive.db/reports_archive copy is verified (archivehelper.py).
+    Keyed on testparentname (as /test/<container> groups).
     """
     body = request.get_json(silent=True) or {}
     testparentname = body.get("testparentname")
@@ -216,7 +225,7 @@ def api_archive_reports():
         ids = body.get("report_ids")
         if not isinstance(ids, list) or not ids or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
             return jsonify({"status": "error", "message": "report_ids must be a non-empty list"}), 400
-        result = archivehelper.archive_reports(ids, ReportDB(), report_dir=REPORT_DIR)
+        result = archivehelper.archive_reports(ids, ReportDB())
         with _index_cache_lock:
             _index_cache["data"] = None
         return jsonify({"status": "ok", "remaining": 0, **result})
@@ -255,7 +264,7 @@ def api_archive_reports():
         return jsonify({"status": "ok", "archived": [], "failed": [], "remaining": 0,
                         "message": "Nothing to archive"})
 
-    result = archivehelper.archive_reports(report_ids, db_conn, report_dir=REPORT_DIR)
+    result = archivehelper.archive_reports(report_ids, db_conn)
 
     with _index_cache_lock:
         _index_cache["data"] = None
@@ -263,10 +272,16 @@ def api_archive_reports():
     return jsonify({"status": "ok", "remaining": remaining, **result})
 
 
+@app.route("/newproj")
+@nav("New project")
+def newproj():
+    """New parent container from a few answers and example testlists (static/newproj.js; API /api/v1/patterns, /api/v1/newproj)."""
+    return render_template("newproj.html")
+
+
 @app.route("/cloneproj")
-@nav("Clone")
 def cloneproj():
-    """Compose a container from parts of another (static/compose.js; API /api/v1/compose)."""
+    """Archived, replaced by /newproj and off the nav bar: compose a container from parts of another (static/compose.js; API /api/v1/compose)."""
     return render_template("cloneproj.html")
 
 
@@ -278,7 +293,7 @@ def add_from_git():
 
 @app.route("/cloneproj/legacy")
 def cloneproj_legacy():
-    """The old one-testlist clone wizard (POST /api/v1/tests)."""
+    """Archived with /cloneproj: the one-testlist clone wizard (POST /api/v1/tests)."""
     test_runner.reload_tests()
     return render_template("cloneproj_legacy.html")
 
@@ -328,12 +343,13 @@ def testbuilder(test_id):
 
     output       = {"functions": list(dispatch.keys()), "schemas": schemas}
     action_schema = get_dynamic_action_schema(output)
-    return render_template("testbuilder.html", schema=action_schema, initial_testid=test_id)
+    aliases = {n: f._alias_of for n, f in dispatch.items() if dispatchhelper.is_alias(f)}
+    return render_template("testbuilder.html", schema=action_schema, action_aliases=aliases,
+                           initial_testid=test_id)
 
 
 @app.route("/containeredit", defaults={"container": None})
 @app.route("/containeredit/<path:container>")
-@nav("Containers")
 def containeredit(container):
     """Editor for a directory's __testparent__.py (blurb, batch buttons, page layout); a form over /api/v1/tests and /api/v1/containers/<id>/parent."""
     test_runner.reload_tests()
@@ -402,8 +418,9 @@ def progress():
 
 @app.route("/reports/<path:filepath>")
 def view_report(filepath):
-    full_path = os.path.join(REPORT_DIR, filepath)
-    if not os.path.isfile(full_path):
+    """A run report file; runs written before a storage move and the reports scratch folder are found too."""
+    full_path = storagepaths.report_file(filepath)
+    if not full_path:
         return "File not found", 404
     directory, filename = os.path.split(full_path)
     return send_from_directory(directory, filename)
@@ -417,6 +434,23 @@ def view_batch_report(batch_id):
     if not batch:
         return "Batch not found", 404
     return batchreport.render(batch)
+
+
+@app.route("/notes")
+@nav("Notes")
+def notes_page():
+    """Notes, review requests and action approvals (helpers/notes.py), filterable by container scope."""
+    return render_template("notes.html")
+
+
+@app.route("/notes/<nid>")
+def note_page(nid):
+    """One note, review or action with its full comment chain; the shareable link for it (comments at #c<n>)."""
+    try:
+        notes.get(nid)
+    except notes.NoteError as e:
+        return str(e), e.status
+    return render_template("note.html", nid=nid)
 
 
 @app.route("/cluster/errors")
@@ -445,11 +479,30 @@ def serve_projfile(filepath):
 
 @app.route("/reload", methods=["GET", "POST"])
 def reload_app():
-    """Re-exec this process in place to pick up code changes to app.py """
+    """Re-exec this process in place to pick up code changes to app.py.  Every process the runs registered
+    (appstate.process_registry: emulators, host services and their process groups) is killed first: exec keeps
+    this pid but forgets them, and they would keep running on the host and break the next run."""
     import time as _time
 
     def _reexec():
         _time.sleep(0.5)
+        try:
+            killed = process_registry.kill_all()
+            if killed:
+                print(f"[reload] killed registered processes: {', '.join(killed)}", flush=True)
+        except Exception as e:
+            print(f"[reload] kill_all failed: {e}", flush=True)
+        # werkzeug marks its listening socket inheritable and names it in WERKZEUG_SERVER_FD; the new process must
+        # not hold it, or its own bind of the port fails. Windows has no fcntl and its execv spawns a child.
+        server_fd = os.environ.pop("WERKZEUG_SERVER_FD", None)
+        if server_fd and server_fd.isdigit():
+            try:
+                if os.name == "nt":
+                    os.set_handle_inheritable(int(server_fd), False)
+                else:
+                    os.set_inheritable(int(server_fd), False)
+            except OSError as e:
+                print(f"[reload] could not make the server socket non-inheritable: {e}", flush=True)
         try:
             import fcntl
             for fd in range(3, 4096):
@@ -580,14 +633,46 @@ def clone_as_new():
     }), 200
 
 
+def _warm_container_caches():
+    """Prime what a container page builds once per process: the step catalog, the build schema, every resolved
+    testlist CONFIG, and each tracked container's build rows, store paths and slot git info."""
+    import containercache, dispatchhelper
+    t0 = time.time()
+    try:
+        dispatchhelper.canonical("run.terminate_all")
+        buildhelper.ensure_schema()
+        with apphelpers.registry_lock:
+            cids = sorted({apphelpers.container_id(i.get("id"), i.get("system"))
+                           for i in apphelpers.testfile_registry.values() if i.get("id")})
+        for cid in cids:
+            children, cdir = containercache.lookup(cid)
+            for m in children or []:
+                _load_module_config(m, shared=True)
+            parent = (apphelpers.load_parent(cdir) if cdir else None) or {}
+            if not children or not (parent.get("ab_testing") or parent.get("build_tracker")):
+                continue
+            buildhelper.list_builds(cid, limit=25)
+            buildhelper.lane_state(cid, buildhelper.host_platform())
+            slots = list(buildhelper.container_slots(cid))
+            if len(slots) > 1:
+                with apphelpers.registry_lock:
+                    tools = [m for m in children if (apphelpers.testfile_registry.get(m) or {}).get("build_tool")]
+                tool_cfgs = [(m, _load_module_config(m, shared=True) or {}) for m in tools]
+                buildhelper.slot_map(cid, tool_cfgs)
+    except Exception as e:
+        print(f"[warm] container caches: {type(e).__name__}: {e}")
+    print(f"[warm] container caches ready in {time.time() - t0:.1f}s")
+
+
 @app.route("/test/<path:container>")
 def test_details(container):
     report_name = request.args.get("report_name")
     test_runner.reload_tests()
 
+    import containercache
+    children, _cdir = containercache.lookup(container)
     with apphelpers.registry_lock:
-        children = testid.resolve_container(container, apphelpers.testfile_registry)
-        if not children:
+        if not children or children[0] not in apphelpers.testfile_registry:
             return "Container not found", 404
 
         meta        = apphelpers.testfile_registry[children[0]]
@@ -605,7 +690,10 @@ def test_details(container):
         container_ab_testing   = bool((container_parent or {}).get("ab_testing"))
         container_build_tracker = (container_ab_testing
                                    or bool((container_parent or {}).get("build_tracker")))
+        # release_lanes: build_output keys whose newest zip per platform gets a download row even with A/B on
+        container_release_lanes = [str(k) for k in ((container_parent or {}).get("release_lanes") or [])]
         container_tool_registry = bool((container_parent or {}).get("tool_registry"))
+        container_activity_thumbs = bool((container_parent or {}).get("activity_thumbnails"))
         container_vm_registry = bool((container_parent or {}).get("vm_registry"))
         container_status_by_platform = bool((container_parent or {}).get("status_by_platform"))
         container_hide_unreported = (container_parent or {}).get("status_hide_unreported") is not False
@@ -672,6 +760,7 @@ def test_details(container):
 
     # keyed by container id (URL slug); per lane: {lane: {slot: state}}
     tracked_builds, ab_selection = [], {}
+    latest_builds = []          # build_tracker without ab_testing: [{lane, label, rows: newest build per platform}]
     tracked_extra = 0
     ab_state = {}
     # ?plat=: host type the A/B pins are viewed/edited for (default: this host)
@@ -682,6 +771,7 @@ def test_details(container):
     run_slots = []
     build_input = {s: {} for s in build_slots}
     slot_workdir = {s: (None, False) for s in build_slots}
+    slot_map = None
     if container_build_tracker:
         tracked_builds = buildhelper.list_builds(container, limit=25)
         ab_state       = buildhelper.lane_state(container, pin_platform)
@@ -698,10 +788,28 @@ def test_details(container):
                     tracked_extra += 1
         tracked_builds.sort(key=lambda b: -b["id"])
         run_slots = [sl for sl in build_slots if any(lane.get(sl) for lane in ab_selection.values())]
+        if not container_ab_testing or container_release_lanes:
+            # no A/B: one row per lane x platform = the newest stored build there (what a plain run uses on that host type);
+            # with A/B, only the PARENT release_lanes, so each release zip has its download
+            for b in buildhelper.list_builds(container, limit=500):
+                if b["container"] != container or not (b["store_exists"] or buildhelper.is_system(b)):
+                    continue
+                if container_ab_testing and b["output_key"] not in container_release_lanes:
+                    continue
+                lane = next((l for l in latest_builds if l["lane"] == b["output_key"]), None)
+                if lane is None:
+                    lane = {"lane": b["output_key"], "label": buildhelper.lane_label(b["output_key"]), "rows": []}
+                    latest_builds.append(lane)
+                if all(r["platform"] != b["platform"] for r in lane["rows"]):
+                    lane["rows"].append(b)
+            order = list(buildhelper.KEY_LABELS)
+            latest_builds.sort(key=lambda l: (order.index(l["lane"]) if l["lane"] in order else len(order), l["lane"]))
         tool_cfgs = [(tc["module"], child_cfgs[tc["module"]])
                      for tc in matching_tests if tc.get("build_tool")]
         slot_workdir = {sl: buildhelper.slot_workdir(container, sl, tool_cfgs)
                         for sl in build_slots}
+        if len(build_slots) > 1:
+            slot_map = buildhelper.slot_map(container, tool_cfgs)
     tool_registry = []
     if container_tool_registry:
         declared = {n: m for m in children
@@ -725,6 +833,15 @@ def test_details(container):
             status_platforms = run_platforms
     for test_copy in matching_tests:
         test_copy["slot_runs"] = slot_runs.get(test_copy["module"], {})
+    dep_view = {"parents": [], "children": []}
+    try:
+        dep_view = buildhelper.dependency_view(container)
+        dep_stale = buildhelper.dependency_staleness(container) if dep_view["parents"] else {}
+    except Exception as e:
+        print(f"[test_details] dependencies of {container}: {e}")
+        dep_stale = {}
+    for test_copy in matching_tests:
+        test_copy["dep_stale"] = dep_stale.get(test_copy["module"], {})
 
     failure_logs = db.get_failed_steps_log(human_label)
 
@@ -761,6 +878,10 @@ def test_details(container):
         container_build_tracker=container_build_tracker,
         container_tool_registry=container_tool_registry,
         tool_registry=tool_registry,
+        container_activity_thumbs=container_activity_thumbs,
+        dep_parents=dep_view["parents"],
+        dep_children=dep_view["children"],
+        activity_charts=(activityreport.list_charts(container, limit=12) if container_activity_thumbs else []),
         container_vm_registry=(container_vm_registry
                                or any(t.get("vm_config") or t.get("vm_matrix") for t in matching_tests)),
         container_ab_testing=container_ab_testing,
@@ -768,6 +889,7 @@ def test_details(container):
         hide_unreported=container_hide_unreported,
         tracked_builds=tracked_builds,
         tracked_extra=tracked_extra,
+        latest_builds=latest_builds,
         ab_selection=ab_selection,
         ab_state=ab_state,
         pin_platform=pin_platform,
@@ -787,6 +909,7 @@ def test_details(container):
         collapsed_sections=list((container_parent or {}).get("collapsed_sections") or []),
         run_slots=run_slots,
         slot_workdir=slot_workdir,
+        slot_map=slot_map,
         ab_orders=list(buildhelper.AB_ORDERS),
         container_view=container_view,
         container_views=list(apphelpers.CONTAINER_VIEWS),
@@ -907,18 +1030,18 @@ _resolved_cfg_cache = {}  # src_module -> (source signature, resolved CONFIG)
 def _load_module_config(src_module: str, shared: bool = False) -> dict | None:
     """CONFIG dict of a testlist module (slug or module dot-path), with plan references expanded. Shared by module_path, test_details, api_build_artifacts.
     The literal on-disk form is apiv1._raw_config.
-    Resolved once per source signature (test_runner's stat of every registered dir's .py files, plans included),
-    not per page load. shared=True returns the cached dict itself: the caller must not modify it.
+    Resolved once per stamp of the module's own dir, its testlists, parent and plans; not per page load.
+    shared=True returns the cached dict itself: the caller must not modify it.
     """
-    import apiv1
-    sig = test_runner._last_load[0] if test_runner._last_load else None
+    import apiv1, containercache
+    full_path = apiv1._full_path(src_module)
+    if not full_path:
+        return None
+    sig = containercache.dir_stamp(os.path.dirname(os.path.abspath(full_path)))
     hit = _resolved_cfg_cache.get(src_module)
     if sig is not None and hit and hit[0] == sig:
         resolved = hit[1]
     else:
-        full_path = apiv1._full_path(src_module)
-        if not full_path:
-            return None
         try:
             cfg = apiv1._extract_config(full_path)
         except ValueError:
@@ -1146,7 +1269,7 @@ def list_disk_images():
 @app.route("/api/clone_disk_image", methods=["POST"])
 def clone_disk_image_route():
     """Clone a disk image into the project. Body: {"source_path": "...", "config": {...}} (dest {projbasedir}{projdir}/{hdd1_img}) or {"source_path": "...", "path": "..."};
-    optional size_mb (grow: file copy, not bootable), image_name, overwrite. Exact copy without size_mb.
+    optional size_mb (grow: file copy non bootable image), image_name, overwrite. Exact copy without size_mb.
     """
     data      = request.json or {}
     src       = data.get("source_path")
@@ -1205,12 +1328,18 @@ def _guard_sourcedir(path):
     return ap if testsrcpaths.under_sourcedir(ap) else None
 
 
-@app.route("/diskbuilder")
-@nav("Disk Builder")
-def diskbuilder():
-    """Diskbuilder workspace, browse captured artifacts"""
+@app.route("/store")
+@nav("Store")
+def store():
+    """Store: VM disks, media and program files, build and tool objects, disk usage; the disk builder is a tab."""
     test_runner.reload_tests()
-    return render_template("diskbuilder.html")
+    return render_template("store.html")
+
+
+@app.route("/diskbuilder")
+def diskbuilder():
+    """Old address of the Store page."""
+    return redirect("/store#tab=builder")
 
 
 @app.route("/api/list_artifacts", methods=["GET"])
@@ -1401,7 +1530,7 @@ def scan_media_route():
 
 @app.route("/api/update_media", methods=["POST"])
 def update_media_route():
-    """Annotate an indexed item. Body: {"id", optional "shortname","description","kind"}."""
+    """Annotate an indexed item. Body: {"id", optional "shortname","description","kind","platform"}."""
     data = request.json or {}
     mod, err = _load_medialibhelpers()
     if err:
@@ -1409,7 +1538,8 @@ def update_media_route():
     if not data.get("id"):
         return jsonify({"status": "error", "message": "need id"}), 400
     ok, msg = mod.update_media(data["id"], shortname=data.get("shortname"),
-                              description=data.get("description"), kind=data.get("kind"))
+                              description=data.get("description"), kind=data.get("kind"),
+                              platform=data.get("platform"))
     return jsonify({"status": "ok" if ok else "error", "message": msg}), (200 if ok else 400)
 
 
@@ -1455,15 +1585,22 @@ def instances_page():
 
 INFO_CONTENT_PATH = os.path.join(BASE_DIR, "info_content.txt")
 
-@app.route("/info")
-@nav("Info", align="right")
-def info_page():
+@app.route("/settings")
+@nav("Settings", align="right")
+def settings_page():
+    """Global UI theme, cluster auth, and the about text from info_content.txt."""
     try:
         with open(INFO_CONTENT_PATH, "r", encoding="utf-8") as f:
             raw = f.read()
     except FileNotFoundError:
         raw = ""
-    return render_template("info.html", content=render_info_markup(raw))
+    return render_template("settings.html", content=render_info_markup(raw),
+                           theme=uitheme.load(), theme_options=uitheme.options())
+
+
+@app.route("/info")
+def info_page():
+    return redirect(url_for("settings_page"))
 
 
 def get_dynamic_action_schema(output_data):
@@ -1491,7 +1628,137 @@ def sync_test_data(module_name, new_steps, new_build_config):
         return False, str(e)
 
 
+import authz
+import notes
+import storehelper
+import tasktrace
+import apitraffic
+apitraffic.install(app)   # first, so its timer runs before authz and tasktrace
+import reqprofile
+reqprofile.install(app)   # ?_profile=1 from this host or a cluster caller
+tasktrace.init_app(app)
+authz.init_app(app)
 app.register_blueprint(api_v1)
+
+
+def _notes_scope(scope, refs):
+    """A container id that has testlists, or "global"; with no scope given, the first test ref's container."""
+    import apiv1
+    runhelper.ensure_registry()
+    if not scope:
+        for r in refs:
+            if r["type"] == "test":
+                meta = apiv1._meta(r["value"])
+                if not meta:
+                    raise notes.NoteError(f"unknown test {r['value']}", 404)
+                return testid.container_id(meta["id"], meta.get("system"))
+            if r["type"] == "container":
+                scope = r["value"]
+                break
+    if not scope or scope == "global":
+        return "global"
+    with apphelpers.registry_lock:
+        if not testid.resolve_container(scope, apphelpers.testfile_registry):
+            raise notes.NoteError(f"unknown container {scope!r} (ids carry an arch suffix, e.g. "
+                                  "86box-remote-monitor--i386)", 404)
+    return scope
+
+
+app.register_blueprint(notes.make_blueprint(_notes_scope))
+app.register_blueprint(storehelper.make_blueprint())
+
+
+import testlistops
+from newprojecthelper import update_parent_in_file
+
+
+def _registry_entries():
+    runhelper.ensure_registry()
+    with apphelpers.registry_lock:
+        return {m: dict(i) for m, i in apphelpers.testfile_registry.items()}
+
+
+def _entries_in(directory):
+    d = os.path.abspath(directory)
+    return {m: i for m, i in _registry_entries().items()
+            if i.get("__full_path__") and os.path.dirname(os.path.abspath(i["__full_path__"])) == d}
+
+
+def _testlist_busy(module, slug):
+    """Where the testlist is queued or running, cluster-wide, else None."""
+    import clusterhelper
+    from appstate import run_registry
+    needles = (f'"{module}"', f'"{slug}"')
+    try:
+        act = json.dumps(clusterhelper.activity(), default=str)
+        if any(n in act for n in needles):
+            return "queued or running in the cluster (GET /api/v1/cluster/activity)"
+        runs = json.dumps(run_registry.snapshot(), default=str)
+        if any(n in runs for n in needles):
+            return "a run on this host uses it (GET /api/v1/runs)"
+    except Exception as e:
+        return f"could not check cluster activity: {e}"
+    return None
+
+
+def _vm_consumers(directory, vm_id):
+    import vmconfig
+    try:
+        entries, _ = vmconfig.scan(directory)
+    except Exception:
+        return []
+    out = []
+    for m, i in _entries_in(directory).items():
+        spec = i.get("vm_matrix")
+        if not spec:
+            continue
+        try:
+            if any(vmconfig.split_cell(c)[0] == vm_id for c in vmconfig.select(spec, entries)):
+                out.append(m)
+        except Exception:
+            out.append(m)
+    return out
+
+
+def _container_dir_any(cid):
+    """Dir of a container id, including a registered container with no testlists yet."""
+    import apiv1
+    import projecthelper
+    d = apiv1._container_dir(cid)[1]
+    if d:
+        return d
+    for row in projecthelper.list_registered():
+        if row.get("container") == cid and not row.get("error"):
+            return row.get("dir") or row.get("path") or projecthelper._abs(row["rel_dir"])
+    return None
+
+
+def _scope_for(directory):
+    for i in _entries_in(directory).values():
+        return testid.container_id(i["id"], i.get("system"))
+    import projecthelper
+    d = os.path.abspath(directory)
+    for row in projecthelper.list_registered():
+        if projecthelper._abs(row["rel_dir"]) == d and row.get("container"):
+            return row["container"]
+    return "global"
+
+
+def _testlistops_ctx():
+    import apiv1
+    return testlistops.Ctx(
+        root=TESTLIST_ROOT, db_path=storagepaths.path("report_db"), meta=apiv1._meta,
+        all_meta=lambda: list(_registry_entries().values()),
+        container_dir=_container_dir_any,
+        scope_for=_scope_for,
+        siblings=lambda d: {m: list((i.get("types") or {}).keys()) for m, i in _entries_in(d).items()},
+        busy=_testlist_busy, reload=lambda: test_runner.reload_tests(),
+        parent_of=lambda d: apphelpers.load_parent(d) or {},
+        write_config=update_config_in_file, write_parent=update_parent_in_file,
+        vm_consumers=_vm_consumers)
+
+
+app.register_blueprint(testlistops.make_blueprint(_testlistops_ctx))
 
 
 route_file = os.path.join(TESTSRC_HELPERDIR, 'customflaskroutes.py')
@@ -1507,17 +1774,57 @@ if os.path.isfile(route_file):
         module.register_routes(app)
 
 
+PORT_WAIT = 120     # seconds startup polls for the API port; after /reload the old process may still hold it
+
+
+def _port_free(port):
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name != "nt":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # as werkzeug binds; TIME_WAIT is not "in use"
+        s.bind(("0.0.0.0", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _serve(port):
+    """Serve the API, or end the process: a runner whose API cannot bind must not stay up heartbeating to the hub
+    as a live worker with no HTTP."""
+    import time as _time
+    deadline = _time.monotonic() + PORT_WAIT
+    while not _port_free(port):
+        if _time.monotonic() >= deadline:
+            print(f"[startup] port {port} still in use after {PORT_WAIT}s; exiting", flush=True)
+            os._exit(1)
+        _time.sleep(0.5)
+    try:
+        app.run(host="0.0.0.0", port=port, debug=True, use_reloader=False)
+    except BaseException as e:
+        print(f"[startup] API server on port {port} stopped: {type(e).__name__}: {e}; exiting", flush=True)
+        os._exit(1)
+
+
 if __name__ == "__main__":
     test_runner.db.init_report_db()
-    test_runner.reload_tests()
+    test_runner.initial_load()
+    threading.Thread(target=_warm_container_caches, daemon=True, name="warm-containers").start()
     try:
         import nodestatus
         nodestatus.start_reporter_thread()
     except Exception as e:
         print(f"nodestatus reporter not started: {e}")
     try:
+        import jitterprobe
+        jitterprobe.start()
+    except Exception as e:
+        print(f"jitter probe not started: {e}")
+    try:
         import clusterhelper
         clusterhelper.start_thread()
     except Exception as e:
         print(f"cluster worker not started: {e}")
-    app.run(host="0.0.0.0", port=8080, debug=True, use_reloader=False)
+    _serve(8080)

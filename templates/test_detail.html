@@ -8,6 +8,11 @@
     instead stacks one line per system type (status_platforms) with that
     system's newest run. Every status links to the report it came from. -#}
 {% set PLAT_ABBR = {'linux': 'lin', 'windows': 'win', 'macos': 'mac', 'freebsd': 'bsd', 'opensolaris': 'sol', 'unknown': 'unk'} %}
+{#- a build target such as linux_i586 shows as lin-i586 -#}
+{% macro plat_abbr(p) -%}
+{%- if '_' in p -%}{{ PLAT_ABBR.get(p.split('_')[0], p.split('_')[0][:3]) }}-{{ p.split('_', 1)[1] }}
+{%- else -%}{{ PLAT_ABBR.get(p, p[:3]) }}{%- endif -%}
+{%- endmacro %}
 {% macro st_class(st) -%}
 {{ 'green' if st == 'PASS' else ('red' if st == 'FAIL' else ('warn' if st == 'WARN' else ('gray unrun' if not st else 'gray'))) }}
 {%- endmacro %}
@@ -19,15 +24,22 @@
 <span class="{{ cls }}" {% if title %}title="{{ title }}"{% endif %}>{{ caller() if caller else '' }}{{ st or empty }}</span>
 {%- endif -%}
 {%- endmacro %}
+{#- Action column width in px: one compact row of a slot-letter button per slot plus Edit.
+    Variant has no width and takes whatever is left. fitActionColumns refines this to the
+    measured buttons. -#}
+{% macro actions_col(ab) -%}
+{%- set n = ([build_slots|length, run_slots|length]|max) if ab else 1 -%}
+<col style="width:{{ 22 + (25 if ab else 34) * n + 40 }}px">  <!-- actions -->
+{%- endmacro %}
 {% macro ab_colgroup() -%}
 <colgroup>
-    <col style="width:22%">  <!-- variant -->
-    <col style="width:16%">  <!-- actions -->
-    <col style="width:25%">  <!-- id -->
-    <col style="width:9%">   <!-- system -->
-    <col style="width:10%">  <!-- flags -->
+    <col>  <!-- variant: remainder -->
+    {{ actions_col(true) }}
+    <col style="width:20%">  <!-- id -->
+    <col style="width:56px">  <!-- system -->
+    <col style="width:11%">  <!-- flags -->
     {%- for slot in build_slots %}
-    <col style="width:9%">   <!-- status {{ slot }} -->
+    <col style="width:64px">  <!-- status {{ slot }} -->
     {%- endfor %}
 </colgroup>
 {%- endmacro %}
@@ -38,45 +50,71 @@
 {% macro mono_colgroup() -%}
 {%- if container_ab_testing -%}
 <colgroup>
-    <col style="width:22%">  <!-- variant -->
-    <col style="width:16%">  <!-- actions -->
-    <col style="width:25%">  <!-- id -->
-    <col style="width:9%">   <!-- system -->
-    <col style="width:10%">  <!-- flags -->
-    <col style="width:{{ 9 * (build_slots|length) }}%">  <!-- status -->
+    <col>  <!-- variant: remainder -->
+    {{ actions_col(true) }}
+    <col style="width:20%">  <!-- id -->
+    <col style="width:56px">  <!-- system -->
+    <col style="width:11%">  <!-- flags -->
+    <col style="width:{{ 64 * (build_slots|length) }}px">  <!-- status -->
 </colgroup>
 {%- else -%}
 <colgroup>
-    <col style="width:30%">  <!-- variant -->
-    <col style="width:10%">  <!-- actions -->
-    <col style="width:32%">  <!-- id -->
-    <col style="width:10%">  <!-- system -->
-    <col style="width:10%">  <!-- flags -->
-    <col style="width:8%">   <!-- status -->
+    <col>  <!-- variant: remainder -->
+    {{ actions_col(false) }}
+    <col style="width:24%">  <!-- id -->
+    <col style="width:56px">  <!-- system -->
+    <col style="width:11%">  <!-- flags -->
+    <col style="width:64px">  <!-- status -->
 </colgroup>
+{%- endif -%}
+{%- endmacro %}
+{#- A cascade testlist's per-cell results in one slot: a pass count that opens to one line per cell,
+    each with its newest status per system. VM matrix tests have the VM grid for this instead. -#}
+{% macro ab_cell_list(test, slot, sr, noun) -%}
+{%- set cells = (sr.by_cell or {}) -%}
+{%- set named = cells.keys() | select | list -%}
+{%- if named and not test.vm_matrix -%}
+{%- set ns = namespace(passed=0) -%}
+{%- for cell in named %}{% if cells[cell].latest.status == 'PASS' %}{% set ns.passed = ns.passed + 1 %}{% endif %}{% endfor -%}
+<details class="ab-cell-list"><summary title="newest {{ noun }} {{ slot }} per cell">{{ ns.passed }}/{{ named | length }} cells</summary>
+{%- for cell in named | sort -%}
+    {%- set c = cells[cell] -%}
+    <div class="plat-line {{ st_class(c.latest.status) }}"><span class="cell-name">{{ cell }}</span>
+    {%- if status_platforms -%}
+        {%- for plat in status_platforms -%}
+        {%- set run = (c.by_platform or {}).get(plat) or {} -%}
+        {%- if run.status %} {% call status_link(run.status, run.report_path, title=noun ~ ' ' ~ slot ~ ' cell ' ~ cell ~ ' on ' ~ plat) -%}
+            <span class="plat-name">{{ plat_abbr(plat) }}</span> {% endcall -%}{%- endif -%}
+        {%- endfor -%}
+    {%- else %} {{ status_link(c.latest.status, c.latest.report_path, title=noun ~ ' ' ~ slot ~ ' cell ' ~ cell) }}
+    {%- endif -%}
+    </div>
+{%- endfor -%}
+</details>
 {%- endif -%}
 {%- endmacro %}
 {% macro ab_cells(test, noun) -%}
 {%- for slot in build_slots -%}
     {%- set sr = (test.slot_runs or {}).get(slot) or {} -%}
     {%- if status_platforms -%}
-    {#- split by system: one line per system inside the test's own cell -#}
-    <td class="cell-status cell-status-split">
+    {#- by system: the cell holds one status word, the worst system's, linked to its report;
+        each system's own status is in the title and on the cards -#}
+    {%- set ns = namespace(run={}, rank=0, parts=[]) -%}
     {%- for plat in status_platforms -%}
-        {%- set run = (sr.by_platform or {}).get(plat) or {} -%}
-        {#- "unknown" (runs from before systems were recorded) only where there is one;
-            with hide_unreported a system this test never ran on is left blank too -#}
-        {%- if run.status or (plat != 'unknown' and not hide_unreported) -%}
-        <div class="plat-line {{ st_class(run.status) }}">
-            {%- call status_link(run.status, run.report_path, title='latest ' ~ noun ~ ' ' ~ slot ~ ' on ' ~ plat) -%}
-            <span class="plat-name">{{ PLAT_ABBR.get(plat, plat[:3]) }}</span> {% endcall -%}
-        </div>
+        {%- set prun = (sr.by_platform or {}).get(plat) or {} -%}
+        {%- if prun.status -%}
+            {%- set ns.parts = ns.parts + [plat ~ ' ' ~ prun.status] -%}
+            {%- set r = {'PASS': 1, 'SKIP': 2, 'WARN': 3, 'FAIL': 4}.get(prun.status, 0) -%}
+            {%- if r > ns.rank or (r == ns.rank and (prun.report_id or 0) > (ns.run.report_id or 0)) %}{% set ns.rank = r %}{% set ns.run = prun %}{% endif -%}
         {%- endif -%}
     {%- endfor -%}
-    </td>
+    {%- set run = ns.run if ns.rank else {} -%}
+    <td class="cell-status {{ st_class(run.status) }}">{{ status_link(run.status, run.report_path, title='latest ' ~ noun ~ ' ' ~ slot ~ (': ' ~ (ns.parts | join(', ')) if ns.parts else '')) }}
+    {{- ab_cell_list(test, slot, sr, noun) }}</td>
     {%- else -%}
     {%- set run = sr.latest or {} -%}
-    <td class="cell-status {{ st_class(run.status) }}">{{ status_link(run.status, run.report_path, title='latest ' ~ noun ~ ' ' ~ slot) }}</td>
+    <td class="cell-status {{ st_class(run.status) }}">{{ status_link(run.status, run.report_path, title='latest ' ~ noun ~ ' ' ~ slot) }}
+    {{- ab_cell_list(test, slot, sr, noun) }}</td>
     {%- endif -%}
 {%- endfor -%}
 {%- endmacro %}
@@ -88,7 +126,7 @@
     {%- for plat in status_platforms -%}
         {%- set prun = (sr.by_platform or {}).get(plat) or {} %}
         {%- if prun.status or not hide_unreported %}
-        <span class="plat-name" title="{{ plat }}">&middot; {{ PLAT_ABBR.get(plat, plat[:3]) }}</span> {{ status_link(prun.status, prun.report_path, 'N/A', st_class(prun.status)) }}
+        <span class="plat-name" title="{{ plat }}">&middot; {{ plat_abbr(plat) }}</span> {{ status_link(prun.status, prun.report_path, 'N/A', st_class(prun.status)) }}
         {%- endif %}
     {%- endfor -%}
     </span>
@@ -101,25 +139,33 @@
       'mono'  host/test tools -- one Run, one Status, never A/B
     label wraps the group in a fenced tools section (none for plain tests). -#}
 {% macro run_buttons(test, internal, type, kind, in_table) -%}
-{%- set ab = container_ab_testing and kind != 'mono' -%}
+{%- if in_table %}<div class="act-row">{% endif -%}
+{%- set single = kind == 'build' and test.get('build_single_slot') is not none -%}
+{%- set ab = container_ab_testing and kind != 'mono' and not single -%}
 {%- set verb = 'Build' if kind == 'build' else 'Run' -%}
-{%- if ab -%}
+{%- if single %}
+    {#- CONFIG build_buttons "single": one Build button, launched as build_slot_fixed when set -#}
+    <button class="run-btn build-tool-btn" data-internal="{{ internal }}" data-type="{{ type }}" data-verb="Build"
+            title="{{ 'Build: every build of this testlist goes to slot ' ~ test.build_single_slot if test.build_single_slot else 'Build' }}"
+            onclick="runTest('{{ internal }}'{{ (", '" ~ test.build_single_slot ~ "'") | safe if test.build_single_slot }})">Build{{ '' if in_table else ' ' ~ type }}</button>
+{%- elif ab -%}
     {%- for slot in (build_slots if kind == 'build' else run_slots) %}
     <button class="run-btn run-{{ slot|lower }}-btn{{ ' build-tool-btn' if kind == 'build' }}" data-slot="{{ slot }}"
             {%- if kind == 'test' %} data-lanes="{{ (test.build_lanes or []) | join(',') }}"{% endif %}
-            data-internal="{{ internal }}" data-type="{{ type }}"
-            onclick="runTest('{{ internal }}', '{{ slot }}')">{{ verb }} {{ slot }}</button>
+            data-internal="{{ internal }}" data-type="{{ type }}" data-verb="{{ verb }}" title="{{ verb }} {{ slot }}"
+            onclick="runTest('{{ internal }}', '{{ slot }}')">{{ slot if in_table else verb ~ ' ' ~ slot }}</button>
     {%- endfor %}
 {%- else %}
     <button class="run-btn" data-internal="{{ internal }}" data-type="{{ type }}"
             onclick="runTest('{{ internal }}')">{{ verb }}{{ '' if in_table else ' ' ~ type }}</button>
 {%- endif %}
     <button class="edit-btn" onclick="window.location.href='/testbuilder/{{ internal }}'">Edit</button>
+{%- if in_table %}</div>{% endif -%}
 {%- endmacro %}
-{% macro test_cards(tests, kind, label=None, section_class='', sec='') -%}
+{% macro test_cards(tests, kind, label=None, section_class='', sec='', head=true) -%}
 <div class="container-view" data-view="cards">
-    {%- if label %}<div class="tools-section {{ section_class }}"><div class="tools-section-label"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button>{{ label }}</div>
-    {%- elif sec %}<div class="tools-section-label"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button>Tests</div>{% endif %}
+    {%- if label %}<div class="tools-section {{ section_class }}"><div class="test-plan-head"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button><span class="view-switch-label">{{ label }}</span></div>
+    {%- elif sec and head %}<div class="test-plan-head"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button><span class="view-switch-label">Tests</span></div>{% endif %}
     <div class="test-grid{{ ' tools-grid' if label }}"{% if sec %} data-sec="{{ sec }}"{% endif %}>
     {%- for test in tests %}{% for type, internal in test.types.items() %}
         {%- set status = test.latest_status[type] %}
@@ -144,11 +190,11 @@
     {%- if label %}</div>{% endif %}
 </div>
 {%- endmacro %}
-{% macro test_table(tests, kind, label=None, section_class='', sec='') -%}
+{% macro test_table(tests, kind, label=None, section_class='', sec='', head=true) -%}
 {%- set ab = container_ab_testing and kind != 'mono' -%}
 <div class="container-view" data-view="table">
-    {%- if label %}<div class="tools-section tools-section-table {{ section_class }}"><div class="tools-section-label"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button>{{ label }}</div>
-    {%- elif sec %}<div class="tools-section-label"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button>Tests</div>{% endif %}
+    {%- if label %}<div class="tools-section tools-section-table {{ section_class }}"><div class="test-plan-head"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button><span class="view-switch-label">{{ label }}</span></div>
+    {%- elif sec and head %}<div class="test-plan-head"><button type="button" class="sec-toggle" data-sec-toggle="{{ sec }}" onclick="toggleSection('{{ sec }}')" title="show / hide this section (remembered in the container settings)">▼</button><span class="view-switch-label">Tests</span></div>{% endif %}
     <table class="container-table"{% if sec %} data-sec="{{ sec }}"{% endif %}>
         {#- table-layout:fixed sizes columns from the FIRST row only (the
             header), so the <colgroup> is the ONLY thing that controls column
@@ -177,9 +223,9 @@
             <tr class="test-row" data-internal="{{ internal }}" data-type="{{ type }}">
                 <td class="cell-variant" title="{{ type }}">{{ type }}</td>
                 <td class="cell-actions">{{ run_buttons(test, internal, type, kind, true) }}</td>
-                <td class="cell-id"><code>{{ test.slug }}</code></td>
+                <td class="cell-id" title="{{ test.slug }}"><code>{{ test.slug }}</code></td>
                 <td class="cell-system" title="{{ test.system or 'N/A' }}">{{ test.system or 'N/A' }}</td>
-                <td class="cell-flags">
+                <td class="cell-flags" title="{{ [test.pause_label, test.discard_writes_label, test.host_flag] | select | join(', ') }}">
                     {%- if test.pause_label %}<span class="flag-label">{{ test.pause_label }}</span>{% endif %}
                     {%- if test.discard_writes_label %}<span class="flag-label">{{ test.discard_writes_label }}</span>{% endif %}
                     {%- if test.host_flag %}<span class="flag-label host-flag{% if not test.host_flag_ok %} host-flag-missing{% endif %}" title="{% if test.host_flag_ok %}this host provides {{ test.host_flag }}{% else %}this host ({{ host_flags|join(', ') or 'no flags' }}) lacks {{ test.host_flag }} -- Run dispatches it to a live host that has it{% endif %}">{{ test.host_flag }}</span>{% endif %}
@@ -211,21 +257,17 @@ body.flt-{{ mode }} #vm-registry tbody tr:not(:has({{ m }})),
 body.flt-{{ mode }} #vm-registry .vm-cell:not(:is({{ m }})) { display: none !important; }
 {% endfor %}
 /* View switcher */
-#view-switch {
-    display: flex; align-items: center; gap: 8px;
-    margin: 12px 0; font-size: 0.85rem;
-}
 .view-btn {
-    background: #e9ecef; color: #333; border: 1px solid #ccc;
+    background: var(--surface2, #e9ecef); color: var(--text, #333); border: 1px solid var(--border, #ccc);
     padding: 4px 14px; border-radius: 3px;
 }
-.view-btn:hover { background: #dee2e6; }
-.view-btn.active { background: #007bff; color: #fff; border-color: #0056b3; }
-.view-btn.active:hover { background: #0056b3; }
-.view-switch-label { font-weight: 600; color: #666; text-transform: uppercase;
+.view-btn:hover { background: var(--gray-bg, #dee2e6); }
+.view-btn.active { background: var(--button, #007bff); color: var(--button-text, #fff); border-color: var(--link, #0056b3); }
+.view-btn.active:hover { background: var(--button-hover, #0056b3); }
+.view-switch-label { font-weight: 600; color: var(--th-text, #666); text-transform: uppercase;
                      font-size: 0.7rem; letter-spacing: 0.05em; }
-.view-switch-note { color: #888; }
-.view-switch-edit { margin-left: auto; color: #007bff; }
+.view-switch-note { color: var(--muted, #888); }
+.view-switch-edit { margin-left: auto; color: var(--link, #007bff); }
 
 .container-description p { margin: 0 0 0.6em 0; }
 .container-description p:last-child { margin-bottom: 0; }
@@ -246,49 +288,51 @@ body.flt-{{ mode }} #vm-registry .vm-cell:not(:is({{ m }})) { display: none !imp
 .container-table { table-layout: fixed; }
 .container-table td { white-space: nowrap; font-size: 0.85rem; padding: 4px 10px; }
 .container-table th { padding: 4px 10px; }
-.container-table tbody tr:nth-child(even) { background: #f7f7f7; }
+.container-table tbody tr:nth-child(even) { background: var(--surface2, #f7f7f7); }
 .container-table th:nth-child(n), .container-table td:nth-child(n) { width: auto; }
 /* No `width` here on purpose: column widths for this table are set once, in
    the <colgroup> next to the table markup below -- table-layout:fixed sizes
    columns from the table's first row (the <thead>), so a width declared on
    a body <td> never affects layout no matter how it's written. Change column
    widths in the <colgroup>, not here. */
-.container-table td.cell-variant { white-space: normal; word-break: break-word; }
-.container-table td.cell-id      { white-space: normal; word-break: break-word; }
+/* Every cell stays on one line so rows keep one height; a cut-off value is in the cell's title.
+   Variant takes all the width the fixed columns leave. */
+.container-table td.cell-variant { overflow: hidden; text-overflow: ellipsis; }
+.container-table td.cell-id      { overflow: hidden; text-overflow: ellipsis; }
 .container-table td.cell-path    { overflow: hidden; text-overflow: ellipsis; }
-.container-table td.cell-flags   { white-space: normal; }
+.container-table td.cell-flags   { overflow: hidden; text-overflow: ellipsis; }
 .container-table td.cell-system  { overflow: hidden; text-overflow: ellipsis; }
 .container-table td.cell-status  { text-align: center; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-.container-table th              { white-space: nowrap; }
+.container-table th              { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .container-table td.cell-actions { white-space: nowrap; }
-.container-table .cell-actions button { padding: 2px 8px; }
+.bi-slotinfo .sm-builds { white-space: nowrap; font-size: 0.85rem; }
+/* One compact row: slot buttons show only the slot letter here, the tooltip says Run A / Build A. */
+.container-table .act-row { display: flex; flex-wrap: nowrap; gap: 3px; }
+.container-table .cell-actions button { padding: 1px 6px; margin: 0; white-space: nowrap; line-height: 1.3; }
+.container-table .cell-actions .run-btn[data-slot] { min-width: 22px; }
 .edit-btn { background: #6c757d; }
 .edit-btn:hover { background: #5a6268; }
-.card-flag { font-size: 0.85rem; color: #c77700; }
+.card-flag { font-size: 0.85rem; color: var(--warning, #c77700); }
 /* A status that links to its report: keeps the cell's status colors. */
 a.status-link { color: inherit; text-decoration: none; display: block; }
 a.status-link:hover { text-decoration: underline; }
 .slot-status a.status-link, .card-body a.status-link { display: inline; }
-.flag-label { color: #c77700; font-size: 0.75rem; display: block; }
-.flag-label.host-flag { color: #2f6db5; }
-.flag-label.host-flag-missing { color: #999; text-decoration: line-through; }
+.flag-label { color: var(--warning, #c77700); font-size: 0.75rem; display: block; }
+.container-table td.cell-flags .flag-label { display: inline; margin-right: 6px; }
+.flag-label.host-flag { color: var(--info, #2f6db5); }
+.flag-label.host-flag-missing { color: var(--muted, #999); text-decoration: line-through; }
 .reports-table .cell-variant { width: 28%; }
 
 /* Tools section: build/deploy infra tests, fenced off from the regular test
    grid/table so "Run Tests" visibly does not touch them. Cards get a dashed
    box (the grid can wrap one); the table view can't wrap a table in a box
    the same way, so it gets a labeled break and a lighter separator instead. */
-.tools-section { margin-top: 22px; }
-.tools-section-label {
-    font-size: 0.7rem; font-weight: 600; text-transform: uppercase;
-    letter-spacing: 0.05em; color: #888; margin-bottom: 8px;
-}
 .tools-grid.test-grid {
-    border: 6px dashed #aaa; border-radius: 8px; padding: 14px;
-    background: #fafafa;
+    border: 6px dashed var(--border, #aaa); border-radius: 8px; padding: 14px;
+    background: var(--surface, #fafafa);
 }
 .tools-section-table {
-    border-top: 6px dashed #aaa; padding-top: 10px;
+    border-top: 6px dashed var(--border, #aaa); padding-top: 10px;
 }
 /* Test Tools (tool_build testlists) sit last, below Host Tools, fenced with
    the same box/break but dotted so the two tool kinds read apart. */
@@ -296,117 +340,135 @@ a.status-link:hover { text-decoration: underline; }
 .tools-section-table.tools-section-dotted { border-top-style: dotted; }
 /* VM configs: same fence, solid and tinted, so they read as machines rather
    than tools. */
-.tools-section-vm .tools-grid.test-grid { border-style: solid; border-color: #9bb7d4; background: #f5f9fd; }
-.tools-section-table.tools-section-vm { border-top-style: solid; border-top-color: #9bb7d4; }
-#vm-registry { margin: 4px 0 18px 0; }
-#vm-registry .vm-tag { display: inline-block; background: #eef3f8; border: 1px solid #c9d8e8;
+.tools-section-vm .tools-grid.test-grid { border-style: solid; border-color: var(--info, #9bb7d4); background: var(--info-bg, #f5f9fd); }
+.tools-section-table.tools-section-vm { border-top-style: solid; border-top-color: var(--info, #9bb7d4); }
+#vm-registry .vm-tag { display: inline-block; background: var(--info-bg, #eef3f8); border: 1px solid var(--border, #c9d8e8);
                        border-radius: 3px; padding: 0 4px; margin: 1px 2px 1px 0; font-size: 0.75rem; }
-#vm-registry .vm-meta { font-size: 0.78rem; color: #555; }
+#vm-registry .vm-meta { font-size: 0.78rem; color: var(--text, #555); }
 #vm-registry .vm-new { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0; font-size: 0.85rem; }
 #vm-registry .vm-new input { padding: 2px 6px; }
+#vm-registry .vm-new[hidden] { display: none; }
+#vm-registry #vm-new-desc { flex-basis: 100%; }
 .vm-strip { display: flex; flex-wrap: wrap; gap: 3px; }
 /* Play demo: header controls and row buttons wrap, long testlist ids break, nothing is clipped. */
 .demo-head { flex-wrap: wrap; row-gap: 4px; }
+/* A section's own buttons: first row of its collapsible body, under the header line. */
+.sec-actions .sec-link { color: var(--link, #007bff); }
+.sec-note { margin: 0 0 6px 22px; }
+.sec-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 2px 0 6px 22px; font-size: 0.85rem; }
 .demo-table td { white-space: normal; vertical-align: top; }
 .demo-table code { overflow-wrap: anywhere; }
 .demo-btns { display: flex; flex-wrap: wrap; gap: 4px; }
-.vm-cell { font-size: 0.75rem; padding: 1px 6px; border-radius: 3px; border: 1px solid #ccc;
-           background: #f3f3f3; color: #444; text-decoration: none; }
-.vm-cell.green { background: #dff0d8; border-color: #9c9; }
-.vm-cell.red { background: #f8d7da; border-color: #d99; }
-.vm-cell.warn { background: #fff3cd; border-color: #dc9; }
+.vm-cell { font-size: 0.75rem; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border, #ccc);
+           background: var(--surface2, #f3f3f3); color: var(--text, #444); text-decoration: none; }
+.vm-cell.green { background: var(--ok-bg, #dff0d8); border-color: var(--success, #9c9); }
+.vm-cell.red { background: var(--bad-bg, #f8d7da); border-color: var(--danger, #d99); }
+.vm-cell.warn { background: var(--warn-bg, #fff3cd); border-color: var(--warning, #dc9); }
 .vm-cell.vm-default { font-weight: 700; }
 
 /* Test plan summary */
-#test-plan { margin: 4px 0 18px 0; }
 .test-plan-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px;
                   font-size: 0.85rem; }
-.test-plan-note { color: #888; font-size: 0.8rem; }
-.sec-toggle { background: none; border: 0; padding: 0 2px; cursor: pointer; font-size: 0.9rem; color: #666;
+.test-plan-note { color: var(--muted, #888); font-size: 0.8rem; }
+.sec-toggle { background: none; border: 0; padding: 0 2px; cursor: pointer; font-size: 0.9rem; color: var(--th-text, #666);
               transition: transform .12s; }
 .sec-toggle.collapsed { transform: rotate(-90deg); }
+.page-tools { display: flex; gap: 6px; align-items: center; margin: 4px 0; font-size: 0.85rem; }
+.page-tools a { color: var(--link, #007bff); }
+/* A collapsible section's header line is the toggle and label only; its description drops to the
+   first line of the body and hides with it. */
+.test-plan-head:has(> .sec-toggle) { flex-wrap: wrap; row-gap: 2px; }
+.test-plan-head:has(> .sec-toggle) > .test-plan-note { flex: 0 0 calc(100% - 22px); margin-left: 22px; }
+.test-plan-head:has(> .sec-toggle.collapsed) > .test-plan-note { display: none; }
+/* One spacing for every collapsible section: the wrappers carry no margin, each header row has the same
+   height and gap above, and a tool table's dashed rule shows only while it is open. */
+#build-input-selector, #build-tracker, #activity-report, #tool-registry, #demo-playlists, #vm-registry,
+#group-tests, #latest-builds, #test-plan, #dist.run-section, .tools-section { margin: 0; }
+.test-plan-head:has(> .sec-toggle) { min-height: 24px; margin: 10px 0 4px 0; line-height: 1.2; }
+.tools-section-table:has(> .test-plan-head > .sec-toggle.collapsed) { border-top: 0; padding-top: 0; }
 [data-sec][hidden] { display: none !important; }
 .plan-table td { white-space: normal; vertical-align: top; }
 /* No `width` here on purpose -- see the <colgroup> next to the plan table's
    markup below; table-layout:fixed sizes columns from the header row only,
    so a width on these body-cell rules would never take effect. */
-.plan-table .plan-num    { color: #888; text-align: right; }
+.plan-table .plan-num    { color: var(--muted, #888); text-align: right; }
 .plan-table .plan-label  { font-weight: 600; }
 .plan-table .plan-kind   { text-transform: uppercase; font-size: 0.7rem;
                            letter-spacing: 0.04em; font-weight: 700; }
-.plan-table .plan-kind.matrix   { color: #8a63b5; }
-.plan-table .plan-kind.template { color: #4a7fb5; }
-.plan-table .plan-kind.error    { color: #b00; }
+.plan-table .plan-kind.matrix   { color: var(--accent, #8a63b5); }
+.plan-table .plan-kind.template { color: var(--info, #4a7fb5); }
+.plan-table .plan-kind.error    { color: var(--danger, #b00); }
 .plan-table .plan-expands{ text-align: right; }
-.plan-id { font-weight: 400; color: #999; font-size: 0.8em; }
-.plan-axis { color: #555; font-size: 0.9em; }
-.plan-axis-name { color: #999; display: inline-block; min-width: 42px; }
-.plan-user { display: inline-block; background: #e7f1fb; border: 1px solid #c3dcf5;
+.plan-id { font-weight: 400; color: var(--muted, #999); font-size: 0.8em; }
+.plan-axis { color: var(--text, #555); font-size: 0.9em; }
+.plan-axis-name { color: var(--muted, #999); display: inline-block; min-width: 42px; }
+.plan-user { display: inline-block; background: var(--info-bg, #e7f1fb); border: 1px solid var(--border, #c3dcf5);
              border-radius: 3px; padding: 1px 6px; margin: 1px 2px 1px 0;
-             font-size: 0.85em; color: #33506e; }
-.plan-unused { color: #b9670a; font-size: 0.85em; }
+             font-size: 0.85em; color: var(--info, #33506e); }
+.plan-unused { color: var(--warning, #b9670a); font-size: 0.85em; }
 
 /* Build tracker + A & B */
-#build-tracker { margin: 4px 0 14px 0; }
 .build-table td { font-size: 0.8rem; padding: 3px 8px; overflow: hidden; text-overflow: ellipsis; }
 .build-table code { font-size: 0.95em; }
+/* Group Tests holds prose (descriptions, member results, failure messages): wrap it instead of clipping. */
+.build-table[data-sec="group-tests"] td { white-space: normal; overflow: visible; text-overflow: clip;
+                                          overflow-wrap: anywhere; vertical-align: top; }
+/* Builds table: auto layout, so each one-line column is exactly as wide as its content and the wrapping
+   columns share the rest; nothing is clipped. */
+.build-table[data-sec="builds"] { table-layout: auto; width: 100%; }
+.build-table[data-sec="builds"] td, .build-table[data-sec="builds"] th { padding: 3px 6px; overflow: visible; text-overflow: clip; }
+.build-table[data-sec="builds"] td.bt-wrap { white-space: normal; }
+.build-table[data-sec="builds"] td.bt-out { white-space: normal; overflow-wrap: anywhere; min-width: 8em; }
+/* Below 900px the one-line columns alone are wider than the page: Branch, MD5 and Size go, and stay in the
+   Commit and Output tooltips. */
+@media (max-width: 900px) { .build-table[data-sec="builds"] .bt-narrow { display: none; } }
 .build-table .bt-label { width: 100%; box-sizing: border-box; font-size: 0.8rem;
                          border: 1px solid transparent; background: transparent; padding: 1px 4px; }
-.build-table .bt-label:hover, .build-table .bt-label:focus { border-color: #ccc; background: #fff; }
-.build-table .bt-hide { background: none; color: #999; border: none; padding: 0 4px;
+.build-table .bt-label:hover, .build-table .bt-label:focus { border-color: var(--border, #ccc); background: var(--surface, #fff); }
+.build-table .bt-hide { background: none; color: var(--muted, #999); border: none; padding: 0 4px;
                         cursor: pointer; font-size: 1rem; }
-.build-table .bt-hide:hover { color: #b00; }
-.build-table tr.bt-missing td { color: #b00; }
-.bt-dirty { color: #b9670a; font-size: 0.75rem; font-weight: 600; }
-.bt-msg { font-size: 0.8rem; color: #666; white-space: pre-wrap; }
-.bt-msg.error { color: #b00; }
+.build-table .bt-hide:hover { color: var(--danger, #b00); }
+.build-table tr.bt-missing td { color: var(--danger, #b00); }
+.bt-dirty { color: var(--warning, #b9670a); font-size: 0.75rem; font-weight: 600; }
+.bt-msg { font-size: 0.8rem; color: var(--th-text, #666); white-space: pre-wrap; }
+.bt-msg.error { color: var(--danger, #b00); }
 #bt-add, #bt-sys { display: flex; gap: 6px; margin: 6px 0; align-items: center; }
-.ab-controls.ab-lanes { flex-direction: column; align-items: stretch; }
-.ab-lane { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.ab-lane-name { min-width: 4.5em; }
 #bt-add input, #bt-sys input { font-size: 0.8rem; padding: 3px 6px; min-width: 0; }
 #bt-add button, #bt-sys button { padding: 3px 12px; }
 
+.bi-slotinfo { font-size: 0.9em; margin-bottom: 6px; }
+.bi-slotinfo > div { margin-bottom: 2px; }
+.bi-slotinfo .sm-base { margin-left: 0.4em; }
+.bi-slotinfo.sm-hook .sm-label { font-weight: 600; }
+.sm-sub { font-weight: normal; font-size: 0.85em; opacity: 0.8; }
+.sm-fork { margin-left: 0.6em; font-family: monospace; }
+.sm-base { display: inline-block; margin-left: 0.6em; padding: 0 0.5em; border-radius: 3px; font-size: 0.85em; background: #8884; }
+.sm-on { background: #2ea04333; color: var(--success, #2ea043); }
+.sm-off { background: #d2992233; color: var(--warning, #d29922); }
 .slot-pill { display: inline-block; min-width: 1.4em; text-align: center; border-radius: 3px;
-             color: #fff; font-weight: 700; font-size: 0.75rem; padding: 1px 5px; background: #57606a; }
+             color: var(--button-text, #fff); font-weight: 700; font-size: 0.75rem; padding: 1px 5px; background: #57606a; }
 .slot-a { background: #1f6feb; }
 .slot-b { background: #d9822b; }
 .slot-c { background: #2ea043; }
 .slot-d { background: #8957e5; }
-.ab-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
-               margin: 4px 0 12px 0; padding: 8px 10px; background: #f4f6f9;
-               border: 1px solid #dde3ea; border-radius: 4px; }
-.ab-slot { display: flex; align-items: center; gap: 4px; }
-.slot-nickname { font-size: 0.72rem; font-style: italic; color: #666; }
-.ab-slot select { max-width: 360px; font-size: 0.8rem; }
-.ab-slot button { font-size: 0.75rem; padding: 2px 8px; }
-.ab-resolved { font-size: 0.75rem; color: #555; }
-.ab-resolved.none { color: #b00; }
-.ab-pin-badge { font-size: 0.7rem; font-weight: 700; color: #6f42c1; }
 .bt-plat { font-size: 0.75rem; font-weight: 600; padding: 0 4px; border-radius: 3px;
-           background: #eef0f3; color: #444; }
-.bt-plat.other { color: #999; background: none; font-weight: 400; }
+           background: var(--surface2, #eef0f3); color: var(--text, #444); }
+.bt-plat.other { color: var(--muted, #999); background: none; font-weight: 400; }
 .bt-slot select { font-size: 0.75rem; padding: 0; }
-.build-table tr.bt-active td { background: #f3f8ff; }
-#ab-order { font-size: 0.8rem; }
-#batch-run-ab-btn { background: #6f42c1; color: #fff; border: none; border-radius: 4px;
-                    padding: 6px 14px; cursor: pointer; }
-#batch-run-build-ab-btn { background: #1f8b5e; color: #fff; border: none; border-radius: 4px;
-                    padding: 6px 14px; cursor: pointer; }
-#build-input-selector { margin: 4px 0 14px 0; }
+.build-table tr.bt-active td { background: var(--info-bg, #f3f8ff); }
 #build-input-slots { display: flex; gap: 10px; flex-wrap: wrap; }
-.bi-slot { flex: 1; min-width: 260px; background: #f4f6f9; border: 1px solid #dde3ea;
+.bi-slot { flex: 1; min-width: 260px; background: var(--info-bg, #f4f6f9); border: 1px solid var(--border, #dde3ea);
            border-radius: 4px; padding: 8px 10px; }
 .bi-slot-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .bi-row { display: flex; gap: 6px; margin-bottom: 4px; }
 .bi-row input { font-size: 0.8rem; padding: 3px 6px; }
 .bi-key { flex: 1; }
 .bi-val { flex: 1.4; }
-.bi-remove { background: none; color: #999; border: none; padding: 0 4px; cursor: pointer; font-size: 1rem; }
-.bi-remove:hover { color: #b00; }
+.bi-remove { background: none; color: var(--muted, #999); border: none; padding: 0 4px; cursor: pointer; font-size: 1rem; }
+.bi-remove:hover { color: var(--danger, #b00); }
 .bi-save { margin-top: 4px; padding: 3px 12px; }
 .bi-src { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px;
-          padding-bottom: 6px; border-bottom: 1px dashed #dde3ea; font-size: 0.8rem; }
+          padding-bottom: 6px; border-bottom: 1px dashed var(--border, #dde3ea); font-size: 0.8rem; }
 .bi-src label { display: flex; align-items: center; gap: 6px; }
 .bi-src select, .bi-src input { font-size: 0.8rem; padding: 3px 6px; }
 .bi-pull-only { display: flex; flex-direction: column; gap: 4px; }
@@ -418,29 +480,33 @@ a.status-link:hover { text-decoration: underline; }
 .run-d-btn { background: #8957e5 !important; }
 .run-a-btn:disabled, .run-b-btn:disabled, .run-c-btn:disabled, .run-d-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .slot-status { font-size: 0.75rem; display: block; }
-.container-table td.cell-status-split { padding: 2px; }
-.container-table td.cell-status-split .plat-line { font-size: 0.8rem; padding: 1px 4px; border-radius: 3px; white-space: nowrap; }
-.container-table td.cell-status-split .plat-line + .plat-line { margin-top: 2px; }
 .plat-line .plat-name { font-weight: normal; opacity: 0.75; }
-.slot-status .plat-name { color: #666; }
+.ab-cell-list { font-size: 0.75rem; font-weight: normal; text-align: left; margin-top: 2px; }
+.ab-cell-list summary { cursor: pointer; opacity: 0.8; white-space: nowrap; }
+.ab-cell-list .plat-line { font-size: 0.75rem; padding: 1px 4px; border-radius: 3px; white-space: nowrap; margin-top: 2px; }
+.ab-cell-list .cell-name { font-family: monospace; margin-right: 4px; }
+.slot-status .plat-name { color: var(--th-text, #666); }
 .slot-status .green, .slot-status .red, .slot-status .warn, .slot-status .gray {
     padding: 0 4px; border-radius: 2px; }
 
 /* Distributed batch (container_distributed) */
-#dist { margin:10px 0; font-size:0.82rem; }
-#dist table { border-collapse:collapse; margin:4px 0; }
-#dist th { text-align:left; color:#888; font-weight:600; font-size:0.72rem; padding:2px 12px 2px 0; border-bottom:1px solid #ddd; }
-#dist td { padding:2px 12px 2px 0; font-family:monospace; white-space:nowrap; }
-#dist td.h { font-family:sans-serif; font-weight:600; }
-#dist .muted { color:#999; }
-#dist .warn { color:#b02a1a; }
-#dist .pass { color:#1a7f37; } #dist .fail { color:#b02a1a; }
-#dist button { border:none; border-radius:4px; padding:4px 12px; cursor:pointer; font-size:0.8rem; }
-#dist details { margin:2px 0 0; } #dist summary { cursor:pointer; color:#666; }
+.dist-table { margin: 6px 0; }
+.dist-table td { white-space: normal; overflow: visible; }
+.dist-table td.h { font-weight: 600; }
+.dist-head { margin-top: 8px; font-size: 0.85rem; color: var(--text, #444); }
+#dist .muted { color:var(--muted, #999); }
+#dist .warn { color:var(--danger, #b02a1a); }
+#dist .pass { color:var(--success, #1a7f37); } #dist .fail { color:var(--danger, #b02a1a); }
+.run-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:0.85rem; }
+.run-row .view-btn { cursor:pointer; }
+.run-row select { padding:3px 6px; border:1px solid var(--border, #ccc); border-radius:3px; font-size:0.85rem; }
+.run-sep { width:1px; align-self:stretch; background:var(--gray-bg, #ddd); margin:0 4px; }
+.run-row .run-stop { color:var(--danger, #b02a1a); border-color:var(--danger, #d99); }
+#dist details { margin:2px 0 0; font-size:0.85rem; } #dist summary { cursor:pointer; color:var(--th-text, #666); }
 
 /* Reports grouped by build */
 #reports-groupby { display: flex; align-items: center; gap: 8px; margin: 0 0 10px 0; font-size: 0.85rem; }
-.build-group-head td { background: #eef4fb; font-weight: 600; white-space: normal; }
+.build-group-head td { background: var(--info-bg, #eef4fb); font-weight: 600; white-space: normal; }
 .build-group-head .bg-counts span { margin-right: 8px; font-weight: 400; }
 /* VM × system grid: one short status letter per cell */
 .vmgrid-table td.vg-cell, .vmgrid-table th.vg-sys { text-align: center; }
@@ -448,7 +514,7 @@ a.status-link:hover { text-decoration: underline; }
 .vmgrid-table td.vg-cell a { font-weight: 700; text-decoration: none; color: inherit; }
 .vmgrid-table tr.build-group-head td.vg-cell { font-weight: 400; opacity: 0.8; }
 .vmgrid-table td.vg-sub { padding-left: 22px; }
-.vmgrid-table .vg-default { color: #999; font-size: 0.75em; margin-left: 4px; }
+.vmgrid-table .vg-default { color: var(--muted, #999); font-size: 0.75em; margin-left: 4px; }
 </style>
 
 <div id="main-content" style="padding-top: 20px;">
@@ -460,11 +526,48 @@ a.status-link:hover { text-decoration: underline; }
     <p class="test-identity">
         <strong>Container ID:</strong> {{ slug }}
     </p>
+    {% if dep_parents or dep_children %}
+    <!-- PARENT depends_on, both ways: GET /api/v1/containers/<c>/dependencies -->
+    <div class="dep-links">
+        {%- for p in dep_parents %}
+        <div class="dep-line">Depends on <a href="/test/{{ p.container }}">{{ p.container }}</a>
+            {%- if p.lanes %}: slot {{ p.slots | join(', ') }} of {{ p.lanes | join(', ') }}
+                {%- set got = p.resolved | selectattr('build') | map(attribute='build') | unique | list %}
+                {%- if got %} <span class="dep-now">now {{ got | join(', ') }}</span>{% endif %}{% endif %}
+            {%- if p.tools %}{{ ';' if p.lanes else ':' }} tools {{ p.tools | join(', ') }}{% endif %}
+        </div>
+        {%- endfor %}
+        {%- for c in dep_children %}
+        <div class="dep-line">Dependant <a href="/test/{{ c.container }}">{{ c.container }}</a>
+            takes {% if c.lanes %}slot {{ c.slots | join(', ') }} of {{ c.lanes | join(', ') }}{% endif %}
+            {%- if c.tools %}{{ ';' if c.lanes }} tools {{ c.tools | join(', ') }}{% endif %}
+            <span class="dep-counts">· {{ c.passed }} passed, {{ c.failed }} failed of {{ c.tests }} A/B tests
+            {%- if c.stale %} · <span class="dep-stale">{{ c.stale }} stale</span>{% endif %}</span>
+        </div>
+        {%- endfor %}
+    </div>
+    <style>
+        .dep-links { margin:4px 0 10px; font-size:13px; }
+        .dep-line { margin:2px 0; }
+        .dep-now, .dep-counts { color:var(--th-text, #666); }
+        .dep-stale { display:inline-block; font-size:11px; padding:0 5px; border-radius:3px;
+                     background:#fbb315; color:#191919; margin-left:4px; }
+    </style>
+    {% endif %}
     {% if container_description %}
         <div class="container-description">{{ container_description|render_description }}</div>
     {% endif %}
 
     {% set container_has_build_tools = test_info | selectattr('build_tool') | list | length > 0 %}
+
+    <div class="page-tools">
+        <a href="/containeredit/{{ slug }}">Container settings</a>
+    </div>
+    <div class="page-tools">
+        <a href="#" onclick="setAllSections(false); return false;">Expand all</a>
+        <span class="test-plan-note">/</span>
+        <a href="#" onclick="setAllSections(true); return false;">Collapse all</a>
+    </div>
 
     {% if container_build_tracker %}
     <!-- Build tracker: what the tools in this container produced, and from
@@ -489,6 +592,17 @@ a.status-link:hover { text-decoration: underline; }
             <span class="view-switch-label">Build Inputs</span>
             <span class="test-plan-note">CONFIG overrides merged in for "Build A" / "Build B" on any build tool below</span>
         </div>
+        {% if slot_map %}<div class="sec-actions" data-sec="build-inputs">
+            {% set sm = slot_map %}
+            {% if sm.same_fork %}
+            <span class="sm-fork" title="every slot is a checkout of this fork">{{ sm.fork | replace('https://github.com/', '') | replace('.git', '') }}</span>
+            <span class="sm-base sm-{{ 'on' if sm.all_on_master else 'off' }}"
+                  title="{{ 'every slot is based on the fork\'s current master' if sm.all_on_master else 'not every slot is based on the fork\'s current master' }}">
+                master {{ (sm.master or '?')[:9] }} · {{ 'all slots on it' if sm.all_on_master else 'not all slots on it' }}</span>
+            {% else %}
+            <span class="sm-base sm-off">slots come from different forks</span>
+            {% endif %}
+        </div>{% endif %}
         <div id="build-input-slots" data-sec="build-inputs">
             {% for slot in build_slots %}
             <div class="bi-slot" data-slot="{{ slot }}">
@@ -496,6 +610,18 @@ a.status-link:hover { text-decoration: underline; }
                     <span class="slot-pill slot-{{ slot|lower }}">{{ slot }}</span>
                     <a href="#" class="view-switch-edit bi-add" data-slot="{{ slot }}">+ add override</a>
                 </div>
+                {% set r = (slot_map.slots | selectattr('slot', 'equalto', slot) | first) if slot_map else none %}
+                {% if r %}
+                <!-- The slot's description, stacking, dir and newest build, buildhelper.slot_map. -->
+                <div class="bi-slotinfo{{ ' sm-hook' if r.stacked_by }}">
+                    {% if r.label %}<div class="sm-label">Desc: {{ r.label }}</div>{% endif %}
+                    {% if r.stacked_by %}<div class="sm-sub">build hook: {% for s in r.stacked_by %}<span class="slot-pill slot-{{ s|lower }}">{{ s }}</span> {% endfor %}stack on it</div>{% endif %}
+                    {% if r.stacked_on %}<div class="sm-sub">stacked on <span class="slot-pill slot-{{ r.stacked_on|lower }}">{{ r.stacked_on }}</span>: its changes over {{ r.fork_base or 'master' }} build on {{ r.stacked_on }}'s tree</div>{% endif %}
+                    {% if r.builds_in %}<div class="sm-dir">builds in <code>{{ r.builds_in }}</code></div>{% endif %}
+                    {% set lb = r.latest %}
+                    <div class="sm-builds">build: {% if lb %}<b title="{{ lb.ref }} · {{ plat_abbr(lb.target or lb.platform) }} · commit {{ lb.git_sha[:9] or '?' }}{{ ' dirty' if lb.git_dirty }}">#{{ lb.num }}</b>{% else %}<span class="sm-sub">none yet</span>{% endif %}</div>
+                </div>
+                {% endif %}
                 {% set bi = build_input[slot] %}
                 <div class="bi-src" data-slot="{{ slot }}">
                     <label>source
@@ -512,7 +638,9 @@ a.status-link:hover { text-decoration: underline; }
                             <option value="pull" {{ 'selected' if bi.get('build_mode') == 'pull' }}>pull &amp; build</option>
                         </select>
                     </label>
-                    <input class="bi-src-path" value="{{ bi.get('build_src_path', '') }}"
+                    {#- filled with the slot's dir when nothing is stored; saving that unchanged keeps the testlist default -#}
+                    {% set src_default = (r.dir if r else '') or '' %}
+                    <input class="bi-src-path" value="{{ bi.get('build_src_path') or src_default }}" data-default="{{ src_default if not bi.get('build_src_path') }}"
                            placeholder="source dir on the NAS (blank = testlist default)">
                     <div class="bi-pull-only">
                         <input class="bi-remote" value="{{ bi.get('build_remote', '') }}"
@@ -544,9 +672,13 @@ a.status-link:hover { text-decoration: underline; }
     {% endif %}
 
     <div id="build-tracker">
-        <p class="test-plan-note" id="build-store-line">stored in <code>{{ build_store }}/&lt;md5&gt;/&lt;file&gt;</code> (each host reads it through its own mount of this dir)</p>
-        {% if container_ab_testing %}
-        <div class="ab-controls">
+        <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="builds" onclick="toggleSection('builds')" title="show / hide this section (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">Builds</span>
+            <span class="test-plan-note">last {{ tracked_builds|length - (tracked_extra|default(0)) }} registered build objects{{ ' + ' ~ tracked_extra ~ ' older, resolved by a slot on ' ~ pin_platform if tracked_extra|default(0) }}</span>
+        </div>
+        <div class="sec-actions" data-sec="builds">
+            {% if container_ab_testing %}
             <span class="view-switch-label">Pin for host type</span>
             <select id="ab-platform" onchange="setPinPlatform(this.value)"
                     title="A/B pins are stored per host type; pick which one to view and edit (this host is {{ host_platform }})">
@@ -555,20 +687,16 @@ a.status-link:hover { text-decoration: underline; }
                 <option value="{{ pl }}" {{ 'selected' if pl == pin_platform }}>{{ pl }}{{ ' (this host)' if pl == host_platform }} · {{ n }} build{{ '' if n == 1 else 's' }}</option>
                 {% endfor %}
             </select>
-        </div>
-        {% endif %}
-        <div class="test-plan-head">
-            <button type="button" class="sec-toggle" data-sec-toggle="builds" onclick="toggleSection('builds')" title="show / hide this section (remembered in the container settings)">▼</button>
-            <span class="view-switch-label">Builds</span>
-            <span class="test-plan-note">last {{ tracked_builds|length - (tracked_extra|default(0)) }} registered build objects{{ ' + ' ~ tracked_extra ~ ' older, resolved by a slot on ' ~ pin_platform if tracked_extra|default(0) }}</span>
-            <a href="#" class="view-switch-edit" id="bt-latest-toggle"
+            {% endif %}
+            <a href="#" class="sec-link" id="bt-latest-toggle"
                title="toggle between the newest build of each type (output key + platform) and every registered build">showing: all builds</a>
-            <a href="#" class="view-switch-edit" id="bt-clear-old"
+            <a href="#" class="sec-link" id="bt-clear-old"
                title="hide every build except the newest of each type (output key + platform) from this list; snapshots on disk, reports and pinned builds are kept">clear all but latest</a>
-            <a href="#" class="view-switch-edit" id="bt-add-toggle">+ add build</a>
-            <a href="#" class="view-switch-edit" id="bt-sys-toggle"
+            <a href="#" class="sec-link" id="bt-add-toggle">+ add build</a>
+            <a href="#" class="sec-link" id="bt-sys-toggle"
                title="the emulator package installed on the runners (86box, qemu-system-*), looked up on PATH per host -- pin it to A or B before this container has a build of its own">+ system install</a>
         </div>
+        <p class="test-plan-note sec-note" id="build-store-line" data-sec="builds">stored in <code>{{ build_store }}/&lt;md5&gt;/&lt;file&gt;</code> (each host reads it through its own mount of this dir)</p>
         <!-- System install: a build row that is a COMMAND, not a snapshot
              (buildhelper.register_system). Resolved on whichever host runs
              it, so one row covers every runner with the package installed. -->
@@ -626,29 +754,16 @@ a.status-link:hover { text-decoration: underline; }
         </form>
         {% if tracked_builds %}
         <table class="container-table build-table" data-sec="builds">
-            <!-- widths live here, not on the <td>s -- same table-layout:fixed
-                 rule as the other container tables on this page. -->
-            <colgroup>
-                <col style="width:3%">   <!-- # -->
-                <col style="width:9%">   <!-- slot -->
-                <col style="width:6%">   <!-- platform -->
-                <col style="width:9%">  <!-- registered -->
-                <col style="width:10%">  <!-- built by -->
-                <col style="width:9%">  <!-- branch -->
-                <col style="width:8%">   <!-- commit -->
-                <col style="width:7%">   <!-- md5 -->
-                <col style="width:22%">   <!-- output -->
-                <col style="width:4%">   <!-- size -->
-                <col style="width:10%">  <!-- label -->
-                <col style="width:3%">   <!-- hide -->
-            </colgroup>
+            <!-- Auto layout: short columns take exactly their one-line width, Built by, Registered, Commit and
+                 Output wrap into what is left. -->
             <thead>
                 <tr>
                     <th>#</th>
                     <th title="which A/B list the build is in; the pill marks what that slot runs on this {{ pin_platform }} host">Slot</th>
                     <th>Platform</th><th>Registered</th><th>Built by</th>
-                    <th>Branch</th><th>Commit</th><th>MD5</th><th>Output</th>
-                    <th>Size</th><th>Label</th><th></th>
+                    <th class="bt-narrow">Branch</th><th>Commit</th><th class="bt-narrow">MD5</th>
+                    <th>Output</th>
+                    <th class="bt-narrow">Size</th><th></th>
                 </tr>
             </thead>
             <tbody>
@@ -670,17 +785,15 @@ a.status-link:hover { text-decoration: underline; }
                     </td>
                     <td><span class="bt-plat {{ '' if b.platform in (pin_platform, 'any') else 'other' }}"
                               title="{{ 'runs on this host' if b.platform in (pin_platform, 'any') else ('not runnable on this ' ~ pin_platform ~ ' host' if b.platform else 'unknown: snapshot unreadable') }}">{{ b.platform or '?' }}</span></td>
-                    <td class="bt-when" data-ts="{{ b.created_at }}"></td>
-                    <td title="{{ b.test_id or '' }}">{{ b.variant or b.source }}</td>
-                    <td title="{{ b.repo_path or '' }}">{{ b.git_branch or '—' }}</td>
-                    <td title="{{ b.git_sha or '' }}{{ ' — ' ~ b.git_subject if b.git_subject }}">
+                    <td class="bt-when bt-wrap" data-ts="{{ b.created_at }}"></td>
+                    <td class="bt-wrap" title="{{ b.test_id or '' }}">{{ b.variant or b.source }}</td>
+                    <td class="bt-narrow" title="{{ b.repo_path or '' }}">{{ b.git_branch or '—' }}</td>
+                    <td class="bt-wrap" title="{{ 'branch ' ~ b.git_branch ~ '&#10;' if b.git_branch }}{{ b.git_sha or '' }}{{ ' — ' ~ b.git_subject if b.git_subject }}">
                         {% if b.git_sha %}<code>{{ b.git_sha[:10] }}</code>{% if b.git_dirty %} <span class="bt-dirty" title="built from a working tree with uncommitted changes">dirty</span>{% endif %}{% else %}—{% endif %}
                     </td>
-                    {% if b.source == 'system' %}<td title="system install: hashed at run time on each host"><span class="bt-plat">system</span></td>{% else %}<td title="md5 {{ b.md5 }}&#10;sha256 {{ b.sha256 or '' }}"><code>{{ b.md5[:10] }}</code></td>{% endif %}
-                    {% if b.source == 'system' %}<td title="command: {{ b.orig_path }}&#10;on this host: {{ b.store_path or 'NOT INSTALLED' }}"><code>{{ b.orig_path }}</code></td>{% else %}<td title="{{ b.orig_path }}&#10;snapshot: {{ b.store_path }}{{ '' if b.store_exists else ' (MISSING)' }}"><code style="word-break:break-all;">{{ proj_rel(b.orig_path) if b.orig_path else b.filename }}</code></td>{% endif %}
-                    <td>{{ ((b.file_size or 0) / 1048576) | round(1) }}M</td>
-                    <td><input class="bt-label" value="{{ b.label or '' }}" placeholder="good / bad / note…"
-                               onchange="saveBuildLabel({{ b.num }}, this)"></td>
+                    {% if b.source == 'system' %}<td class="bt-narrow" title="system install: hashed at run time on each host"><span class="bt-plat">system</span></td>{% else %}<td class="bt-narrow" title="md5 {{ b.md5 }}&#10;sha256 {{ b.sha256 or '' }}"><code>{{ b.md5[:10] }}</code></td>{% endif %}
+                    {% if b.source == 'system' %}<td class="bt-out" title="command: {{ b.orig_path }}&#10;on this host: {{ b.store_path or 'NOT INSTALLED' }}"><code>{{ b.orig_path }}</code></td>{% else %}<td class="bt-out" title="stored: {{ b.store_path or 'INVALID store path ' ~ b.store_rel }}{{ '' if b.store_exists else ' (MISSING)' }}&#10;built at (not kept): {{ b.orig_path }}&#10;md5 {{ b.md5 }}, {{ ((b.file_size or 0) / 1048576) | round(1) }}M">{% if b.store_exists %}{% set bref = (b.num ~ '') if b.container in (None, '', slug) else (b.container ~ '@' ~ b.num) %}<a href="/api/v1/containers/{{ slug | urlencode }}/builds/{{ bref | urlencode }}/download" download="{{ b.filename }}" title="download {{ b.filename }}"><code>{{ b.filename or b.store_rel }}</code></a>{% else %}<code>{{ b.filename or b.store_rel }}</code> <span class="bt-dirty">missing</span>{% endif %}</td>{% endif %}
+                    <td class="bt-narrow">{{ ((b.file_size or 0) / 1048576) | round(1) }}M</td>
                     <td><button type="button" class="bt-hide" title="hide from this list"
                                 onclick="hideBuild({{ b.num }})">&times;</button></td>
                 </tr>
@@ -693,6 +806,108 @@ a.status-link:hover { text-decoration: underline; }
         {% endif %}
     </div>
     {% endif %}
+
+    <!-- Activity report: build runs vs test runs and test minutes per node over a range, drawn on request
+         by POST /api/v1/containers/<c>/activity/charts. Thumbnails only with PARENT activity_thumbnails. -->
+    <div id="activity-report">
+        <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="activity" onclick="toggleSection('activity')" title="show / hide this section (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">Activity</span>
+            <span class="test-plan-note">builds vs tests per day, and test minutes across all nodes</span>
+        </div>
+        <div data-sec="activity">
+            <div class="activity-controls">
+                <label>From <input type="date" id="act-since"></label>
+                <label>To <input type="date" id="act-until"></label>
+                <label>Per <select id="act-bucket">
+                    <option value="">auto</option><option value="hour">hour</option><option value="day">day</option>
+                    <option value="week">week</option><option value="month">month</option>
+                </select></label>
+                <button type="button" id="act-generate" onclick="generateActivityChart()">Generate chart</button>
+                <label class="act-thumbs-opt" title="saved in the container settings as activity_thumbnails">
+                    <input type="checkbox" id="act-thumbs" {{ 'checked' if container_activity_thumbs }} onchange="setActivityThumbs(this.checked)"> show thumbnails here</label>
+                <span id="act-status" class="test-plan-note"></span>
+            </div>
+            <div id="act-thumbs-row" class="activity-thumbs" {{ '' if container_activity_thumbs else 'hidden' }}>
+                {% for c in activity_charts %}
+                <figure class="activity-thumb" data-chart="{{ c.id }}">
+                    <a href="{{ c.png }}" target="_blank" title="open full size"><img src="{{ c.thumb }}" alt="activity chart {{ c.id }}" loading="lazy"></a>
+                    <figcaption>{{ c.id[:8] }} · {{ c.bucket }} · {{ c.totals.builds }} builds, {{ c.totals.tests }} tests, {{ '%.0f' % c.totals.test_minutes }} test min
+                        <button type="button" class="act-del" onclick="deleteActivityChart('{{ c.id }}', this)" title="delete this chart">×</button></figcaption>
+                </figure>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+    <style>
+        .activity-controls { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin:6px 0 10px; }
+        .activity-thumbs { display:flex; flex-wrap:wrap; gap:12px; margin-bottom:12px; }
+        .activity-thumbs[hidden] { display:none; }
+        .activity-thumb { margin:0; width:320px; }
+        .activity-thumb img { width:320px; height:auto; border:1px solid var(--border, #ddd); border-radius:4px; display:block; }
+        .activity-thumb figcaption { font-size:12px; color:var(--th-text, #666); margin-top:4px; }
+        .act-del { border:none; background:none; color:var(--muted, #999); cursor:pointer; font-size:14px; padding:0 4px; }
+        .act-del:hover { color:var(--danger, #c33); }
+    </style>
+    <script>
+    (function () {
+        const d = n => { const t = new Date(Date.now() - n * 86400000); return t.toISOString().slice(0, 10); };
+        document.getElementById("act-since").value = d(30);
+        document.getElementById("act-until").value = d(0);
+    })();
+    const ACT_API = `/api/v1/containers/${encodeURIComponent({{ slug | tojson }})}`;
+    function activityThumb(c) {
+        const fig = document.createElement("figure");
+        fig.className = "activity-thumb"; fig.dataset.chart = c.id;
+        fig.innerHTML = `<a href="${c.png}" target="_blank" title="open full size"><img src="${c.thumb}" alt="activity chart ${c.id}"></a>
+            <figcaption>${c.id.slice(0, 8)} · ${c.bucket} · ${c.totals.builds} builds, ${c.totals.tests} tests, ${Math.round(c.totals.test_minutes)} test min
+            <button type="button" class="act-del" title="delete this chart">×</button></figcaption>`;
+        fig.querySelector(".act-del").onclick = function () { deleteActivityChart(c.id, this); };
+        return fig;
+    }
+    async function generateActivityChart() {
+        const btn = document.getElementById("act-generate"), st = document.getElementById("act-status");
+        const since = document.getElementById("act-since").value, until = document.getElementById("act-until").value;
+        // the To day is included; both are the runner host's local time
+        const body = { since: since ? `${since}T00:00:00` : null,
+                       until: until ? `${until}T23:59:59` : null,
+                       bucket: document.getElementById("act-bucket").value || null };
+        btn.disabled = true; st.textContent = "drawing…";
+        try {
+            const r = await fetch(`${ACT_API}/activity/charts`, { method: "POST",
+                headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error?.message || r.status);
+            const c = j.data, t = c.totals;
+            st.innerHTML = `${t.builds} builds, ${t.tests} tests, ${t.test_minutes.toLocaleString()} test minutes on ${t.nodes} nodes · <a href="${c.png}" target="_blank">open chart</a>`;
+            if (document.getElementById("act-thumbs").checked) {
+                document.getElementById("act-thumbs-row").prepend(activityThumb(c));
+            } else {
+                window.open(c.png, "_blank");
+            }
+        } catch (e) { st.textContent = `Could not draw the chart: ${e.message}`; }
+        finally { btn.disabled = false; }
+    }
+    async function deleteActivityChart(id, btn) {
+        if (!confirm(`Delete chart ${id}?`)) return;
+        const r = await fetch(`${ACT_API}/activity/charts/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (r.ok) btn.closest("figure").remove();
+        else alert(`Could not delete: ${(await r.json().catch(() => ({}))).error?.message || r.status}`);
+    }
+    async function setActivityThumbs(on) {
+        const row = document.getElementById("act-thumbs-row");
+        row.hidden = !on;
+        try {
+            const r = await fetch(`${ACT_API}/parent`, { method: "PUT", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ activity_thumbnails: on }) });
+            if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error?.message || r.status);
+            if (on && !row.children.length) {
+                const j = await (await fetch(`${ACT_API}/activity/charts`)).json();
+                (j.data?.charts || []).slice(0, 12).forEach(c => row.append(activityThumb(c)));
+            }
+        } catch (e) { alert(`Could not save the thumbnail setting: ${e.message}`); }
+    }
+    </script>
 
     {% if container_tool_registry %}
     <!-- Tool registry: guest-side tools (SERTEST.EXE, floppy images) built by
@@ -739,7 +954,7 @@ a.status-link:hover { text-decoration: underline; }
                     <td class="bt-when" {% if l %}data-ts="{{ l.created_at }}"{% endif %}>{{ '—' if not l }}</td>
                     <td title="{{ t.builder or (l.test_id if l else '') }}">{{ (l.variant if l else '') or t.builder or '—' }}</td>
                     <td {% if l %}title="md5 {{ l.md5 }}&#10;sources {{ l.src_hash or '' }}"{% endif %}>{% if l %}<code>{{ l.md5[:10] }}</code>{% else %}—{% endif %}</td>
-                    <td {% if l %}title="{{ l.orig_path }}&#10;snapshot: {{ l.store_path }}"{% endif %}>{% if l %}<code>{{ l.filename }}</code>{% else %}—{% endif %}</td>
+                    <td {% if l %}title="{{ l.orig_path }}&#10;snapshot: {{ l.store_path }}"{% endif %}>{% if l and l.store_exists %}<a href="/api/v1/containers/{{ (l.container or t.owner or slug) | urlencode }}/tools/{{ l.id }}/download" download="{{ l.filename }}" title="download {{ l.filename }}"><code>{{ l.filename }}</code></a>{% elif l %}<code>{{ l.filename }}</code>{% else %}—{% endif %}</td>
                     <td>{% if l %}{{ ((l.file_size or 0) / 1024) | round(1) }}K{% else %}—{% endif %}</td>
                     <td>{% if l %}<input class="bt-label" value="{{ l.label or '' }}" placeholder="good / bad / note…"
                                onchange="saveToolLabel({{ l.id }}, this)">{% endif %}</td>
@@ -765,6 +980,8 @@ a.status-link:hover { text-decoration: underline; }
             <button type="button" class="sec-toggle" data-sec-toggle="demos" onclick="toggleSection('demos')" title="show / hide this section (remembered in the container settings)">▼</button>
             <span class="view-switch-label">Play demo</span>
             <span class="test-plan-note">named lists of testlists; Play queues every row in order on the picked host</span>
+        </div>
+        <div class="sec-actions" data-sec="demos">
             <button type="button" onclick="location.href='/containeredit/{{ slug }}#ce-pl'" title="create playlists and add / remove / reorder their testlists (container settings)">Edit playlists</button>
         </div>
         <div id="demo-playlists-body" data-sec="demos"></div>
@@ -779,6 +996,8 @@ a.status-link:hover { text-decoration: underline; }
             <button type="button" class="sec-toggle" data-sec-toggle="vm-configs" onclick="toggleSection('vm-configs')" title="show / hide the VM config table (remembered in the container settings)">▼</button>
             <span class="view-switch-label">VM Configs</span>
             <span class="test-plan-note">machines set up once; a test with a <code>vm_matrix</code> runs once per config it selects</span>
+        </div>
+        <div class="sec-actions" data-sec="vm-configs">
             {% if container_ab_testing %}
             <select id="vm-check-order" title="which build the VM configs boot: a slot's registered 86Box, as Run A/B uses">
                 {% for slot in build_slots %}<option value="{{ slot | lower }}">{{ slot }} build</option>{% endfor %}
@@ -786,18 +1005,19 @@ a.status-link:hover { text-decoration: underline; }
             </select>
             {% endif %}
             <button type="button" onclick="runBatch('vmconfigs', document.getElementById('vm-check-order') ? { ab_order: document.getElementById('vm-check-order').value } : {})" title="run every VM config's own boot check (unattended, on any LINUX_VIRT node, off the manager)">Check VM Configs</button>
+            <button type="button" onclick="toggleVmNew()" title="write a new VM config testlist from an emulator helper's VM_TEMPLATE">+ New VM config</button>
         </div>
-        <div id="vm-registry-body" class="test-plan-note">loading…</div>
-        <div class="vm-new">
-            <span class="view-switch-label">New VM config</span>
+        <!-- New VM config: one form per emulator helper declaring a VM_TEMPLATE in /testsrc/pyhelpers, from GET /api/v1/vmtemplates. -->
+        <div id="vm-new" class="vm-new" hidden>
+            <select id="vm-new-backend" onchange="renderVmNewFields()" title="emulator helper the VM config is written from"></select>
             <input id="vm-new-id" placeholder="vm_id, e.g. pb430_486" size="18">
-            <input id="vm-new-fn" placeholder="title (optional)" size="26">
-            <input id="vm-new-from" placeholder="copy 86box.cfg + nvr from VM dir (optional)" size="44"
-                   list="vm-new-dirs">
-            <datalist id="vm-new-dirs"></datalist>
+            <input id="vm-new-fn" placeholder="title, optional" size="26">
+            <span id="vm-new-fields"></span>
             <button type="button" onclick="createVmConfig()">Create &amp; edit</button>
             <span id="vm-new-status" class="test-plan-note"></span>
+            <div id="vm-new-desc" class="test-plan-note"></div>
         </div>
+        <div id="vm-registry-body" class="test-plan-note">loading…</div>
     </div>
     {% endif %}
 
@@ -812,103 +1032,52 @@ a.status-link:hover { text-decoration: underline; }
         <div id="group-tests-body" data-sec="group-tests" class="test-plan-note">loading…</div>
     </div>
 
-    {% if container_ab_testing %}
-    <!-- A & B: each slot runs the NEWEST build in its list that runs on this
-         host's platform ({{ pin_platform }}), unless a build is pinned --
-         pick one and hit Pin to override, Use newest to drop the pin. Pins
-         are per platform and stored server-side, so every RUN A / RUN B
-         button below and the batch agree on what A means on this host. -->
-    <div class="ab-controls ab-lanes">
-        {% if not ab_state %}
-        <span class="ab-resolved none">no builds registered -- add one (or a system install) above to pin</span>
-        {% endif %}
-        {# One pin table per lane (build output_key = which emulator): a
-           container mixing QEMU and 86Box variants pins A/B for each
-           separately, and each variant's Run A/B uses its own lane. #}
-        {% for lane, lane_st in ab_state.items() %}
-        {% set lane_builds = tracked_builds | selectattr('output_key', 'equalto', lane) | list %}
-        {% set listed_ids = lane_builds | map(attribute='id') | list %}
-        <div class="ab-lane" data-lane="{{ lane }}">
-        <span class="view-switch-label ab-lane-name" title="CONFIG key {{ lane }}">{{ lane_labels.get(lane, lane) }}</span>
-        {% for slot in build_slots %}
-        {% set st = lane_st[slot] %}
-        <div class="ab-slot" id="ab-slot-{{ lane }}-{{ slot }}" data-lane="{{ lane }}" data-slot="{{ slot }}" data-resolved="{{ (st.build.num if st.build.container == slug else st.build.ref) if st.build else '' }}">
-            <span class="slot-pill slot-{{ slot|lower }}" title="{{ slot_labels.get(slot, '') }}">{{ slot }}</span>
-            {% if slot_labels.get(slot) %}<span class="slot-nickname">{{ slot_labels[slot] }}</span>{% endif %}
-            {% if st.build %}
-                <span class="ab-resolved" title="{{ st.build.git_branch or '' }} {{ st.build.git_sha or '' }}">
-                    {% if st.follow_latest %}<span class="ab-pin-badge" title="container setting ab_follow_latest: this slot always runs its newest {{ pin_platform }} build; pinning is off">always newest</span> {{ pin_platform }}:{% elif st.pinned %}<span class="ab-pin-badge">📌 pinned{{ ' · borrowed from ' ~ st.borrowed if st.borrowed }}</span>{% else %}newest {{ pin_platform }}:{% endif %}
-                    #{{ st.build.num if st.build.container == slug else st.build.ref }}{{ ' system ' ~ st.build.orig_path if st.build.source == 'system' }}</span>
-                {% if st.borrowed %}<span class="ab-resolved" title="this build belongs to {{ st.borrowed }}; rebuild or relabel it there">read-only</span>{% endif %}
-                {% if st.build.source != 'system' and st.build.orig_path %}<code class="ab-path" title="{{ st.build.orig_path }}">{{ proj_rel(st.build.orig_path) }}</code>{% endif %}
-            {% else %}
-                <span class="ab-resolved none">no {{ pin_platform }} {{ lane_labels.get(lane, lane) }} build in list {{ slot }}</span>
-            {% endif %}
-            {% if st.warning %}<span class="ab-resolved none" style="color:#b45309;font-weight:600" title="{{ st.warning }}">⚠ {{ 'pin needs attention' if st.pinned else 'build store needs maintenance' }}: {{ st.warning }}</span>
-            {% if st.warning and st.pinned %}<button type="button" onclick="unpinAB('{{ lane }}', '{{ slot }}')" title="drop the pin so slot {{ slot }} follows the newest {{ pin_platform }} build">Fix: use newest</button>{% endif %}{% endif %}
-            {% if st.revoked %}<span class="ab-resolved none" title="the pinned build's container no longer shares a project with this one">borrowed pin ignored: no shared project</span>{% endif %}
-            {% if not st.follow_latest %}
-            <select id="ab-select-{{ lane }}-{{ slot }}" title="pick a {{ lane_labels.get(lane, lane) }} build to pin to slot {{ slot }} on {{ pin_platform }}">
-                <option value="">— pick build to pin —</option>
-                {% for b in lane_builds %}
-                    {% set runnable = b.platform in (pin_platform, 'any') %}
-                    <option value="{{ b.num }}" {{ 'disabled' if not runnable }} {{ 'selected' if st.pinned and st.build.id == b.id }}>#{{ b.num }} [{{ b.platform or '?' }}]{{ ' (' ~ b.slot ~ ')' if b.slot }} {{ b.git_branch or '' }} {{ b.git_sha[:8] if b.git_sha }}{{ '+dirty' if b.git_dirty }} · {{ 'system ' ~ b.orig_path if b.source == 'system' else b.md5[:8] }}{{ ' · ' ~ b.label if b.label }}</option>
-                {% endfor %}
-                {% if st.pinned and st.build.id not in listed_ids %}
-                    <option value="{{ st.build.ref }}" selected>#{{ st.build.ref }} ({{ 'borrowed from ' ~ st.borrowed if st.borrowed else 'older' }}) · {{ 'system ' ~ st.build.orig_path if st.build.source == 'system' else st.build.md5[:8] }}</option>
-                {% endif %}
-            </select>
-            <button type="button" onclick="pinAB('{{ lane }}', '{{ slot }}')" title="always run this build for {{ lane_labels.get(lane, lane) }} slot {{ slot }} on {{ pin_platform }}">Pin</button>
-            <button type="button" onclick="unpinAB('{{ lane }}', '{{ slot }}')" {{ 'disabled' if not st.pinned }}
-                    title="drop the pin: run the newest {{ pin_platform }} {{ lane_labels.get(lane, lane) }} build in list {{ slot }}">Use newest</button>
-            {% endif %}
+    {% if container_build_tracker and latest_builds %}
+    <!-- With A/B on, only the PARENT release_lanes are listed here, one download per platform.
+         Build tracker without A/B: the newest stored build of every lane on every platform. A plain Run of a
+         testlist that consumes a lane (a release smoke) uses exactly the row for the host type it lands on
+         (POST /runs defaults it to build "HOST"). No slots, no pins. -->
+    <div id="latest-builds">
+        <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="latest-builds" onclick="toggleSection('latest-builds')" title="show / hide this section (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">Release builds</span>
+            <span class="test-plan-note">{% if container_ab_testing %}newest stored release zip per platform{% else %}newest stored build per platform; a plain Run uses the one for the host it runs on{% endif %}</span>
         </div>
-        {% endfor %}
-        </div>
-        {% endfor %}
-    </div>
-    <div class="ab-controls">
-        <select id="ab-order" title="how the batch pairs variants with builds">
-            <option value="interleave">double up — each variant on A, then B</option>
-            <option value="grouped">batched — every variant on A, then every variant on B</option>
-            <option value="a">A only — every variant</option>
-            <option value="b">B only — every variant</option>
-        </select>
-        <button type="button" id="batch-run-ab-btn" onclick="runAB()">Run A &amp; B</button>
-        <span id="ab-status" class="bt-msg"></span>
-    </div>
-    {% if container_has_build_tools %}
-    <!-- Build A & B: same idea as Run A & B above, but for the build_tool
-         subset of the tools -- each one compiled once per slot (using that
-         slot's Build Inputs above) and registered straight into it. -->
-    <div class="ab-controls">
-        <span class="view-switch-label">Build tools</span>
-        <select id="build-ab-order" title="how the batch pairs build tools with slots">
-            <option value="interleave">double up — each build tool on A, then B</option>
-            <option value="grouped">batched — every build tool on A, then every build tool on B</option>
-            <option value="a">A only — every build tool</option>
-            <option value="b">B only — every build tool</option>
-        </select>
-        <button type="button" id="batch-run-build-ab-btn" onclick="runBuildAB()">Build A &amp; B</button>
-        <span id="build-ab-status" class="bt-msg"></span>
+        <table class="container-table build-table" data-sec="latest-builds">
+            <thead><tr><th>Build</th><th>Platform</th><th>#</th><th>Registered</th><th>Branch</th><th>Commit</th>
+                <th>Stored</th><th>Size</th><th>Label</th><th></th></tr></thead>
+            <tbody>
+            {% for lane in latest_builds %}{% for b in lane.rows %}
+                <tr>
+                    {% if loop.first %}<td rowspan="{{ lane.rows | length }}" title="CONFIG key {{ lane.lane }}"><b>{{ lane.label }}</b></td>{% endif %}
+                    <td><span class="bt-plat">{{ b.platform or '?' }}</span></td>
+                    <td class="plan-num">{{ b.num }}</td>
+                    <td class="bt-when" data-ts="{{ b.created_at }}"></td>
+                    <td>{{ b.git_branch or '—' }}</td>
+                    <td title="{{ b.git_subject or '' }}">{% if b.git_sha %}<code>{{ b.git_sha[:10] }}</code>{% if b.git_dirty %} <span class="bt-dirty">dirty</span>{% endif %}{% else %}—{% endif %}</td>
+                    <td title="built at (not kept): {{ b.orig_path }}">{% if b.source == 'system' %}<code style="word-break:break-all;">system {{ b.orig_path }}</code>{% else %}<a href="{{ b.download_url }}" download="{{ b.filename }}" title="download {{ b.filename }}"><code style="word-break:break-all;">build_store/{{ b.store_rel }}</code></a>{% endif %}</td>
+                    <td>{{ ((b.file_size or 0) / 1048576) | round(1) }}M</td>
+                    <td>{{ b.label or '' }}</td>
+                    <td>{% if b.source != 'system' %}<a href="{{ b.download_url }}" title="download {{ b.filename }}">download</a>{% endif %}</td>
+                </tr>
+            {% endfor %}{% endfor %}
+            </tbody>
+        </table>
     </div>
     {% endif %}
+
+    {% if container_ab_testing %}
+    {# Hidden: what each lane's slot resolves to on this host; the Run A/B buttons read data-resolved. #}
+    <div id="ab-resolved-slots" hidden>
+        {% for lane, lane_st in ab_state.items() %}{% for slot in build_slots %}{% set st = lane_st[slot] %}
+        <span id="ab-slot-{{ lane }}-{{ slot }}" data-resolved="{{ (st.build.num if st.build.container == slug else st.build.ref) if st.build else '' }}"></span>
+        {% endfor %}{% endfor %}
+    </div>
     {% endif %}
 
     <!-- Both layouts are rendered; the switcher only decides which one is
          shown. They list exactly the same children from the same server-side
          data, so neither can drift into showing a different set of tests. -->
-    <div id="view-switch">
-        <span class="view-switch-label">View</span>
-        {% for v in container_views %}
-            <button type="button" class="view-btn" data-view="{{ v }}">{{ v|capitalize }}</button>
-        {% endfor %}
-        <span class="view-switch-note">
-            default <code>{{ container_view }}</code> from
-            <code>__testparent__.py</code>
-        </span>
-        <a class="view-switch-edit" href="/containeredit/{{ slug }}">Edit container</a>
-    </div>
 
 
     {% if container_plan %}
@@ -921,12 +1090,11 @@ a.status-link:hover { text-decoration: underline; }
             <button type="button" class="sec-toggle" data-sec-toggle="test-plan" onclick="toggleSection('test-plan')" title="show / hide this section (remembered in the container settings)">▼</button>
             <span class="view-switch-label">Test plan</span>
             <span class="test-plan-note">shared step groups defined in
-                <code>__testplan__.py</code></span>
+                <code>__testplan__.py</code>; edit a row's steps in the testbuilder</span>
             {# No container-level link: plan steps are edited one item at a
                time in the testbuilder (live preview, OCR, sig check), via
                each row's "Edit steps". /containeredit is the __testparent__
                form and never touched __testplan__.py. #}
-            <span class="test-plan-note" style="margin-left:auto;">edit a row's steps in the testbuilder</span>
         </div>
         <table class="container-table plan-table" data-sec="test-plan">
             <!-- Same rule as the container-table below: table-layout:fixed
@@ -1007,31 +1175,41 @@ a.status-link:hover { text-decoration: underline; }
     </div>
     {% endif %}
 
-    {% if container_batch_all or container_batch_failed or container_batch_tools %}
-    <div id="batch-controls" style="margin:10px 0; display:flex; gap:10px; align-items:center;">
-        {% if container_batch_all %}
-        <button id="batch-run-all-btn" onclick="runBatch('all')"
-                style="background:#007bff;color:#fff;border:none;border-radius:4px;padding:6px 14px;cursor:pointer;">
-            Run Tests
-        </button>
-        {% endif %}
-        {% if container_batch_failed %}
-        <button id="batch-run-failed-btn" onclick="runBatch('failed')"
-                style="background:#dc3545;color:#fff;border:none;border-radius:4px;padding:6px 14px;cursor:pointer;">
-            Run Failed
-        </button>
-        {% endif %}
-        {% if container_batch_tools %}
-        <button id="batch-run-tools-btn" onclick="runBatch('tools')"
-                style="background:#6c757d;color:#fff;border:none;border-radius:4px;padding:6px 14px;cursor:pointer;">
-            Run Tools
-        </button>
-        {% endif %}
-        <button id="stop-btn" onclick="stopCurrentRun()"
-                style="display:none; background:#dc3545; color:#fff; border:none; border-radius:4px; padding:6px 14px; cursor:pointer;">
-            Stop
-        </button>
-        <span id="batch-status" style="font-size:0.85em; color:#666;"></span>
+    {% if container_batch_all or container_batch_failed or container_batch_tools or container_distributed %}
+    {# One "Run" section: the batch buttons and the cluster-wide plan share a heading and a collapse toggle. #}
+    <div id="dist" class="run-section">
+        <div class="test-plan-head">
+            <button type="button" class="sec-toggle" data-sec-toggle="batch-preview" onclick="toggleSection('batch-preview')" title="show / hide this section (remembered in the container settings)">▼</button>
+            <span class="view-switch-label">Run</span>
+            <span class="test-plan-note">queue this container's tests on this host or across the cluster</span>
+        </div>
+        <div data-sec="batch-preview">
+            <div id="batch-controls" class="run-row">
+                {% if container_batch_all %}<button id="batch-run-all-btn" class="view-btn active" onclick="runBatch('all')">Run Tests</button>{% endif %}
+                {% if container_batch_failed %}<button id="batch-run-failed-btn" class="view-btn" onclick="runBatch('failed')">Run Failed</button>{% endif %}
+                {% if container_batch_tools %}<button id="batch-run-tools-btn" class="view-btn" onclick="runBatch('tools')">Run Tools</button>{% endif %}
+                {% if container_distributed %}
+                <span class="run-sep"></span>
+                <select id="dist-build" title="which build the variants run against -- A/B resolve per host platform">
+                    <option value="">as written</option>
+                    <option value="a">build A</option>
+                    <option value="b">build B</option>
+                    <option value="interleave">builds A &amp; B</option>
+                </select>
+                <button id="dist-preview-btn" class="view-btn" onclick="distPreview()" title="plan across every live host">{{ 'Run All' if container_batch_presets else 'Batch Preview' }}</button>
+                {% for idx, p in container_batch_presets %}
+                <button class="view-btn" onclick="distPreview({{ idx }})" title="plan onto {{ p.archs|join(' / ') }} hosts only">{{ p.label }}</button>
+                {% endfor %}
+                {% endif %}
+                <button id="stop-btn" class="view-btn run-stop" onclick="stopCurrentRun()" style="display:none;">Stop</button>
+                <span id="batch-status" class="test-plan-note"></span>
+                {% if container_distributed %}<span id="dist-msg" class="muted"></span>{% endif %}
+            </div>
+            {% if container_distributed %}
+            <div id="dist-preview"></div>
+            <div id="dist-status"></div>
+            {% endif %}
+        </div>
     </div>
     {% endif %}
 
@@ -1068,22 +1246,6 @@ a.status-link:hover { text-decoration: underline; }
     </script>
 
     {% if container_distributed %}
-    <div id="dist">
-      <button type="button" class="sec-toggle" data-sec-toggle="batch-preview" onclick="toggleSection('batch-preview')" title="show / hide the batch preview and status (remembered in the container settings)">▼</button>
-      <select id="dist-build" title="which build the variants run against -- A/B resolve per host platform">
-        <option value="">as written</option>
-        <option value="a">build A</option>
-        <option value="b">build B</option>
-        <option value="interleave">builds A &amp; B</option>
-      </select>
-      <button id="dist-preview-btn" onclick="distPreview()" style="background:#5b3cc4;color:#fff;" title="plan across every live host">{{ 'RUN ALL' if container_batch_presets else 'Batch Preview' }}</button>
-      {% for idx, p in container_batch_presets %}
-      <button onclick="distPreview({{ idx }})" style="background:#7d5fd9;color:#fff;" title="plan onto {{ p.archs|join(' / ') }} hosts only">{{ p.label }}</button>
-      {% endfor %}
-      <span id="dist-msg" class="muted"></span>
-      <div id="dist-preview" data-sec="batch-preview"></div>
-      <div id="dist-status" data-sec="batch-preview"></div>
-    </div>
     <script>
     (function () {
       const C = encodeURIComponent(CONTAINER_ID);
@@ -1116,10 +1278,10 @@ a.status-link:hover { text-decoration: underline; }
         }).join("");
         const un = d.unplaced.length ? `<div class="warn">No live host can run ${d.unplaced.length}:
             ${d.unplaced.map(u => `${esc(short(u.test_id))}${u.slot ? ` [${esc(u.slot)}]` : ""} (${esc(u.reason || u.flag)})`).join("<br>")}<br>-- these are left out.</div>` : "";
-        $("dist-preview").innerHTML = `<table><thead><tr><th>Host</th><th>Flags</th><th>Tests</th><th>By flag</th><th>Est.</th><th></th></tr></thead>
+        $("dist-preview").innerHTML = `<table class="container-table build-table dist-table"><thead><tr><th>Host</th><th>Flags</th><th>Tests</th><th>By flag</th><th>Est.</th><th></th></tr></thead>
             <tbody>${rows || `<tr><td colspan="6" class="muted">no live ${d.preset ? esc(d.preset.archs.join(" / ")) + " " : ""}workers</td></tr>`}</tbody></table>${un}
-          <button onclick="distRun()" style="background:#1a7f37;color:#fff;" ${d.items.length ? "" : "disabled"}>RUN ${d.items.length}</button>
-          <button onclick="distClose()" style="background:#ddd;">Close</button>`;
+          <div class="run-row"><button class="view-btn active" onclick="distRun()" ${d.items.length ? "" : "disabled"}>Run ${d.items.length}</button>
+          <button class="view-btn" onclick="distClose()">Close</button></div>`;
       };
       window.distClose = () => { planId = null; $("dist-preview").innerHTML = ""; $("dist-msg").textContent = ""; };
       window.distRun = async function () {
@@ -1154,7 +1316,7 @@ a.status-link:hover { text-decoration: underline; }
           : `<b>${esc(b.batch_id)}</b> · <a href="${esc(b.report_url)}" target="_blank">batch report</a> · ${esc(b.state)} · ${fin}/${b.total} done ·
              <span class="pass">${c.pass || 0} pass</span> · <span class="fail">${fin - (c.pass || 0) - (c.cancelled || 0)} fail</span>
              ${c.cancelled ? ` · ${c.cancelled} cancelled` : ""} · manager ${esc(d.manager || "none")}
-             ${b.state === "running" ? ` <button onclick="distCancel('${esc(b.batch_id)}')" style="background:#ddd;">Cancel</button>` : ""}`;
+             ${b.state === "running" ? ` <button class="view-btn run-stop" onclick="distCancel('${esc(b.batch_id)}')">Cancel</button>` : ""}`;
         const rows = Object.entries(d.hosts).filter(([h, x]) => !b || x.done + x.left > 0 || x.state !== "idle").map(([h, x]) => {
           const now = x.state === "running" ? `${esc(short(x.now))} <span class="muted">${x.since ? dur(d.now - x.since) : ""}</span>`
                     : x.state === "busy" ? `<span class="muted">local: ${esc(short(x.now))}</span>`
@@ -1163,8 +1325,8 @@ a.status-link:hover { text-decoration: underline; }
             <td>${x.done}/${x.done + x.left}</td><td class="pass">${x.pass || ""}</td><td class="fail">${x.fail || ""}</td></tr>`;
         }).join("");
         const bad = b ? b.items.filter(i => ["fail", "error", "refused", "lost"].includes(i.state)) : [];
-        $("dist-status").innerHTML = `<div style="margin-top:6px;">${head}</div>
-          ${rows ? `<table><thead><tr><th>Host</th><th>Flags</th><th>Now</th><th>Done</th><th>Pass</th><th>Fail</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
+        $("dist-status").innerHTML = `<div class="dist-head">${head}</div>
+          ${rows ? `<table class="container-table build-table dist-table"><thead><tr><th>Host</th><th>Flags</th><th>Now</th><th>Done</th><th>Pass</th><th>Fail</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
           ${bad.length ? `<details><summary>${bad.length} not passed</summary>${bad.map(i =>
               `${esc(short(i.test_id))}${i.slot ? ` [${esc(i.slot)} #${esc(i.build_num != null ? i.build_num : i.build_id)}]` : ""} <span class="muted">on ${esc(i.host)}: ${esc(i.state)}${i.error ? " -- " + esc(i.error) : ""}</span>`).join("<br>")}</details>` : ""}`;
       }
@@ -1175,9 +1337,10 @@ a.status-link:hover { text-decoration: underline; }
 
     {% include "_step_matrix_widget.html" %}
 
-    {% set tool_tests = test_info | selectattr('is_tool') | list %}
-    {% set vm_tests = test_info | rejectattr('is_tool') | selectattr('vm_config') | list %}
-    {% set plain_tests = test_info | rejectattr('is_tool') | rejectattr('vm_config') | list %}
+    {% set svc_tests = test_info | selectattr('service') | list %}
+    {% set tool_tests = test_info | rejectattr('service') | selectattr('is_tool') | list %}
+    {% set vm_tests = test_info | rejectattr('service') | rejectattr('is_tool') | selectattr('vm_config') | list %}
+    {% set plain_tests = test_info | rejectattr('service') | rejectattr('is_tool') | rejectattr('vm_config') | list %}
     <!-- Tools split in two: a build_tool compiles from a configurable input
          and can be paired A/B (Build A/Build B, batch, Status A/B) just like
          a variant; a host_tool (deploy steps, anything with no varying
@@ -1188,7 +1351,25 @@ a.status-link:hover { text-decoration: underline; }
     {% set test_tools = tool_tests | rejectattr('build_tool') | selectattr('tool_build') | list %}
     {% set host_tools = tool_tests | rejectattr('build_tool') | rejectattr('tool_build') | list %}
 
-    {{ test_cards(plain_tests, 'test', None, '', 'tests-plain') }}
+    {# The Tests header is shared by both layouts; the View switch is the first row of its body. #}
+    <div class="test-plan-head"><button type="button" class="sec-toggle" data-sec-toggle="tests-plain" onclick="toggleSection('tests-plain')" title="show / hide this section (remembered in the container settings)">▼</button><span class="view-switch-label">Tests</span></div>
+    <div id="view-switch" class="sec-actions" data-sec="tests-plain">
+        <span class="view-switch-label">View</span>
+        {% for v in container_views %}
+            <button type="button" class="view-btn" data-view="{{ v }}">{{ v|capitalize }}</button>
+        {% endfor %}
+        <span class="view-switch-note">
+            default <code>{{ container_view }}</code> from
+            <code>__testparent__.py</code>
+        </span>
+        <a class="view-switch-edit" href="/containeredit/{{ slug }}">Edit container</a>
+    </div>
+    {{ test_cards(plain_tests, 'test', None, '', 'tests-plain', false) }}
+    {% if svc_tests %}
+    <!-- Services: testlists that deploy a long-running cluster service and leave it up; its live state is
+         /api/v1/services, listed under the cards. -->
+    {{ test_cards(svc_tests, 'mono', 'Services', 'tools-section-dotted', 'services') }}
+    {% endif %}
     {% if build_tools %}
     <!-- Tools (build/deploy infra) get their own fenced group -- a dashed box
          around the cards, a labeled break above the table -- so they read as
@@ -1215,17 +1396,41 @@ a.status-link:hover { text-decoration: underline; }
     {{ test_cards(vm_tests, 'test', 'VM Configs', 'tools-section-vm', 'tests-vm') }}
     {% endif %}
 
-    {{ test_table(plain_tests, 'test', None, '', 'tests-plain') }}
+    {{ test_table(plain_tests, 'test', None, '', 'tests-plain', false) }}
+    {% if svc_tests %}{{ test_table(svc_tests, 'mono', 'Services', 'tools-section-dotted', 'services') }}
+    <div class="svc-live" data-sec="services" id="svc-live" style="margin:4px 0 12px 0;font-size:90%"></div>
+    <script>
+    (function () {
+      function age(s) { return s == null ? '' : s < 120 ? Math.round(s) + ' s' : s < 7200 ? Math.round(s / 60) + ' min' : Math.round(s / 3600) + ' h'; }
+      function draw() {
+        fetch('/api/v1/services').then(function (r) { return r.json(); }).then(function (j) {
+          var rows = ((j.data || {}).services || []);
+          var el = document.getElementById('svc-live');
+          if (!rows.length) { el.textContent = 'No cluster services are deployed.'; return; }
+          el.innerHTML = '<table class="svc-table"><tr><th>service</th><th>node</th><th>status</th><th>health</th>' +
+            '<th>up</th><th>restarts</th><th>faults</th><th>endpoint</th><th>last fault</th></tr>' + rows.map(function (v) {
+              var l = v.liveness || {}, f = v.last_fault;
+              return '<tr><td><a href="' + v.links.self + '">' + v.name + '</a></td><td>' + v.node + '</td><td>' + v.status +
+                (v.deploy && v.status === 'deploying' ? ': ' + (v.deploy.detail || '') : '') + '</td><td>' + (l.health || '') +
+                '</td><td>' + age(l.uptime_s) + '</td><td>' + (l.restarts || 0) + '</td><td><a href="' + v.links.faults + '">' +
+                v.fault_count + '</a></td><td>' + (v.endpoint || '') + '</td><td>' + (f ? (f.kind + ': ' + f.detail) : '') + '</td></tr>';
+            }).join('') + '</table>';
+        }).catch(function () {});
+      }
+      draw(); setInterval(draw, 10000);
+    })();
+    </script>
+    {% endif %}
     {% if build_tools %}{{ test_table(build_tools, 'build', 'Build Tools', '', 'tools-build') }}{% endif %}
     {% if host_tools %}{{ test_table(host_tools, 'mono', 'Host Tools', '', 'tools-host') }}{% endif %}
     {% if test_tools %}{{ test_table(test_tools, 'mono', 'Test Tools', 'tools-section-dotted', 'tools-test') }}{% endif %}
     {% if vm_tests %}{{ test_table(vm_tests, 'test', 'VM Configs', 'tools-section-vm', 'tests-vm') }}{% endif %}
 
     {% if failure_logs %}
-        <h3><button type="button" class="sec-toggle" data-sec-toggle="failures" onclick="toggleSection('failures')" title="show / hide this section (remembered in the container settings)">▼</button> Recent Non-Passing Steps</h3>
+        <div class="test-plan-head"><button type="button" class="sec-toggle" data-sec-toggle="failures" onclick="toggleSection('failures')" title="show / hide this section (remembered in the container settings)">▼</button><span class="view-switch-label">Recent Non-Passing Steps</span></div>
         <div class="failure-log-list" data-sec="failures">
             {% for log in failure_logs %}
-                <div class="log-item" style="border-left: 4px solid red; padding-left: 10px; margin-bottom: 15px;">
+                <div class="log-item" style="border-left: 4px solid var(--danger, red); padding-left: 10px; margin-bottom: 15px;">
                     <strong>Test:</strong> {{ log.testparentname }} ({{ log.test_type }}) | <strong>Step:</strong> {{ log.name }}
                     {% if log.get('output') %}
                     <pre class="code-block">{{ log.output }}</pre>
@@ -1437,6 +1642,15 @@ async function runTest(internalName, slot) {
             return;
         }
         const started = (await r.json()).data || {};
+        if (Array.isArray(started.queued)) {
+            // a cascade with every_cell: one queued run per cell
+            const failed = (started.failed || []).map(f => `${f.cell}: ${f.error?.message || f.status}`);
+            text.textContent = `Progress: ${internalName} queued ${started.queued.length} cell run(s)`
+                + `${slot ? " on build " + slot : ""}: ${started.queued.map(q => q.cell).join(", ")}`
+                + (failed.length ? `; refused ${failed.join("; ")}` : "");
+            window.dispatchEvent(new Event("cluster:dispatched"));
+            return;
+        }
         if (started.dispatched) {
             // Queued through the queue manager onto started.host (maybe this
             // one): follow the queued batch rather than this host's progress.
@@ -1458,16 +1672,14 @@ async function runTest(internalName, slot) {
 }
 
 // Every batch-starting button: disabled while a batch runs.
-const BATCH_BTN_IDS = ["batch-run-all-btn", "batch-run-failed-btn", "batch-run-tools-btn",
-                       "batch-run-ab-btn", "batch-run-build-ab-btn"];
+const BATCH_BTN_IDS = ["batch-run-all-btn", "batch-run-failed-btn", "batch-run-tools-btn"];
 const batchButtons = () => BATCH_BTN_IDS.map(id => document.getElementById(id));
 
 async function runBatch(mode, extra) {
     const statusEl   = document.getElementById("batch-status");
     const allBtns    = batchButtons();
     allBtns.forEach(b => { if (b) b.disabled = true; });
-    const target = statusEl
-        || document.getElementById(mode === "build_ab" ? "build-ab-status" : "ab-status");
+    const target = statusEl;
     if (target)    target.textContent = "Starting batch...";
 
     try {
@@ -1615,10 +1827,6 @@ async function poll() {
             const done = (batch.results || []).length;
             const line = `Batch (${batch.mode}): ${done}/${batch.items.length} — ${batch.status}`;
             if (statusEl) statusEl.textContent = line;
-            const abStatus = document.getElementById("ab-status");
-            if (abStatus && batch.mode === "ab") { abStatus.className = "bt-msg"; abStatus.textContent = line; }
-            const buildAbStatus = document.getElementById("build-ab-status");
-            if (buildAbStatus && batch.mode === "build_ab") { buildAbStatus.className = "bt-msg"; buildAbStatus.textContent = line; }
         }
 
         if (!busy) {
@@ -1696,7 +1904,7 @@ function refreshSlotButtons() {
         const lanes = (btn.dataset.lanes || "").split(",").filter(Boolean);
         if (!lanes.length) {
             btn.disabled = true;
-            btn.title = "this variant runs none of the container's tracked builds";
+            btn.title = `${btn.dataset.verb || "Run"} ${slot}: this variant runs none of the container's tracked builds`;
             return;
         }
         const missing = [], ids = [];
@@ -1706,24 +1914,10 @@ function refreshSlotButtons() {
             if (resolved) ids.push(`${lane} #${resolved}`); else missing.push(lane);
         });
         btn.disabled = missing.length > 0;
-        btn.title = missing.length
+        btn.title = `${btn.dataset.verb || "Run"} ${slot}: ` + (missing.length
             ? `no ${missing.join(", ")} build for this platform in slot ${slot} -- build one or pin one first`
-            : `run against ${ids.join(", ")}`;
+            : `run against ${ids.join(", ")}`);
     });
-}
-
-// Pin/unpin change what a slot resolves to, which moves pills and the
-// Run buttons' target -- simplest to re-render.
-async function setAB(lane, slot, buildId) {
-    try {
-        await apiJSON(`${BUILDS_API}/ab`, "PUT",
-                      { [slot]: buildId || null, output_key: lane,
-                        platform: document.getElementById("ab-platform").value });
-        setMsg("ab-status", buildId ? `${lane} slot ${slot} pinned to #${buildId}` : `${lane} slot ${slot} → newest`);
-        setTimeout(() => location.reload(), 400);
-    } catch (e) {
-        setMsg("ab-status", e.message, true);
-    }
 }
 
 function setPinPlatform(pl) {
@@ -1732,37 +1926,13 @@ function setPinPlatform(pl) {
     location.href = u.toString();
 }
 
-function pinAB(lane, slot) {
-    const id = document.getElementById(`ab-select-${lane}-${slot}`).value;
-    if (!id) { setMsg("ab-status", `pick a build to pin to ${lane} slot ${slot}`, true); return; }
-    setAB(lane, slot, id);
-}
-
-function unpinAB(lane, slot) {
-    setAB(lane, slot, null);
-}
-
 async function setBuildSlot(id, slot) {
     try {
         await apiJSON(`${BUILDS_API}/builds/${id}`, "PATCH", { slot: slot || null });
         setTimeout(() => location.reload(), 300);
     } catch (e) {
-        setMsg("ab-status", e.message, true);
+        alert(e.message);
     }
-}
-
-function runAB() {
-    const order = document.getElementById("ab-order").value;
-    try { localStorage.setItem("aborder:" + CONTAINER_ID, order); } catch (e) {}
-    setMsg("ab-status", "");
-    runBatch("ab", { ab_order: order });
-}
-
-function runBuildAB() {
-    const order = document.getElementById("build-ab-order").value;
-    try { localStorage.setItem("buildaborder:" + CONTAINER_ID, order); } catch (e) {}
-    setMsg("build-ab-status", "");
-    runBatch("build_ab", { ab_order: order });
 }
 
 // ── Build Inputs (per-slot CONFIG overrides for "Build A"/"Build B") ───────
@@ -1805,7 +1975,7 @@ async function biSaveSlot(slot) {
         const src = {
             build_src_kind: box.querySelector(".bi-src-kind").value,
             build_mode:     box.querySelector(".bi-mode").value,
-            build_src_path: box.querySelector(".bi-src-path").value.trim(),
+            build_src_path: (p => p.value.trim() === (p.dataset.default || "") ? "" : p.value.trim())(box.querySelector(".bi-src-path")),
             build_remote:   pulling ? box.querySelector(".bi-remote").value.trim() : "",
             build_ref:      pulling ? box.querySelector(".bi-ref").value.trim() : "",
             build_workdir:  !pulling ? "" : box.querySelector(".bi-workdir").readOnly
@@ -1841,10 +2011,10 @@ function initBuildInputs() {
 async function saveBuildLabel(id, input) {
     try {
         await apiJSON(`${BUILDS_API}/builds/${id}`, "PATCH", { label: input.value });
-        input.style.borderColor = "#4caf50";
+        input.style.borderColor = "var(--success, #4caf50)";
         setTimeout(() => { input.style.borderColor = ""; }, 800);
     } catch (e) {
-        input.style.borderColor = "#b00";
+        input.style.borderColor = "var(--danger, #b00)";
         input.title = e.message;
     }
 }
@@ -1965,12 +2135,12 @@ function renderVmRegistry(d) {
         if (loose.length || !groups.length) groups.push({ name: "", label: "", rows: loose, batch: true });
         for (const g of groups.filter(g => g.rows.length)) {
             if (g.label) {
-                html += `<div class="test-plan-head" style="margin-top:10px;"><button type="button" class="sec-toggle" data-sec-toggle="rg:${esc(g.name)}" onclick="toggleSection('rg:${esc(g.name)}')" title="show / hide this table (remembered in the container settings)">▼</button><span class="view-switch-label">${esc(g.label)}</span>
-                         <span class="test-plan-note">${esc(g.description || "")}${g.watched ? " · runs on the manager's desktop" : ""}${g.batch ? "" : " · not in batch runs"}</span>
-                         ${g.batch && !g.watched ? slotBtns(s => `<button type="button" onclick="runVmGroup('${esc(g.name)}', this${s ? `, '${s}'` : ""})" title="queue every${filtering ? " shown" : ""} cell of every test in this group${s ? ` on the ${s} build` : ""}">Run group${s ? " " + s : ""}</button>`) : ""}</div>`;
+                html += `<div class="test-plan-head"><button type="button" class="sec-toggle" data-sec-toggle="rg:${esc(g.name)}" onclick="toggleSection('rg:${esc(g.name)}')" title="show / hide this table (remembered in the container settings)">▼</button><span class="view-switch-label">${esc(g.label)}</span>
+                         <span class="test-plan-note">${esc(g.description || "")}${g.watched ? " · runs on the manager's desktop" : ""}${g.batch ? "" : " · not in batch runs"}</span></div>
+                         ${g.batch && !g.watched ? `<div class="sec-actions" data-sec="rg:${esc(g.name)}">` + slotBtns(s => `<button type="button" onclick="runVmGroup('${esc(g.name)}', this${s ? `, '${s}'` : ""})" title="queue every${filtering ? " shown" : ""} cell of every test in this group${s ? ` on the ${s} build` : ""}">Run group${s ? " " + s : ""}</button>`) + `</div>` : ""}`;
             }
             else {
-                html += `<div class="test-plan-head" style="margin-top:10px;"><button type="button" class="sec-toggle" data-sec-toggle="rg:" onclick="toggleSection('rg:')" title="show / hide this table (remembered in the container settings)">▼</button><span class="view-switch-label">Tests (vm_matrix)</span></div>`;
+                html += `<div class="test-plan-head"><button type="button" class="sec-toggle" data-sec-toggle="rg:" onclick="toggleSection('rg:')" title="show / hide this table (remembered in the container settings)">▼</button><span class="view-switch-label">Tests (vm_matrix)</span></div>`;
             }
             html += `<table class="container-table build-table" data-run-group="${esc(g.name)}" data-sec="rg:${esc(g.name)}"><thead><tr><th style="width:24%">Test (vm_matrix)</th>
                      <th>One run per VM config</th><th style="width:18%"></th></tr></thead><tbody>`;
@@ -2016,9 +2186,7 @@ applySections();
 // Saves go one at a time and each sends the state as of when it starts, so rapid clicks
 // can't reach the server out of order (or overlap a write of __testparent__.py).
 let _sectionSave = Promise.resolve();
-function toggleSection(sec) {
-    if (!COLLAPSED_SECTIONS.delete(sec)) COLLAPSED_SECTIONS.add(sec);
-    applySections();
+function saveSections() {
     _sectionSave = _sectionSave.then(async () => {
         try {
             const r = await fetch(`${BUILDS_API}/parent`, { method: "PUT", headers: { "Content-Type": "application/json" },
@@ -2026,6 +2194,18 @@ function toggleSection(sec) {
             if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error?.message || r.status);
         } catch (e) { alert(`Could not save the collapsed state: ${e.message}`); }
     });
+}
+function toggleSection(sec) {
+    if (!COLLAPSED_SECTIONS.delete(sec)) COLLAPSED_SECTIONS.add(sec);
+    applySections();
+    saveSections();
+}
+// Expand all / Collapse all: every section toggle on the page, saved once.
+function setAllSections(collapse) {
+    document.querySelectorAll("[data-sec-toggle]").forEach(b =>
+        collapse ? COLLAPSED_SECTIONS.add(b.dataset.secToggle) : COLLAPSED_SECTIONS.delete(b.dataset.secToggle));
+    applySections();
+    saveSections();
 }
 
 // One table row's "Run group": every cell (or, with a status filter, every shown cell) of every vm_matrix test in a run group.
@@ -2074,13 +2254,46 @@ async function runVmMatrix(test, btn, one, watched, slot) {
     }
 }
 
+// New VM config form: the helpers' VM_TEMPLATEs, loaded the first time the form opens.
+let VM_TEMPLATES = null;
+async function toggleVmNew() {
+    const box = document.getElementById("vm-new");
+    box.hidden = !box.hidden;
+    if (box.hidden || VM_TEMPLATES) return;
+    const sel = document.getElementById("vm-new-backend");
+    try { VM_TEMPLATES = (await apiJSON(`/api/v1/vmtemplates`, "GET")).templates; }
+    catch (e) { document.getElementById("vm-new-status").textContent = `Error: ${e.message}`; return; }
+    sel.innerHTML = VM_TEMPLATES.map(t => `<option value="${esc(t.backend)}" title="${esc(t.module)}.py">${esc(t.label)}</option>`).join("")
+        || `<option value="">no helper declares a VM_TEMPLATE</option>`;
+    renderVmNewFields();
+}
+
+async function renderVmNewFields() {
+    const t = (VM_TEMPLATES || []).find(x => x.backend === document.getElementById("vm-new-backend").value);
+    const box = document.getElementById("vm-new-fields");
+    document.getElementById("vm-new-desc").textContent = t ? `${t.module}.py · starts with ${t.start_action}` : "";
+    if (!t) { box.innerHTML = ""; return; }
+    box.innerHTML = t.fields.map(f => `<input class="vm-new-field" data-key="${esc(f.key)}" value="${esc(f.default || "")}"
+        placeholder="${esc(f.placeholder || f.label)}" title="${esc(f.label)}: CONFIG ${esc(f.key)}" size="18">`).join(" ")
+        + (t.import ? ` <select id="vm-new-from" title="copy ${esc(t.import.marker)} and its seed from a VM dir"><option value="">no import</option></select>` : "");
+    if (t.import) {
+        try {
+            const d = await apiJSON(`${BUILDS_API}/vmdirs?backend=${encodeURIComponent(t.backend)}`, "GET");
+            const sel = document.getElementById("vm-new-from");
+            if (sel) sel.innerHTML += d.dirs.map(x => `<option value="${esc(x)}">import ${esc(t.import.marker)} from ${esc(x)}</option>`).join("");
+        } catch (e) {}
+    }
+}
+
 async function createVmConfig() {
     const st = document.getElementById("vm-new-status");
-    const payload = { vm_id: document.getElementById("vm-new-id").value.trim() };
+    const payload = { backend: document.getElementById("vm-new-backend").value,
+                      vm_id: document.getElementById("vm-new-id").value.trim(), values: {} };
     const fn = document.getElementById("vm-new-fn").value.trim();
-    const from = document.getElementById("vm-new-from").value.trim();
+    const from = (document.getElementById("vm-new-from") || {}).value;
     if (fn) payload.function = fn;
     if (from) payload.from_vm_dir = from;
+    document.querySelectorAll("#vm-new-fields .vm-new-field").forEach(i => { payload.values[i.dataset.key] = i.value.trim(); });
     st.textContent = "creating…";
     try {
         const d = await apiJSON(`${BUILDS_API}/vmconfigs`, "POST", payload);
@@ -2092,16 +2305,7 @@ async function createVmConfig() {
     }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-    loadVmRegistry();
-    const dl = document.getElementById("vm-new-dirs");
-    if (dl) {
-        fetch(`${BUILDS_API}/vmdirs`)
-            .then(r => r.ok ? r.json() : null)
-            .then(j => { if (j) dl.innerHTML = j.data.dirs.map(x => `<option value="${esc(x)}">`).join(""); })
-            .catch(() => {});
-    }
-});
+document.addEventListener("DOMContentLoaded", () => { loadVmRegistry(); });
 
 
 // ── Group tests ────────────────────────────────────────────────────────────
@@ -2109,18 +2313,29 @@ const GROUP_ACTIVE = new Set(["queued", "setup", "go"]);
 let GROUP_DATA = null;
 const _groupTimers = {};
 
+async function openGroupReport(ev, gid) {
+    ev.preventDefault();
+    const w = window.open("about:blank", "_blank");
+    try {
+        const r = await apiJSON(`/api/v1/groups/${gid}/results`, "GET");
+        const res = (r && r.results) || [];
+        const pick = res.find(x => x.status !== "pass" && x.report) || res.find(x => x.report);
+        if (!pick) throw new Error("no report yet");
+        w.location = pick.report;
+    } catch (e) { if (w) w.close(); alert("No report available: " + e.message); }
+    return false;
+}
+
 function groupCell(g) {
     if (!g) return `<span class="vm-cell unrun">never run</span>`;
     const cls = g.outcome === "pass" ? "green" : (g.outcome === "fail" ? "red" : "");
-    const mem = Object.entries(g.members || {}).map(([m, v]) => `${esc(m)}@${esc(v.host)}: ${esc(v.status || v.state)}`).join(" · ");
-    const abort = g.abort ? `<div class="test-plan-note" style="color:#b00">${esc(g.abort)}</div>` : "";
-    return `<a class="vm-cell ${cls}" href="/api/v1/groups/${encodeURIComponent(g.id)}/results" target="_blank" title="${esc(g.id)}">${esc(g.phase)}${g.outcome ? " " + esc(g.outcome) : ""}</a>
-        <span class="test-plan-note">${mem}</span>${abort}`;
+    // status pill only; per-member results and abort reasons are in the group's results link / reports
+    return `<a class="vm-cell ${cls}" href="#" onclick="return openGroupReport(event, '${encodeURIComponent(g.id)}')" title="open latest report">${esc(g.phase)}${g.outcome ? " " + esc(g.outcome) : ""}</a>`;
 }
 
 function groupHostsFor(t) {
-    const flag = (t.host_flag || "").toUpperCase();
-    return (GROUP_DATA.hosts || []).filter(h => !flag || (h.flags || []).map(f => f.toUpperCase()).includes(flag));
+    // every live host is offered: ticking hosts overrides host_flag (it only steers "none ticked = automatic")
+    return (GROUP_DATA.hosts || []);
 }
 
 function renderGroupTests(d) {
@@ -2129,7 +2344,7 @@ function renderGroupTests(d) {
     GROUP_DATA = d;
     if (!d.group_tests.length) { box.style.display = "none"; return; }
     box.style.display = "";
-    let html = `<table class="container-table build-table" data-sec="group-tests"><thead><tr><th>Test</th><th>Members</th><th>Hosts (none ticked = automatic)</th><th>Latest group</th><th style="width:12%"></th></tr></thead><tbody>`;
+    let html = `<table class="container-table build-table" data-sec="group-tests"><thead><tr><th>Test</th><th>Test Desc</th><th>Hosts (none ticked = automatic)</th><th>Latest group</th><th style="width:12%"></th></tr></thead><tbody>`;
     for (const t of d.group_tests) {
         if (t.error) { html += `<tr><td>${esc(t.test)}</td><td colspan="4" class="test-plan-note">${esc(t.error)}</td></tr>`; continue; }
         const hs = groupHostsFor(t);
@@ -2138,11 +2353,12 @@ function renderGroupTests(d) {
         const need = t.members.length;
         const extra = [t.mode ? `mode ${esc(t.mode)}` : "", t.session_s ? `${esc(t.session_s)} s session` : ""].filter(Boolean).join(", ");
         html += `<tr data-grp-test="${esc(t.test)}">
-            <td><b>${esc(t.function || t.test)}</b><div class="test-plan-note">${esc(t.test)}${extra ? " · " + extra : ""}</div><div class="test-plan-note">${esc(t.description || "")}</div></td>
-            <td>${t.members.map(esc).join(", ")}<div class="test-plan-note">${need} distinct ${esc(t.host_flag || "")} hosts (${hs.length} live)</div></td>
+            <td title="${esc([t.function, extra, t.description].filter(Boolean).join("\n\n"))}"><b>${esc(t.function || t.test)}</b></td>
+            <td>${esc(t.description || "")}</td>
             <td>${picks}</td>
             <td class="grp-latest">${groupCell(t.latest)}</td>
-            <td style="white-space:nowrap;"><button type="button" class="grp-start" onclick="startGroup(this)" ${hs.length < need ? "disabled title='not enough live hosts'" : ""}>Start group</button>
+            <td style="white-space:nowrap;">${((t.slots || []).length ? t.slots : [""]).map(s =>
+                `<button type="button" class="grp-start" data-slot="${esc(s)}" onclick="startGroup(this)" ${hs.length < need ? "disabled title='not enough live hosts'" : (s ? `title="every member runs on build ${esc(s)}"` : "")}>${s ? "Start " + esc(s) : "Start group"}</button>`).join(" ")}
                 <button type="button" class="grp-cancel" onclick="cancelGroup(this)" style="display:none">Cancel</button></td></tr>`;
     }
     body.innerHTML = html + "</tbody></table>";
@@ -2165,7 +2381,7 @@ function watchGroup(test, gid) {
     if (!row) return;
     row.dataset.gid = gid;
     row.querySelector(".grp-cancel").style.display = "";
-    row.querySelector(".grp-start").disabled = true;
+    row.querySelectorAll(".grp-start").forEach(b => { b.disabled = true; });
     clearTimeout(_groupTimers[test]);
     const tick = async () => {
         try {
@@ -2175,7 +2391,7 @@ function watchGroup(test, gid) {
             row.querySelector(".grp-latest").innerHTML = groupCell(brief);
             if (GROUP_ACTIVE.has(g.phase)) { _groupTimers[test] = setTimeout(tick, 3000); return; }
             row.querySelector(".grp-cancel").style.display = "none";
-            row.querySelector(".grp-start").disabled = false;
+            row.querySelectorAll(".grp-start").forEach(b => { b.disabled = false; });
         } catch (e) { _groupTimers[test] = setTimeout(tick, 6000); }
     };
     tick();
@@ -2184,10 +2400,11 @@ function watchGroup(test, gid) {
 async function startGroup(btn) {
     const row = btn.closest("tr"), test = row.dataset.grpTest;
     const hosts = [...row.querySelectorAll(".grp-host:checked")].map(c => c.value);
+    const slot = btn.dataset.slot || "";
     btn.disabled = true;
     try {
-        const d = await apiJSON(`/api/v1/groups`, "POST", { test, ...(hosts.length ? { hosts } : {}) });
-        row.querySelector(".grp-latest").innerHTML = `<span class="test-plan-note">queued on ${esc(Object.entries(d.planned_hosts).map(([m, h]) => m + "=" + h).join(", "))}</span>`;
+        const d = await apiJSON(`/api/v1/groups`, "POST", { test, ...(hosts.length ? { hosts } : {}), ...(slot ? { build: slot } : {}) });
+        row.querySelector(".grp-latest").innerHTML = `<span class="test-plan-note">${slot ? "build " + esc(slot) + " " : ""}queued on ${esc(Object.entries(d.planned_hosts).map(([m, h]) => m + "=" + h).join(", "))}</span>`;
         watchGroup(test, d.group_id);
     } catch (e) { alert(`Could not start ${test}: ${e.message}`); btn.disabled = false; }
 }
@@ -2204,10 +2421,10 @@ document.addEventListener("DOMContentLoaded", loadGroupTests);
 async function saveToolLabel(id, input) {
     try {
         await apiJSON(`${BUILDS_API}/tools/${id}`, "PATCH", { label: input.value });
-        input.style.borderColor = "#4caf50";
+        input.style.borderColor = "var(--success, #4caf50)";
         setTimeout(() => { input.style.borderColor = ""; }, 800);
     } catch (e) {
-        input.style.borderColor = "#b00";
+        input.style.borderColor = "var(--danger, #b00)";
         input.title = e.message;
     }
 }
@@ -2564,10 +2781,6 @@ function initBuildTracker() {
             f.style.display = f.style.display === "none" ? "flex" : "none";
         });
     });
-    const order = document.getElementById("ab-order");
-    if (order) {
-        try { const o = localStorage.getItem("aborder:" + CONTAINER_ID); if (o) order.value = o; } catch (e) {}
-    }
     refreshSlotButtons();
     const gb = document.getElementById("groupby-select");
     const pt = document.getElementById("pairs-toggle");
@@ -2620,9 +2833,8 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 </script>
 <script>
-// Size each table's Action column to its widest set of buttons (Run A/B/C.., Edit), so a
-// container with more slots gets a wider column and one with fewer doesn't waste space.
-// The <colgroup> widths are percentages under table-layout:fixed, which can't follow content.
+// Size each table's Action column to its widest row of buttons: slot letters A/B/C.. plus Edit
+// in one compact .act-row, so the column follows the slot count without crushing Variant.
 function fitActionColumns() {
     document.querySelectorAll("table.container-table").forEach(tbl => {
         const cells = [...tbl.querySelectorAll("td.cell-actions")].filter(td => td.offsetParent);
@@ -2630,8 +2842,8 @@ function fitActionColumns() {
         if (!cells.length || !col) return;
         let need = 0;
         cells.forEach(td => {
-            const btns = [...td.children].filter(c => c.offsetParent);
-            const w = btns.reduce((n, b) => n + b.offsetWidth, 0) + 4 * Math.max(0, btns.length - 1);
+            const btns = [...td.querySelectorAll("button")].filter(b => b.offsetParent);
+            const w = btns.reduce((n, b) => n + b.offsetWidth, 0) + 3 * Math.max(0, btns.length - 1);
             need = Math.max(need, w);
         });
         const cs = getComputedStyle(cells[0]);

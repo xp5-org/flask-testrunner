@@ -5,9 +5,12 @@
 <!-- Compose a container from parts of another: pick items, see the dependency flowchart, preview what's
      copied / borrowed / kept, then create. API: /api/v1/containers/<c>/composition, /api/v1/compose[/preview]. -->
 <div class="cmp" id="cmp">
+  <div class="cmp-result bad" style="margin-top:10px">This page is archived. Start new work on
+    <a href="{{ url_for('newproj') }}">New project</a>, which picks its starting testlists from the known patterns
+    and uses the same copy and borrow rules.</div>
   <div class="cmp-bar">
     <div class="cmp-title">
-      <h1>Compose container</h1>
+      <h1>Compose container, archived</h1>
       <small>Copy part of an existing container into a new one. Emulator builds and tool outputs are borrowed, never copied.
         <a href="{{ url_for('cloneproj_legacy') }}">Old single-test clone</a></small>
     </div>

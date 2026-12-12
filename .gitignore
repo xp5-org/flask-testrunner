@@ -4,3 +4,4 @@ report.sqlite
 .coverage
 /pycache
 apptestlog.txt
+/helpers/__pycache__

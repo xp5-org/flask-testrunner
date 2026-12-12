@@ -2,35 +2,35 @@
 
 {% block content %}
 <style>
-  #ic-wrap { font-family: sans-serif; padding: 16px; color:#222; }
+  #ic-wrap { font-family: sans-serif; padding: 16px; color:var(--text, #222); }
   #ic-wrap h2 { font-size:1.1rem; margin-bottom:4px; }
-  #ic-wrap .sub { color:#777; font-size:0.85rem; margin-bottom:14px; }
+  #ic-wrap .sub { color:var(--muted, #777); font-size:0.85rem; margin-bottom:14px; }
   #ic-cols { display:flex; gap:18px; align-items:flex-start; }
-  #ic-cols > section { border:1px solid #d8d8d8; border-radius:6px; padding:12px; min-width:0; }
+  #ic-cols > section { border:1px solid var(--border, #d8d8d8); border-radius:6px; padding:12px; min-width:0; }
   #ic-left  { flex:0 0 300px; }
   #ic-right { flex:1; }
-  #ic-cols h3 { font-size:0.95rem; margin-bottom:10px; border-bottom:1px solid #eee; padding-bottom:6px; }
-  .inst { border:1px solid #e2e2e2; border-radius:5px; padding:9px; margin-bottom:7px;
-    background:#fafafa; cursor:pointer; }
-  .inst:hover { border-color:#1a5fd4; }
-  .inst.sel { border-color:#1a5fd4; background:#eef4ff; }
+  #ic-cols h3 { font-size:0.95rem; margin-bottom:10px; border-bottom:1px solid var(--border-soft, #eee); padding-bottom:6px; }
+  .inst { border:1px solid var(--border, #e2e2e2); border-radius:5px; padding:9px; margin-bottom:7px;
+    background:var(--surface, #fafafa); cursor:pointer; }
+  .inst:hover { border-color:var(--info, #1a5fd4); }
+  .inst.sel { border-color:var(--info, #1a5fd4); background:var(--info-bg, #eef4ff); }
   .inst .name { font-weight:600; font-size:0.9rem; }
-  .inst .meta { color:#777; font-size:0.75rem; margin-top:3px; font-family:monospace; }
-  .kindpill { font-size:0.68rem; background:#eef; color:#1a5fd4; border-radius:10px;
+  .inst .meta { color:var(--muted, #777); font-size:0.75rem; margin-top:3px; font-family:monospace; }
+  .kindpill { font-size:0.68rem; background:var(--info-bg, #eef); color:var(--info, #1a5fd4); border-radius:10px;
     padding:1px 7px; margin-right:5px; text-transform:uppercase; }
-  .sourcepill { font-size:0.68rem; background:#f0f0f0; color:#888; border-radius:10px; padding:1px 7px; }
-  .cappill { display:inline-block; font-size:0.7rem; background:#f4f4f4; color:#555;
+  .sourcepill { font-size:0.68rem; background:var(--surface2, #f0f0f0); color:var(--muted, #888); border-radius:10px; padding:1px 7px; }
+  .cappill { display:inline-block; font-size:0.7rem; background:var(--surface2, #f4f4f4); color:var(--text, #555);
     border-radius:10px; padding:2px 8px; margin:2px 4px 0 0; }
-  .slot { border:1px solid #e2e2e2; border-radius:5px; padding:10px; margin-bottom:8px; background:#fafafa; }
+  .slot { border:1px solid var(--border, #e2e2e2); border-radius:5px; padding:10px; margin-bottom:8px; background:var(--surface, #fafafa); }
   .slot .row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .slot .dev { font-weight:600; font-family:monospace; }
-  .slot .cur { font-size:0.8rem; color:#555; margin-top:4px; font-family:monospace; word-break:break-all; }
-  .slot .cur.empty { color:#aa8; font-style:italic; font-family:sans-serif; }
-  .slot.fixed { background:#f4f4f4; }
-  .pill { font-size:0.72rem; background:#eef; color:#1a5fd4; border-radius:10px; padding:1px 8px; }
-  .pill.ro   { background:#f3edff; color:#6b3fd4; }
-  .pill.fix  { background:#f0f0f0; color:#888; }
-  button.db { border:none; border-radius:4px; padding:5px 10px; cursor:pointer; color:#fff; font-size:0.82rem; }
+  .slot .cur { font-size:0.8rem; color:var(--text, #555); margin-top:4px; font-family:monospace; word-break:break-all; }
+  .slot .cur.empty { color:var(--muted, #aa8); font-style:italic; font-family:sans-serif; }
+  .slot.fixed { background:var(--surface2, #f4f4f4); }
+  .pill { font-size:0.72rem; background:var(--info-bg, #eef); color:var(--info, #1a5fd4); border-radius:10px; padding:1px 8px; }
+  .pill.ro   { background:var(--accent-bg, #f3edff); color:var(--accent, #6b3fd4); }
+  .pill.fix  { background:var(--surface2, #f0f0f0); color:var(--muted, #888); }
+  button.db { border:none; border-radius:4px; padding:5px 10px; cursor:pointer; color:var(--button-text, #fff); font-size:0.82rem; }
   button.db.attach { background:#1a8a50; }
   button.db.detach { background:#b02a1a; }
   button.db.refresh { background:#666; }
@@ -38,84 +38,108 @@
   button.db:disabled { background:#bbb; cursor:not-allowed; }
   #ic-wrap label { font-size:0.82rem; display:block; margin-top:6px; }
   #ic-wrap select, #ic-wrap input, #ic-wrap textarea {
-    width:100%; padding:5px; border:1px solid #ccc; border-radius:4px; box-sizing:border-box; font-size:0.85rem; }
+    width:100%; padding:5px; border:1px solid var(--border, #ccc); border-radius:4px; box-sizing:border-box; font-size:0.85rem; }
   #ic-status { margin-top:12px; padding:8px 10px; border-radius:4px; font-size:0.85rem;
     white-space:pre-wrap; display:none; }
-  #ic-status.ok  { background:#eaf7ef; color:#1a8a50; display:block; }
-  #ic-status.err { background:#fdecea; color:#b02a1a; display:block; }
+  #ic-status.ok  { background:var(--ok-bg, #eaf7ef); color:var(--success, #1a8a50); display:block; }
+  #ic-status.err { background:var(--bad-bg, #fdecea); color:var(--danger, #b02a1a); display:block; }
   .cap-section { margin-bottom:18px; }
-  .cap-section h4 { font-size:0.85rem; margin-bottom:8px; color:#444; }
-  .cap-section img { max-width:100%; border:1px solid #ddd; border-radius:4px; }
-  .cap-section pre { background:#fafafa; border:1px solid #e2e2e2; border-radius:4px;
+  .cap-section h4 { font-size:0.85rem; margin-bottom:8px; color:var(--text, #444); }
+  .cap-section img { max-width:100%; border:1px solid var(--border, #ddd); border-radius:4px; }
+  .cap-section pre { background:var(--surface, #fafafa); border:1px solid var(--border, #e2e2e2); border-radius:4px;
     padding:8px; max-height:280px; overflow:auto; font-size:0.8rem; white-space:pre-wrap; }
-  #hosts-section { border:1px solid #d8d8d8; border-radius:6px; padding:8px 10px; margin-bottom:18px;
+  #hosts-section { border:1px solid var(--border, #d8d8d8); border-radius:6px; padding:8px 10px; margin-bottom:18px;
     display:inline-block; }
-  #hosts-section h3 { font-size:0.85rem; margin:0 0 5px; border-bottom:1px solid #eee; padding-bottom:4px; }
+  #hosts-section h3 { font-size:0.85rem; margin:0 0 5px; border-bottom:1px solid var(--border-soft, #eee); padding-bottom:4px; }
   #hosts-section .sub { font-size:0.72rem; margin-bottom:6px; }
   #hosts-table { border-collapse:collapse; font-size:0.75rem; }
-  #hosts-table th { text-align:left; color:#999; font-weight:600; font-size:0.68rem;
-    text-transform:uppercase; padding:2px 10px 3px 0; border-bottom:1px solid #eee; white-space:nowrap; }
+  #hosts-table th { text-align:left; color:var(--muted, #999); font-weight:600; font-size:0.68rem;
+    text-transform:uppercase; padding:2px 10px 3px 0; border-bottom:1px solid var(--border-soft, #eee); white-space:nowrap; }
   #hosts-table td { padding:2px 10px 2px 0; font-family:monospace; white-space:nowrap; line-height:1.6; }
   #hosts-table td.host { font-family:sans-serif; font-weight:600; }
   #hosts-table select.arch { font-size:0.72rem; font-family:monospace; padding:0 2px; }
-  #hosts-table select.arch.unset { border:1px solid #c77700; background:#fff6e5; }
-  #hosts-table .arch-src { color:#999; font-size:0.66rem; margin-left:4px; }
+  #hosts-table select.arch.unset { border:1px solid var(--warning, #c77700); background:var(--warn-bg, #fff6e5); }
+  #hosts-table .arch-src { color:var(--muted, #999); font-size:0.66rem; margin-left:4px; }
   #hosts-table .url-edit { font-size:0.7rem; padding:0 4px; margin-left:4px; cursor:pointer; }
   #hosts-table .url-cands { margin-top:2px; }
   #hosts-table .url-chip { display:inline-block; font-size:0.66rem; padding:0 4px; margin:1px 2px 0 0;
-                           border-radius:3px; border:1px solid #ccc; color:#777; }
+                           border-radius:3px; border:1px solid var(--border, #ccc); color:var(--muted, #777); }
   #hosts-table .url-chip.cur { border:none; padding:0; margin:0; font-size:0.8rem; }
-  #hosts-table .url-chip.ok { border-color:#2e7d46; color:#2e7d46; }
+  #hosts-table .url-chip.ok { border-color:var(--success, #2e7d46); color:var(--success, #2e7d46); }
   #hosts-table .url-chip.ok:not(.cur) { cursor:pointer; }
-  #hosts-table .url-chip.other { border-color:#c77e1d; color:#c77e1d; }
-  #hosts-table .url-chip.fail { border-color:#e0b0a8; color:#b02a1a; text-decoration:line-through; }
-  #hosts-table .url-chip.wait { color:#bbb; }
-  #hosts-table tr.pri td.host::after { content:" ★"; color:#c77700; }
-  #hosts-table .pending { color:#c77700; font-size:0.66rem; margin-left:4px; font-style:italic; }
-  #hosts-table .mgr-now { color:#fff; background:#2a6db0; border-radius:3px; padding:0 3px; font-size:0.66rem; margin-left:4px; }
-  #cluster-settings { font-size:0.72rem; margin-top:5px; color:#666; }
-  #cluster-settings .wait { color:#c77700; }
-  #pri-group { font-size:0.72rem; margin-top:5px; color:#666; }
-  #pri-group .pri-chip { display:inline-block; font-family:monospace; background:#fff6e5; border:1px solid #e6c48a;
+  #hosts-table .url-chip.other { border-color:var(--warning, #c77e1d); color:var(--warning, #c77e1d); }
+  #hosts-table .url-chip.fail { border-color:var(--border, #e0b0a8); color:var(--danger, #b02a1a); text-decoration:line-through; }
+  #hosts-table .url-chip.wait { color:var(--muted, #bbb); }
+  #hosts-table tr.pri td.host::after { content:" ★"; color:var(--warning, #c77700); }
+  #hosts-table .pending { color:var(--warning, #c77700); font-size:0.66rem; margin-left:4px; font-style:italic; }
+  #hosts-table .mgr-now { color:var(--button-text, #fff); background:#2a6db0; border-radius:3px; padding:0 3px; font-size:0.66rem; margin-left:4px; }
+  #cluster-settings { font-size:0.72rem; margin-top:5px; color:var(--th-text, #666); }
+  #cluster-settings .wait { color:var(--warning, #c77700); }
+  .push { display:inline-block; margin-left:4px; padding:0 4px; border-radius:3px; font-size:0.72em; font-weight:bold; white-space:nowrap; }
+  .push-applied { color:var(--success, #1a7f37); font-weight:normal; }
+  .push-pending { color:var(--button-text, #fff); background:var(--warning, #c77700); }
+  .push-cancelled { color:var(--muted, #888); border:1px solid var(--border-soft, #ccc); font-weight:normal; }
+  .push-error { color:var(--button-text, #fff); background:var(--danger, #b02a1a); }
+  #pri-group { font-size:0.72rem; margin-top:5px; color:var(--th-text, #666); }
+  #pri-group .pri-chip { display:inline-block; font-family:monospace; background:var(--warn-bg, #fff6e5); border:1px solid var(--warning, #e6c48a);
     border-radius:3px; padding:0 4px; margin:0 4px 2px 0; }
   #pri-group .pri-chip.off { opacity:.55; }
-  #pri-group .pri-chip button { border:none; background:none; cursor:pointer; color:#b02a1a; padding:0 0 0 3px; }
+  #pri-group .pri-chip button { border:none; background:none; cursor:pointer; color:var(--danger, #b02a1a); padding:0 0 0 3px; }
   #pri-group input { font-size:0.72rem; font-family:monospace; width:14em; }
+  #switchover { font-size:0.75rem; margin-top:6px; border-top:1px solid var(--border-soft, #eee); padding-top:5px; }
+  #switchover table { width:auto; border:none; background:none; margin:4px 0 6px; font-size:0.75rem; }
+  #switchover th { background:none; border:none; border-bottom:1px solid var(--border-soft, #eee); text-align:left;
+    color:var(--muted, #999); font-weight:600; font-size:0.68rem; letter-spacing:normal; text-transform:uppercase;
+    padding:2px 10px 3px 0; white-space:nowrap; width:auto; }
+  #switchover td { border:none; border-bottom:1px solid var(--border-soft, #f3f3f3); padding:3px 10px 3px 0;
+    vertical-align:top; width:auto; line-height:1.5; overflow:visible; }
+  #switchover td.host { font-weight:600; white-space:nowrap; }
+  #switchover td.check { white-space:nowrap; color:var(--th-text, #666); }
+  #switchover td.lv { padding:1px 6px; font-size:0.68rem; white-space:nowrap; }
+  #switchover td.detail { max-width:56em; }
+  #switchover td.path { font-family:monospace; font-size:0.68rem; color:var(--muted, #999); white-space:nowrap; }
+  #switchover tr.group td { border-bottom:1px solid var(--border, #ddd); padding-top:6px; color:var(--muted, #999);
+    font-size:0.66rem; text-transform:uppercase; font-weight:600; }
+  #switchover .lv-fail { color:var(--danger, #b02a1a); font-weight:bold; }
+  #switchover .so-state { font-weight:bold; }
 </style>
 
 <div id="ic-wrap">
   <div id="hosts-section">
     <div style="display:flex; justify-content:space-between; align-items:center;
-                border-bottom:1px solid #eee; padding-bottom:4px; margin-bottom:5px;">
+                border-bottom:1px solid var(--border-soft, #eee); padding-bottom:4px; margin-bottom:5px;">
       <h3 style="margin:0; border:none; padding:0;">Self &amp; Friends</h3>
       <button class="db refresh" style="padding:2px 7px; font-size:0.7rem;" onclick="loadNodes()">↻</button>
     </div>
     <div class="sub">Hosts sharing these NFS mounts, checked in within 30s.
       <a href="/cluster/errors" target="_blank" title="dispatch / queue errors from every host, and workers running stale app code">cluster errors ⤢</a></div>
-    <div id="hosts-body"><em style="color:#999;">loading…</em></div>
+    <div id="hosts-body"><em style="color:var(--muted, #999);">loading…</em></div>
     <div id="pri-group"></div>
+    <div id="mgr-policy"></div>
     <div id="cluster-settings"></div>
+    <div id="switchover"></div>
   </div>
 
   <h2>Live Instances</h2>
   <div class="sub">Every process the project's testrunner can currently see — VICE, QEMU, Basilisk,
     a relay server, whatever is registered — started by a test or launched by hand. Capabilities
     (screenshot / ocr / tty / media / keys) vary by instance and are read from
-    <code>/api/v1/instances</code>.</div>
+    <code>/api/v1/instances</code>. Release nodes are listed here too; open one to deploy, launch,
+    stop or remove its release bundles.</div>
 
   <div id="ic-cols">
     <section id="ic-left">
       <div style="display:flex; justify-content:space-between; align-items:center;
-                  border-bottom:1px solid #eee; padding-bottom:6px; margin-bottom:10px;">
+                  border-bottom:1px solid var(--border-soft, #eee); padding-bottom:6px; margin-bottom:10px;">
         <h3 style="margin:0; border:none; padding:0;">Running</h3>
         <button class="db refresh" onclick="loadInstances()">↻</button>
       </div>
-      <div id="inst-list"><em style="color:#999;">loading…</em></div>
+      <div id="inst-list"><em style="color:var(--muted, #999);">loading…</em></div>
     </section>
 
     <section id="ic-right">
       <h3>Instance</h3>
-      <div id="panel"><em style="color:#999;">select an instance</em></div>
+      <div id="panel"><em style="color:var(--muted, #999);">select an instance</em></div>
     </section>
   </div>
 
@@ -148,23 +172,23 @@ async function postJSON(url, body) {
 }
 
 async function loadInstances({background = false} = {}) {
-  const j = await getJSON("/api/v1/instances");
+  const [j, rj] = await Promise.all([getJSON("/api/v1/instances"), getJSON("/api/v1/release-nodes").catch(() => ({}))]);
   const el = document.getElementById("inst-list");
   if (j.error) {
-    el.innerHTML = `<span style="color:#b02a1a;">${esc(j.error.message)}</span>`;
+    el.innerHTML = `<span style="color:var(--danger, #b02a1a);">${esc(j.error.message)}</span>`;
     INST_SIG = null;
     return;
   }
-  INSTANCES = j.data.instances || [];
+  INSTANCES = (j.data.instances || []).concat(((rj.data || {}).nodes || []).map(rnInstance));
   if (!INSTANCES.length) {
-    el.innerHTML = '<em style="color:#999;">nothing running — start a test or launch one by hand</em>';
-    document.getElementById("panel").innerHTML = '<em style="color:#999;">select an instance</em>';
+    el.innerHTML = '<em style="color:var(--muted, #999);">nothing running — start a test or launch one by hand</em>';
+    document.getElementById("panel").innerHTML = '<em style="color:var(--muted, #999);">select an instance</em>';
     SEL = null;
     INST_SIG = null;
     return;
   }
   const isig = JSON.stringify(INSTANCES.map(i =>
-    [i.id, i.label, i.kind, i.source, (i.capabilities || []).join(","), SEL && SEL.id === i.id]));
+    [i.id, i.label, i.kind, i.pid, i.source, (i.capabilities || []).join(","), SEL && SEL.id === i.id]));
   if (!(background && isig === INST_SIG)) {
     el.innerHTML = INSTANCES.map(i => `
       <div class="inst ${SEL && SEL.id === i.id ? 'sel' : ''}"
@@ -185,9 +209,93 @@ async function loadInstances({background = false} = {}) {
     else {
       SEL = null;
       document.getElementById("panel").innerHTML =
-        '<em style="color:#b02a1a;">that instance exited</em>';
+        '<em style="color:var(--danger, #b02a1a);">that instance exited</em>';
     }
   }
+}
+
+// A release node is listed as one instance; its panel deploys, launches, stops and removes release bundles.
+function rnInstance(n) {
+  const running = (n.instances || []).filter(i => i.state === "running").length;
+  return {id: "rn:" + n.host, label: n.host, kind: "release node", pid: running + " running",
+          source: n.live ? "online" : "OFFLINE", capabilities: ["release"], rn: n,
+          detail: {cmdline: n.banner || ""}};
+}
+
+// Who started a release-node instance, with which token, and the testlist run it came from.
+function rnOrigin(o) {
+  if (!o) return '<td><em style="color:var(--muted, #999);">unknown</em></td><td></td>';
+  const tok = o.token_id ? ` · token ${esc(o.token_id)}` : (o.kind ? ` · ${esc(o.kind)}` : "");
+  const from = o.test_id ? `${esc(o.test_id)}${o.run_id ? `<div style="color:var(--muted, #888); font-size:0.75rem;">run ${esc(o.run_id)}</div>` : ""}`
+                         : esc(o.via || "");
+  return `<td>${esc(o.who || o.user || o.ip || "?")}${tok}</td><td>${from}</td>`;
+}
+
+// Elapsed time since an epoch start, plus the local start time.
+function rnSince(t) {
+  if (!t) return "";
+  let s = Math.max(0, Math.floor(Date.now() / 1000 - t));
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  const span = d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+  const at = new Date(t * 1000);
+  const when = at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString() : at.toLocaleString();
+  return `${span}<div style="color:var(--muted, #888); font-size:0.75rem;">since ${esc(when)}</div>`;
+}
+
+function rnSection() {
+  const n = SEL.rn, off = n.live ? "" : "disabled";
+  const keep = id => (document.getElementById(id) || {}).value;
+  const build = keep("rn-build") || "A", args = keep("rn-args") ?? "gui", count = keep("rn-count") || "1";
+  const live = (n.instances || []).filter(i => i.state === "running");
+  const bundles = (n.bundles || []).slice().sort((a, b) => (b.deployed || 0) - (a.deployed || 0));
+  return `<div class="cap-section" id="sec-release">
+    <div style="background:var(--warn-bg, #fff6e5); border:1px solid var(--warning, #e6a23c); color:var(--warning, #7a4a00); border-radius:4px; padding:6px 8px; margin-bottom:10px; font-size:0.85rem;">
+      ${esc(n.banner || "RELEASE NODE - not a full node")}</div>
+    <div class="meta" style="margin-bottom:8px;">${esc(n.platform)} · ${n.live ? "online" : "OFFLINE " + Math.round(n.age) + "s"} · ${esc(n.url)}</div>
+    <h4>Deploy</h4>
+    <div>Bundle <select id="rn-build">${["A", "B", "latest"].map(b => `<option${b === build ? " selected" : ""}>${b}</option>`).join("")}</select>
+      <button class="db" onclick="rnAct('deploy')" ${off}>Deploy</button></div>
+    <h4 style="margin-top:12px;">Launch</h4>
+    <div>args <input id="rn-args" value="${esc(args)}" size="14"> x <input id="rn-count" value="${esc(count)}" size="2">
+      <button class="db" onclick="rnAct('launch')" ${n.live && bundles.length ? "" : "disabled"}>Launch</button></div>
+    <h4 style="margin-top:12px;">Instances</h4>
+    ${live.length ? `<table><tr><th>instance</th><th>args</th><th>pid</th><th>started by</th><th>from</th><th>running for</th><th></th></tr>
+      ${live.map(i => `<tr><td>${esc(i.name)}</td><td>${esc((i.args || []).join(" "))}</td><td>${esc(i.pid)}</td>
+        ${rnOrigin(i.origin)}<td>${rnSince(i.started)}</td><td>
+        <button class="db" onclick="rnAct('stop','${esc(i.id)}')">Stop</button>
+        <button class="db" onclick="rnAct('restart','${esc(i.id)}')">Restart</button>
+        <button class="db" onclick="rnAct('log','${esc(i.id)}')">Log</button>
+        <button class="db" onclick="rnAct('rm','${esc(i.id)}')">Remove</button></td></tr>`).join("")}</table>`
+      : '<em style="color:var(--muted, #999);">no running instances</em>'}
+    <pre id="rn-log" style="display:none; max-height:260px; overflow:auto; white-space:pre-wrap;"></pre>
+    <h4 style="margin-top:12px;">Deployed bundles</h4>
+    ${bundles.length ? `<table><tr><th>label</th><th>file</th><th>id</th></tr>
+      ${bundles.map(b => `<tr><td>${esc(b.label)}</td><td>${esc(b.filename)}</td><td class="meta">${esc(b.id)}</td></tr>`).join("")}</table>`
+      : '<em style="color:var(--muted, #999);">nothing deployed</em>'}
+  </div>`;
+}
+
+async function rnAct(what, iid) {
+  const base = "/api/v1/release-nodes/" + encodeURIComponent(SEL.rn.host);
+  const call = async (method, url, body) => {
+    const r = await fetch(url, {method, headers: {"Content-Type": "application/json"}, body: body ? JSON.stringify(body) : undefined});
+    const d = await r.json();
+    if (d.error) { status(d.error.message, false); throw new Error(d.error.message); }
+    return d.data;
+  };
+  if (what === "deploy") await call("POST", base + "/deploy", {build: document.getElementById("rn-build").value});
+  if (what === "launch") await call("POST", base + "/instances", {count: +document.getElementById("rn-count").value || 1,
+      args: document.getElementById("rn-args").value.trim().split(/\s+/).filter(Boolean), via: "instances page"});
+  if (what === "stop" || what === "restart") await call("POST", `${base}/instances/${encodeURIComponent(iid)}/${what}`);
+  if (what === "rm") await call("DELETE", `${base}/instances/${encodeURIComponent(iid)}`);
+  if (what === "log") {
+    const l = await call("GET", `${base}/instances/${encodeURIComponent(iid)}/log?tail=200`);
+    const p = document.getElementById("rn-log"); p.style.display = "block"; p.textContent = l.log || "empty log";
+    return;
+  }
+  status(what + " sent to " + SEL.rn.host, true);
+  await loadInstances();
+  renderPanel();
 }
 
 function selectInstance(id) {
@@ -198,19 +306,22 @@ function selectInstance(id) {
 
 function renderPanel({background = false} = {}) {
   if (!SEL) {
-    document.getElementById("panel").innerHTML = '<em style="color:#999;">select an instance</em>';
+    document.getElementById("panel").innerHTML = '<em style="color:var(--muted, #999);">select an instance</em>';
     return;
   }
-  if (background) return;   // panel content is loaded lazily per-capability below, not polled
+  const rnBusy = SEL.rn && (document.querySelector("#sec-release select:focus, #sec-release input:focus")
+                           || (document.getElementById("rn-log") || {}).style?.display === "block");
+  if (background && !(SEL.rn && !rnBusy)) return;   // panel content is loaded lazily per-capability below, not polled
   const caps = SEL.capabilities || [];
   const sections = [];
+  if (caps.includes("release")) sections.push(rnSection());
   if (caps.includes("screenshot")) sections.push(screenshotSection());
   if (caps.includes("ocr")) sections.push(ocrSection());
   if (caps.includes("tty")) sections.push(ttySection());
   if (caps.includes("media")) sections.push(mediaSection());
   if (caps.includes("keys")) sections.push(keysSection());
   document.getElementById("panel").innerHTML =
-    sections.join("") || '<em style="color:#999;">this instance offers no actions</em>';
+    sections.join("") || '<em style="color:var(--muted, #999);">this instance offers no actions</em>';
   if (caps.includes("media")) loadMedia();
 }
 
@@ -271,7 +382,7 @@ async function sendKeys() {
 function mediaSection() {
   return `<div class="cap-section" id="sec-media">
     <h4>Drives <button class="db refresh" onclick="loadMedia()">↻</button></h4>
-    <div id="slots"><em style="color:#999;">reading drives…</em></div>
+    <div id="slots"><em style="color:var(--muted, #999);">reading drives…</em></div>
   </div>`;
 }
 
@@ -280,12 +391,12 @@ async function loadMedia() {
   if (!el || !SEL) return;
   const j = await getJSON(`/api/v1/instances/${encodeURIComponent(SEL.id)}/media`);
   if (j.error) {
-    el.innerHTML = `<span style="color:#b02a1a;">${esc(j.error.message)}</span>`;
+    el.innerHTML = `<span style="color:var(--danger, #b02a1a);">${esc(j.error.message)}</span>`;
     return;
   }
   const blocks = j.data.blocks || [];
   if (!blocks.length) {
-    el.innerHTML = '<em style="color:#999;">this instance has no drives</em>';
+    el.innerHTML = '<em style="color:var(--muted, #999);">this instance has no drives</em>';
     return;
   }
   el.innerHTML = blocks.map(b => renderSlot(b)).join("");
@@ -320,7 +431,7 @@ function renderSlot(b) {
           <button class="db detach" ${b.inserted ? '' : 'disabled'}
             onclick="detach('${esc(b.device)}', false)">Eject</button>
         </div>` : `
-        <div class="note" style="font-size:0.75rem; color:#8a6d1a; background:#fdf6e3;
+        <div class="note" style="font-size:0.75rem; color:var(--warning, #8a6d1a); background:var(--warn-bg, #fdf6e3);
           border-radius:4px; padding:6px 8px; margin-top:8px;">Fixed disk — swapping it on a live
           guest would need a reboot to be seen, so it isn't offered here.</div>`}
     </div>`;
@@ -386,7 +497,7 @@ async function loadNodes() {
   const el = document.getElementById("hosts-body");
   const j = await getJSON("/api/v1/nodes");
   if (j.error) {
-    el.innerHTML = `<span style="color:#b02a1a;">${esc(j.error.message)}</span>`;
+    el.innerHTML = `<span style="color:var(--danger, #b02a1a);">${esc(j.error.message)}</span>`;
     return;
   }
   // A 5s refresh rewrites the table; don't yank a dropdown out from under
@@ -394,16 +505,20 @@ async function loadNodes() {
   if (el.contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
   const nodes = j.data.nodes || [];
   lastNodes = nodes;
+  // Release nodes (helpers/releasenode.py) are listed in the same table but are NOT full nodes: no role, priority or tests.
+  const rj = await getJSON("/api/v1/release-nodes");
+  const relNodes = (rj && rj.data && rj.data.nodes) || [];
   renderPriority(j.data.priority_hosts || [], nodes);
+  renderManagerPolicy(j.data.avoid_manager !== false);
   renderClusterSettings(j.data.cluster_settings || {});
   const roleTypes = j.data.role_types || [];
   const archTypes = j.data.arch_types || [];
-  if (!nodes.length) {
-    el.innerHTML = '<em style="color:#999;">no hosts checked in</em>';
+  if (!nodes.length && !relNodes.length) {
+    el.innerHTML = '<em style="color:var(--muted, #999);">no hosts checked in</em>';
     return;
   }
   el.innerHTML = `<table id="hosts-table"><thead><tr>
-      <th>Host</th><th title="where a browser reaches this host's pages and API -- a queued run's live view and controls are on the host it runs on. ✎ pins one (needed for docker: the container can't see its port mapping); the chips are the addresses the host reports, checked from THIS browser (green = answered as that host; click one to pin it)">UI URL</th><th title="priority group: dispatched and batch tests queue on these hosts first">Priority</th><th title="preferred queue manager: the manager lease is handed to this host whenever it's up and the cluster is idle">Pref Mgr</th><th title="WORKER takes tests, MANAGER may run the queue; applied when the cluster is idle">Role</th><th title="take part in cluster time sync from the manager; applied when the cluster is idle">NTP</th><th>OS</th><th>Flags</th><th>Mem</th><th>CPU</th><th>Local disk free</th><th>NAS free</th><th>System clock</th>
+      <th>Host</th><th title="where a browser reaches this host's pages and API -- a queued run's live view and controls are on the host it runs on. ✎ pins one (needed for docker: the container can't see its port mapping); the chips are the addresses the host reports, checked from THIS browser (green = answered as that host; click one to pin it)">UI URL</th><th title="priority group: dispatched and batch tests queue on these hosts first">Priority</th><th title="preferred queue manager: the manager lease is handed to this host whenever it's up and the cluster is idle">Pref Mgr</th><th title="WORKER takes tests, MANAGER may run the queue. A role change goes in at once unless it takes MANAGER from the manager or WORKER from a busy host; those wait for an idle cluster. The tag says whether the node has applied it">Role</th><th title="run slots: how many queued runs this host takes at once, default 1; applied on the next cluster tick. Two runs of one testlist, VM config cell or fixed port never share a host">Slots</th><th title="native builds only: the planner sends this host only runs that need what it alone gives, a testlist host_flag such as APPLE_SILICON or WIN_PHY or an A/B build for its platform, plus runs pinned to it by name">Native only</th><th title="hold: the manager hands this host no new work. Maintenance keeps it so until cleared, to power it down. Restart lets what it runs finish, then reloads testrunnerapp there and clears the hold. Queued runs that are not pinned move to other hosts; runs pinned to it wait">Hold</th><th title="take part in cluster time sync from the manager; applied when the cluster is idle">NTP</th><th>OS</th><th>Flags</th><th>Mem</th><th>CPU</th><th>Local disk free</th><th>NAS free</th><th>System clock</th>
     </tr></thead><tbody>${nodes.map(n => {
       // age_seconds is (this server's now) - (that host's reported timestamp),
       // so a big magnitude either way means a clock is off somewhere -- flag it.
@@ -413,11 +528,15 @@ async function loadNodes() {
       const skewed = timeErr || (n.age_seconds != null && Math.abs(n.age_seconds) > 10);
       return `
       <tr class="${n.priority ? "pri" : ""}">
-        <td class="host">${esc(n.hostname)}${n.is_manager ? ' <span class="mgr-now" title="holds the manager lease now">MGR</span>' : ""}${timeErr ? ' <span style="color:#b02a1a; font-weight:bold; font-size:0.8em;" title="Alive (its status file is still being rewritten) but its system clock is wrong">TIME_ERR</span>' : ""}</td>
+        <td class="host">${esc(n.hostname)}${n.is_manager ? ' <span class="mgr-now" title="holds the manager lease now">MGR</span>' : ""}${timeErr ? ' <span style="color:var(--danger, #b02a1a); font-weight:bold; font-size:0.8em;" title="Alive (its status file is still being rewritten) but its system clock is wrong">TIME_ERR</span>' : ""}</td>
         <td>${urlCell(n)}</td>
         <td>${priorityCell(n, j.data.priority_hosts || [])}</td>
         <td>${prefMgrCell(n)}</td>
         <td>${roleCell(n, roleTypes)}</td>
+        <td>${slotsCell(n)}</td>
+        <td><input type="checkbox" ${n.native_only ? "checked" : ""} data-host="${esc(n.hostname)}"
+             onchange="setClusterSetting(this, {host: this.dataset.host, native_only: this.checked})">${pushTag(n, "native_only")}</td>
+        <td>${holdCell(n)}</td>
         <td>${ntpCell(n)}</td>
         <td>${esc(n.os)}</td>
         <td>${archCell(n, archTypes)}</td>
@@ -425,9 +544,23 @@ async function loadNodes() {
         <td>${n.cpu_percent == null ? "—" : esc(n.cpu_percent) + "%"}</td>
         <td>${n.disk && n.disk.local ? esc(n.disk.local.free_gb) + "G" : "—"}</td>
         <td>${n.disk && n.disk.nas ? esc(n.disk.nas.free_gb) + "G" : "—"}</td>
-        <td${skewed ? ' style="color:#b02a1a; font-weight:bold;" title="This host\'s clock disagrees with the reporting server\'s by ' + esc(n.age_seconds) + 's"' : ""}>${n.system_clock ? esc(n.system_clock) : "—"}</td>
+        <td${skewed ? ' style="color:var(--danger, #b02a1a); font-weight:bold;" title="This host\'s clock disagrees with the reporting server\'s by ' + esc(n.age_seconds) + 's"' : ""}>${n.system_clock ? esc(n.system_clock) : "—"}</td>
       </tr>`;
-    }).join("")}</tbody></table>`;
+    }).join("")}${relNodes.map(r => `
+      <tr class="relnode"${r.live ? "" : ' style="opacity:.55;"'}>
+        <td class="host">${esc(r.host)} <span class="mgr-now" style="background:#e6a23c;" title="${esc(rj.data.banner)}">RELEASE NODE</span>${r.live ? "" : ' <span style="color:var(--danger, #b02a1a); font-weight:bold; font-size:0.8em;">OFFLINE</span>'}</td>
+        <td>${esc(r.url)}</td>
+        <td>—</td>
+        <td>—</td>
+        <td title="not a full node: it never takes tests or holds the manager lease">RELEASE</td>
+        <td>—</td>
+        <td>—</td>
+        <td>—</td>
+        <td>—</td>
+        <td>${esc(r.os)}</td>
+        <td>release bundles only (${r.bundles.length} deployed, ${r.running} running)</td>
+        <td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>
+      </tr>`).join("")}</tbody></table>`;
 }
 
 // Flags cell: a dropdown mapping the host to an arch type in the shared host
@@ -508,7 +641,7 @@ function urlCell(n) {
   urls.forEach(probeUrl);
   const cur = n.url
     ? `<a href="${esc(n.url)}" target="_blank">${esc(n.url.replace(/^https?:\/\//, ""))}</a>`
-    : '<span style="color:#b02a1a;">none</span>';
+    : '<span style="color:var(--danger, #b02a1a);">none</span>';
   const src = n.url_source && n.url_source !== "auto" ? `<span class="arch-src" title="${esc(n.url_source)}">${esc(n.url_source.split(":")[0])}</span>` : "";
   // only addresses that answered (or are still being checked): an unreachable one is noise
   const chips = (n.url_candidates || []).filter(u => u !== n.url && (urlProbe[u] || {}).state !== "fail")
@@ -568,9 +701,31 @@ function renderPriority(entries, nodes) {
     return `<span class="pri-chip${up ? "" : " off"}" title="${glob ? "pattern" : up ? "checked in" : "not checked in -- stays in the group"}">${esc(e)}<button
               onclick="setPriority(${esc(JSON.stringify(e))}, false)" title="remove from the priority group">✕</button></span>`;
   }).join("");
-  el.innerHTML = `<b>Priority group</b> ${chips || '<span style="color:#999;">none -- every eligible host is equal</span>'}
+  el.innerHTML = `<b>Priority group</b> ${chips || '<span style="color:var(--muted, #999);">none -- every eligible host is equal</span>'}
     <input id="pri-add" placeholder="hostname or glob, e.g. my86boxtest-*"
            onkeydown="if (event.key === 'Enter') setPriority(this.value, true)">`;
+}
+
+// Avoid-manager switch (cluster/manager_policy.json). On: tools and
+// avoid_manager testlists go to another host when one that can run them is
+// up, and fall back to the manager otherwise. Off: the manager is a worker
+// like any other.
+function renderManagerPolicy(on) {
+  const el = document.getElementById("mgr-policy");
+  if (el.contains(document.activeElement)) return;
+  el.innerHTML = `<label title="on: build/deploy tools and testlists with avoid_manager run on another host when one that can run them is up (the manager only as a last resort). off: the manager takes them like any worker.">
+    <input type="checkbox" ${on ? "checked" : ""} onchange="setManagerPolicy(this.checked)">
+    <b>Keep tests off the manager</b> <span style="color:var(--muted, #999);">(avoid_manager / tools)</span></label>`;
+}
+
+async function setManagerPolicy(on) {
+  const r = await fetch("/api/v1/cluster/manager-policy", {
+    method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({avoid_manager: on})});
+  const j = await r.json();
+  if (j.error) alert(j.error.message);
+  if (document.activeElement) document.activeElement.blur();
+  loadNodes();
 }
 
 async function setPriority(host, on) {
@@ -592,13 +747,24 @@ function pendingTag(now, want) {
   return now === want ? "" : `<span class="pending" title="applies when the cluster is idle">→ ${esc(want)}</span>`;
 }
 
+// One setting's push state from /api/v1/nodes pushes: Applied, Pending, Cancelled or Error; the title says why.
+const PUSH_LABEL = {applied: "✓ applied", pending: "pending", cancelled: "cancelled", error: "error"};
+function pushTag(n, field) {
+  const p = (n.pushes || {})[field];
+  if (!p || (p.state === "applied" && (!p.at || Date.now() / 1000 - p.at > 900))) return "";   // steady state: no tag
+  const fmt = v => v === "" ? "auto" : v === true ? "on" : v === false ? "off" : String(v);
+  const extra = p.state === "pending" ? ` ${fmt(p.active)} → ${fmt(p.wanted)}` : p.state === "error" && p.reported != null ? ` node: ${fmt(p.reported)}` : "";
+  const when = p.at ? ` · ${new Date(p.at * 1000).toLocaleTimeString()}` : "";
+  return `<span class="push push-${esc(p.state)}" title="${esc(p.detail || "")}${esc(when)}">${esc(PUSH_LABEL[p.state] || p.state)}${esc(extra)}</span>`;
+}
+
 function prefMgrCell(n) {
   const canManage = String(n.role || "").includes("MANAGER");
   return `<input type="radio" name="pref-mgr" ${n.preferred_manager_wanted ? "checked" : ""}
             ${canManage || n.preferred_manager_wanted ? "" : "disabled"} data-host="${esc(n.hostname)}"
             title="${canManage ? "hand the manager lease to this host whenever it's up" : "needs a MANAGER role"}"
             onclick="setClusterSetting(this, {preferred_manager: this.checked ? this.dataset.host : null})">`
-       + (n.preferred_manager_wanted ? `<button style="border:none;background:none;cursor:pointer;color:#b02a1a;padding:0 2px;"
+       + (n.preferred_manager_wanted ? `<button style="border:none;background:none;cursor:pointer;color:var(--danger, #b02a1a);padding:0 2px;"
             title="no preferred manager" onclick="setClusterSetting(this, {preferred_manager: null})">✕</button>` : "")
        + pendingTag(n.preferred_manager ? "yes" : "no", n.preferred_manager_wanted ? "yes" : "no");
 }
@@ -608,22 +774,27 @@ function roleCell(n, roleTypes) {
   const autoLabel = n.role_source === "auto" && n.role ? `auto (${n.role})` : "auto";
   const opts = [`<option value=""${manual ? "" : " selected"}>${esc(autoLabel)}</option>`]
     .concat(roleTypes.map(r => `<option value="${esc(r)}"${manual === r ? " selected" : ""}>${esc(r)}</option>`));
-  const mappedNow = n.role_source === "manual" ? n.role : "";
   return `<select class="arch" data-host="${esc(n.hostname)}" onchange="setClusterSetting(this, {host: this.dataset.host, role: this.value || null})">${opts.join("")}</select>`
-       + pendingTag(mappedNow || "auto", manual || "auto");
+       + pushTag(n, "role");
+}
+
+function slotsCell(n) {
+  const used = n.slots_used == null ? "" : `<span class="arch-src" title="runs in flight now">${esc(n.slots_used)} in use</span>`;
+  return `<input type="number" min="1" max="32" value="${esc(n.slots || 1)}" style="width:3.5em" data-host="${esc(n.hostname)}"
+            onchange="setClusterSetting(this, {host: this.dataset.host, slots: parseInt(this.value, 10) || 1})">` + used + pushTag(n, "slots");
 }
 
 function ntpCell(n) {
   return `<input type="checkbox" ${n.ntp_wanted ? "checked" : ""} data-host="${esc(n.hostname)}"
             onchange="setClusterSetting(this, {host: this.dataset.host, ntp: this.checked})">`
-       + pendingTag(n.ntp ? "on" : "off", n.ntp_wanted ? "on" : "off")
+       + pushTag(n, "ntp")
        + ntpStatus(n.ntp_status);
 }
 
 // What the host's own NTP daemon says (probed every 30s, unprivileged).
 function ntpStatus(st) {
   if (!st) return "";
-  const color = st.synced === true ? "#2a7a2a" : st.synced === false ? "#b02a1a" : "#999";
+  const color = st.synced === true ? "var(--success, #2a7a2a)" : st.synced === false ? "var(--danger, #b02a1a)" : "var(--muted, #999)";
   const mark = st.synced === true ? "✓" : st.synced === false ? "✗" : "?";
   const detail = [st.daemon || "no daemon", st.source ? "← " + st.source : "",
                   st.offset_ms != null ? st.offset_ms + "ms" : "", st.stratum != null ? "st " + st.stratum : "",
@@ -650,6 +821,36 @@ async function setClusterSetting(el, change) {
   loadNodes();
 }
 
+// Hold cell (helpers/hosthold.py): maintenance, or restart once its runs finish; "reloading" while /reload is under way.
+function holdCell(n) {
+  const h = n.hold;
+  const mode = h ? h.mode : "";
+  const opts = [["", "none"], ["maintenance", "maintenance"], ["restart", "restart after current run"]];
+  const sel = `<select data-host="${esc(n.hostname)}" onchange="setHold(this)"${mode === "reloading" ? " disabled" : ""}>`
+    + opts.map(([v, t]) => `<option value="${v}"${v === mode ? " selected" : ""}>${t}</option>`).join("")
+    + (mode === "reloading" ? '<option selected>reloading…</option>' : "") + "</select>";
+  if (!h) return sel;
+  const busy = n.slots_used ? `, waiting for ${n.slots_used} run${n.slots_used > 1 ? "s" : ""}` : "";
+  const what = mode === "restart" ? `drains${busy}, then reloads${h.after ? ", back to maintenance" : ""}`
+             : mode === "reloading" ? "reload sent" : `no new work${busy}`;
+  return sel + `<div class="arch-src" title="set by ${esc(h.by || "?")}">${esc(what)}</div>`
+       + (h.error ? `<div style="color:var(--danger, #b02a1a); font-size:0.8em;">${esc(h.error)}</div>` : "");
+}
+
+async function setHold(sel) {
+  const host = sel.dataset.host, mode = sel.value || null;
+  if (mode === "restart" && !confirm(`${host} takes no new work; once its runs finish, testrunnerapp reloads there. Go on?`)) {
+    sel.blur(); return loadNodes();
+  }
+  sel.disabled = true;
+  const r = await fetch(`/api/v1/cluster/hosts/${encodeURIComponent(host)}/hold`, {
+    method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({mode})});
+  const j = await r.json();
+  sel.blur();
+  if (j.error) alert(`${host}: ${j.error.message}`);
+  loadNodes();
+}
+
 async function setArch(sel) {
   const host = sel.dataset.host;
   sel.disabled = true;
@@ -662,8 +863,69 @@ async function setArch(sel) {
   loadNodes();
 }
 
+// Manager switchover (helpers/switchover.py): check the target and every node's ack, then the user confirms; runs keep going.
+let soTimer = null;
+const SO_LIVE = ["checking", "handing"];
+async function loadSwitchover() {
+  const el = document.getElementById("switchover");
+  const j = await getJSON("/api/v1/cluster/switchover");
+  if (el.contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
+  const st = (j && j.data) || {state: "idle"};
+  const nodes = (lastNodes || []).filter(n => String(n.role || "").includes("MANAGER") && !n.is_manager);
+  const pick = `<select id="so-target">${nodes.map(n => `<option>${esc(n.hostname)}</option>`).join("")}</select>
+    <button class="db" ${nodes.length && !SO_LIVE.includes(st.state) ? "" : "disabled"} onclick="switchCheck()"
+      title="the target checks itself, then pings every node and each node calls it back; nothing changes until you confirm">Check switchover</button>`;
+  let html = `<b>Switch manager</b> to ${nodes.length ? pick : '<span style="color:var(--muted, #999);">no other MANAGER-capable host is up</span>'}`;
+  if (st.state !== "idle") {
+    const age = st.finished_at || st.checked_at || st.started_at;
+    html += `<div style="margin-top:3px;"><span class="so-state">${esc(st.state)}</span> ${esc(st.from || "")} → ${esc(st.target || "")}
+      · ${esc(st.detail || "")}${st.took_s != null ? ` · took ${st.took_s}s` : ""}${age ? ` · ${new Date(age * 1000).toLocaleTimeString()}` : ""}
+      ${st.busy && st.busy.length ? ` · <span title="tests keep running through the switch">running on ${esc(st.busy.join(", "))}</span>` : ""}
+      ${st.manager_error ? ` · <span class="lv-fail">${esc(st.manager_error)}</span>` : ""}</div>`;
+    const rep = st.report;
+    if (rep) {
+      const LV = {ok: ["green", "OK"], warn: ["warn", "WARN"], fail: ["red", "FAIL"]};
+      const lv = l => { const [c, t] = LV[l] || ["", l || ""]; return `<td class="lv ${c}">${esc(t)}</td>`; };
+      const path = n => [n.via ? `${rep.host} → ${n.via}` : "", n.back_via ? `← ${n.back_via}` : "",
+                         n.rtt_ms != null ? `${n.rtt_ms} ms` : ""].filter(Boolean).join(" · ");
+      const group = t => `<tr class="group"><td colspan="5">${esc(t)}</td></tr>`;
+      const nodes = rep.nodes || [];
+      const rows = group(`${rep.host} checks itself`)
+        + (rep.checks || []).map(c => `<tr><td class="host">${esc(rep.host)}</td><td class="check">${esc(c.name)}</td>
+            ${lv(c.level)}<td class="detail">${esc(c.detail)}</td><td class="path"></td></tr>`).join("")
+        + (nodes.length ? group(`each node acks ${rep.host}`) : "")
+        + nodes.map(n => `<tr><td class="host">${esc(n.host)}</td><td class="check">${n.kind === "release" ? "release node" : "node ack"}</td>
+            ${lv(n.level)}<td class="detail">${esc(n.detail)}</td><td class="path">${esc(path(n))}</td></tr>`).join("");
+      html += `<table><thead><tr><th>Host</th><th>Check</th><th>Result</th><th>Why</th><th>Path</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+    if (st.state === "ready")
+      html += `<button class="db" style="background:#b02a1a;color:var(--button-text, #fff);" onclick="switchConfirm('${esc(st.id)}', '${esc(st.target)}')">Confirm: make ${esc(st.target)} the manager</button> `;
+    if (["checking", "ready", "not_ready", "stale"].includes(st.state))
+      html += `<button class="db" onclick="switchCancel()">Cancel</button>`;
+  }
+  el.innerHTML = html;
+  const t = document.getElementById("so-target");
+  if (t && st.target && nodes.some(n => n.hostname === st.target)) t.value = st.target;
+  clearTimeout(soTimer);
+  if (SO_LIVE.includes(st.state)) soTimer = setTimeout(loadSwitchover, 1500);
+}
+async function switchCall(method, body) {
+  const r = await fetch("/api/v1/cluster/switchover", {method, headers: {"Content-Type": "application/json"},
+                                                        body: JSON.stringify(body)});
+  const j = await r.json();
+  if (j && j.error) alert(j.error.message);
+  loadSwitchover();
+}
+function switchCheck() { switchCall("POST", {target: document.getElementById("so-target").value}); }
+function switchConfirm(id, target) {
+  if (confirm(`Make ${target} the queue manager now? Running tests keep going; nodes rejoin ${target} within a few seconds.`))
+    switchCall("POST", {confirm: id});
+}
+function switchCancel() { switchCall("DELETE", {}); }
+
 loadChoices().then(() => loadInstances());
-loadNodes();
+loadNodes().then(loadSwitchover);
+setInterval(loadSwitchover, 5000);
 setInterval(() => loadInstances({background: true}), 5000);
 setInterval(loadNodes, 5000);
 </script>

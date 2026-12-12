@@ -1,0 +1,421 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="info-content" id="themebox" style="padding: 20px; max-width: 800px;">
+    <h2>Appearance: global theme</h2>
+    <p>Applies to every page on every host. Changes preview live; Save writes <code>cluster/ui_theme.json</code>.
+       Light mode is the original look; header colors left on default follow the mode.</p>
+    <table class="settings-form">
+        <tr><td>Mode</td><td>
+            <label><input type="radio" name="th-mode" value="light"> Light</label>
+            <label style="margin-left:12px"><input type="radio" name="th-mode" value="dark"> Dark: black background</label>
+        </td></tr>
+        <tr class="th-dark-only"><td>Text color profile</td><td>
+            <span id="th-profiles"></span>
+            <label style="margin-left:8px"><input type="radio" name="th-profile" value="custom"> Custom</label>
+            <input type="color" id="th-text-custom">
+        </td></tr>
+        <tr><td>Font</td><td>
+            <select id="th-font"></select>
+            <input id="th-font-custom" placeholder="CSS font-family, e.g. 'Fira Sans', sans-serif" style="width:260px">
+            <label style="margin-left:8px">size
+                <input id="th-font-size" type="number" min="8" max="32" placeholder="default" style="width:70px"> px</label>
+        </td></tr>
+        <tr><td>Header color</td><td>
+            <input type="color" id="th-header-bg"> <label><input type="checkbox" id="th-header-bg-def"> default</label>
+        </td></tr>
+        <tr><td>Header buttons</td><td>
+            <input type="color" id="th-nav-button-bg"> <label><input type="checkbox" id="th-nav-button-bg-def"> default</label>
+            <span style="margin-left:12px">text</span>
+            <input type="color" id="th-nav-button-text"> <label><input type="checkbox" id="th-nav-button-text-def"> default</label>
+        </td></tr>
+    </table>
+    <button id="th-save">Save</button>
+    <button id="th-revert">Revert to saved</button>
+    <button id="th-reset">Reset to light defaults</button>
+    <pre id="th-msg" style="white-space: pre-wrap;"></pre>
+</div>
+
+<div class="info-content" id="homebox" style="padding: 20px; max-width: 800px;">
+    <h2>Front page layout</h2>
+    <p>Global, every host; saved in <code>cluster/home_view.json</code>. Neither layout starts a run from the front page:
+       a button or square opens that testlist in the testbuilder, and a container's name opens its page.</p>
+    <div id="hv-modes">
+        <label><input type="radio" name="hv-mode" value="rows"> Rows: one button per testlist, for small setups</label><br>
+        <label><input type="radio" name="hv-mode" value="tiles"> Squares: one small square per testlist, colored by its latest result</label>
+    </div>
+    <button id="hv-save" style="margin-top:8px">Save</button>
+    <pre id="hv-msg" style="white-space: pre-wrap;"></pre>
+</div>
+
+<div class="info-content" id="pcbox" style="padding: 20px; max-width: 800px;">
+    <h2>Testrun process cleanup check</h2>
+    <p>Global, every host. Before and after each run the runner takes a process list (ps / Win32_Process) and
+       memory (top) snapshot; at the end of the run it stores the diff as <code>process_cleanup.json</code> in the run's report folder.
+       Processes still running that the run started are leftovers.</p>
+    <div id="pc-modes">
+        <label><input type="radio" name="pc-mode" value="off"> OFF</label><br>
+        <label><input type="radio" name="pc-mode" value="diff"> store diff only</label><br>
+        <label><input type="radio" name="pc-mode" value="warn"> store diff &amp; log test WARN</label><br>
+        <label><input type="radio" name="pc-mode" value="task"> store diff &amp; log test WARN &amp; create API TASK NOTE</label>
+    </div>
+    <button id="pc-save" style="margin-top:8px">Save</button>
+    <pre id="pc-msg" style="white-space: pre-wrap;"></pre>
+</div>
+
+<div class="info-content" id="authbox" style="padding: 20px; max-width: 800px;">
+    <h2>Cluster settings: user token auth</h2>
+    <p>Default: no token needed. Token only: every request needs a user token
+       (header <code>Authorization: Bearer &lt;token&gt;</code>, <code>X-Api-Token</code>, <code>?token=</code>,
+       or a browser login at <a href="/login">/login</a>). Runners talk to each other with the cluster token.
+       Changing it saves the setting and reloads every live host and the manager together; it is refused while
+       a test runs unless forced, because a reload kills runs.</p>
+    <p>Configured: <b id="am-want">…</b> &nbsp; active here: <b id="am-here">…</b> &nbsp;
+       hosts in sync: <b id="am-sync">…</b></p>
+    <table id="am-hosts" style="border-collapse: collapse; margin-bottom: 10px;">
+        <thead><tr><th style="text-align:left;padding-right:16px">host</th>
+                   <th style="text-align:left;padding-right:16px">active</th>
+                   <th style="text-align:left">note</th></tr></thead>
+        <tbody></tbody>
+    </table>
+    <button id="am-on">Turn token only ON</button>
+    <button id="am-off">Turn token only OFF</button>
+    <label style="margin-left:12px"><input type="checkbox" id="am-force"> force (reload even if tests run)</label>
+    <button id="am-refresh" style="margin-left:12px">Refresh</button>
+    <pre id="am-msg" style="white-space: pre-wrap;"></pre>
+
+    <h3>Tokens</h3>
+    <table id="tk-list" style="border-collapse: collapse; margin-bottom: 10px;">
+        <thead><tr><th style="text-align:left;padding-right:16px">id</th>
+                   <th style="text-align:left;padding-right:16px">user</th>
+                   <th style="text-align:left;padding-right:16px">role</th>
+                   <th style="text-align:left;padding-right:16px">label</th>
+                   <th style="text-align:left">state</th></tr></thead>
+        <tbody></tbody>
+    </table>
+    <input id="tk-user" placeholder="user">
+    <select id="tk-role"></select>
+    <input id="tk-label" placeholder="label, optional">
+    <button id="tk-create">Create token</button>
+    <pre id="tk-msg" style="white-space: pre-wrap;"></pre>
+</div>
+
+<div class="info-content" id="storagebox" style="padding: 20px; max-width: 1100px;">
+    <h2>Storage: where testrunnerapp writes</h2>
+    <p>Every place the runner writes, with its path on this host. To keep writes off the filesystem the app is on,
+       such as an SD card, give a location a path on another filesystem. Set path only changes where new data goes.
+       Move copies the data there, checks the copy, switches to it and renames the old copy to
+       <code>&lt;old&gt;.moved_&lt;date&gt;</code>; nothing is deleted. On the same filesystem a folder is renamed instead of
+       copied. A move runs on the manager with the cluster idle, and the hub hands out no work while it runs.
+       Saved in <code id="sp-file">…</code>; a relative path is taken from each host's app folder.</p>
+    <table id="sp-table" class="sp-table">
+        <thead><tr><th>location</th><th>path on <span id="sp-host">…</span></th><th>from</th><th>new path</th><th></th></tr></thead>
+        <tbody></tbody>
+    </table>
+    <p style="margin-top:10px">
+        <button id="sp-defaults">Move everything to the defaults</button>
+        <label style="margin-left:12px">verify
+            <select id="sp-verify"><option value="sha256">sha256 of every file</option><option value="size">size only</option></select></label>
+        <label style="margin-left:12px"><input type="checkbox" id="sp-stale"> allow hosts on stale code</label>
+        <button id="sp-refresh" style="margin-left:12px">Refresh</button>
+    </p>
+    <div id="sp-plan"></div>
+    <div id="sp-check"></div>
+    <pre id="sp-msg" style="white-space: pre-wrap;"></pre>
+    <pre id="sp-log" style="white-space: pre-wrap; max-height: 320px; overflow: auto;"></pre>
+</div>
+
+<div class="info-content" id="aboutbox" style="padding: 20px; max-width: 800px;">
+    <h2>About</h2>
+    {{ content }}
+</div>
+
+<style>
+.settings-form { width: auto; }
+.settings-form td { padding: 6px 16px 6px 0; width: auto !important; vertical-align: middle; }
+.settings-form td:first-child { font-weight: 600; white-space: nowrap; }
+.settings-form input[type=color] { width: 40px; height: 24px; padding: 0; vertical-align: middle; }
+.th-swatch { display: inline-block; width: 12px; height: 12px; border: 1px solid #888; vertical-align: middle; margin: 0 4px 0 2px; }
+.info-spacer {
+    height: 1em;
+}
+#am-hosts td, #tk-list td { padding: 2px 16px 2px 0; }
+.sp-table { border-collapse: collapse; }
+.sp-table th { text-align: left; padding-right: 14px; }
+.sp-table td { padding: 3px 14px 3px 0; vertical-align: top; }
+.sp-table td.sp-path { font-family: monospace; font-size: 0.9em; word-break: break-all; }
+.sp-table .sp-desc { font-size: 0.85em; opacity: 0.75; }
+.sp-table input { width: 280px; font-family: monospace; }
+.sp-ok { color: #2a7a2a; } .sp-bad { color: #b02020; font-weight: 600; } .sp-note { opacity: 0.7; }
+</style>
+
+<script>
+(function () {
+    const $ = (id) => document.getElementById(id);
+    const saved = {{ theme | tojson }};
+    const opts = {{ theme_options | tojson }};
+    const colorKeys = ["header_bg", "nav_button_bg", "nav_button_text"];
+    const idOf = (k) => "th-" + k.replace(/_/g, "-");
+
+    $("th-profiles").innerHTML = Object.entries(opts.profiles).map(([k, p]) =>
+        `<label style="margin-right:8px"><input type="radio" name="th-profile" value="${k}">` +
+        `<span class="th-swatch" style="background:${p.text}"></span>${p.label}</label>`).join("");
+    $("th-font").innerHTML = Object.keys(opts.fonts).map((k) => `<option value="${k}">${k}</option>`).join("")
+        + `<option value="custom">custom</option>`;
+
+    function modeDefaults(mode) {
+        const d = Object.assign({}, opts.light, mode === "dark" ? opts.dark : {});
+        return {header_bg: d.header, nav_button_bg: d.nav_button, nav_button_text: d.nav_button_text};
+    }
+
+    function fill(t) {
+        document.querySelectorAll("input[name=th-mode]").forEach((r) => r.checked = r.value === t.mode);
+        document.querySelectorAll("input[name=th-profile]").forEach((r) => r.checked = r.value === t.profile);
+        $("th-text-custom").value = t.text_custom || "#e8e8e8";
+        $("th-font").value = t.font;
+        $("th-font-custom").value = t.font_custom || "";
+        $("th-font-size").value = t.font_size || "";
+        const defs = modeDefaults(t.mode);
+        colorKeys.forEach((k) => {
+            $(idOf(k)).value = t[k] || defs[k];
+            $(idOf(k) + "-def").checked = !t[k];
+        });
+        sync();
+    }
+
+    function read() {
+        const pick = (n) => (document.querySelector(`input[name=${n}]:checked`) || {}).value;
+        const t = {mode: pick("th-mode") || "light", profile: pick("th-profile") || "white",
+                   text_custom: $("th-text-custom").value, font: $("th-font").value,
+                   font_custom: $("th-font-custom").value.trim(), font_size: $("th-font-size").value.trim()};
+        colorKeys.forEach((k) => t[k] = $(idOf(k) + "-def").checked ? "" : $(idOf(k)).value);
+        return t;
+    }
+
+    function sync() {
+        const t = read();
+        document.querySelectorAll(".th-dark-only").forEach((el) => el.style.opacity = t.mode === "dark" ? "1" : "0.4");
+        $("th-font-custom").style.display = t.font === "custom" ? "" : "none";
+        const defs = modeDefaults(t.mode);
+        colorKeys.forEach((k) => { if ($(idOf(k) + "-def").checked) $(idOf(k)).value = defs[k]; });
+    }
+
+    let timer = null;
+    async function preview() {
+        sync();
+        clearTimeout(timer);
+        timer = setTimeout(async () => {
+            const r = await fetch("/api/v1/settings/theme/preview", {method: "POST",
+                headers: {"Content-Type": "application/json"}, body: JSON.stringify(read())});
+            const j = await r.json().catch(() => ({}));
+            if (r.ok) { $("theme-vars").textContent = j.data.css; $("th-msg").textContent = "preview, not saved"; }
+            else $("th-msg").textContent = (j.error && j.error.message) || ("HTTP " + r.status);
+        }, 150);
+    }
+
+    $("themebox").addEventListener("input", (e) => {
+        if (colorKeys.some((k) => e.target.id === idOf(k))) $(e.target.id + "-def").checked = false;
+        if (e.target.id === "th-text-custom") document.querySelector("input[name=th-profile][value=custom]").checked = true;
+        preview();
+    });
+    $("themebox").addEventListener("change", preview);
+
+    $("th-save").onclick = async () => {
+        const r = await fetch("/api/v1/settings/theme", {method: "PUT",
+            headers: {"Content-Type": "application/json"}, body: JSON.stringify(read())});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { $("th-msg").textContent = (j.error && j.error.message) || ("HTTP " + r.status); return; }
+        Object.assign(saved, j.data.theme);
+        $("theme-vars").textContent = j.data.css;
+        $("th-msg").textContent = "saved";
+    };
+    $("th-revert").onclick = () => { fill(saved); preview(); };
+    $("th-reset").onclick = () => { fill(opts.defaults); preview(); };
+    fill(saved);
+})();
+
+(function () {
+    const $ = (id) => document.getElementById(id);
+    const set = (m) => document.querySelectorAll("input[name=hv-mode]").forEach((r) => r.checked = r.value === m);
+    async function call(method, body) {
+        const r = await fetch("/api/v1/settings/home-view", {method, headers: {"Content-Type": "application/json"},
+                                                             body: body ? JSON.stringify(body) : undefined});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
+        return j.data;
+    }
+    $("hv-save").onclick = async () => {
+        const m = (document.querySelector("input[name=hv-mode]:checked") || {}).value;
+        try { set((await call("PUT", {mode: m})).mode); $("hv-msg").textContent = "saved, reload the front page to see it"; }
+        catch (e) { $("hv-msg").textContent = e.message; }
+    };
+    call("GET").then((d) => set(d.mode)).catch((e) => $("hv-msg").textContent = e.message);
+})();
+
+(function () {
+    const $ = (id) => document.getElementById(id);
+    const set = (m) => document.querySelectorAll("input[name=pc-mode]").forEach((r) => r.checked = r.value === m);
+    async function call(method, body) {
+        const r = await fetch("/api/v1/settings/process-check", {method, headers: {"Content-Type": "application/json"},
+                                                                 body: body ? JSON.stringify(body) : undefined});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
+        return j.data;
+    }
+    $("pc-save").onclick = async () => {
+        const m = (document.querySelector("input[name=pc-mode]:checked") || {}).value;
+        try { set((await call("PUT", {mode: m})).mode); $("pc-msg").textContent = "saved, applies to the next run on each host"; }
+        catch (e) { $("pc-msg").textContent = e.message; }
+    };
+    call("GET").then((d) => set(d.mode)).catch((e) => $("pc-msg").textContent = e.message);
+})();
+
+(function () {
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+    const onoff = (v) => v === true ? "token only" : v === false ? "no token" : "unknown";
+
+    async function api(method, path, body) {
+        const r = await fetch("/api/v1" + path, {method, headers: {"Content-Type": "application/json"},
+                                                 body: body ? JSON.stringify(body) : undefined});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
+        return j.data;
+    }
+
+    async function loadMode() {
+        try {
+            const d = await api("GET", "/auth/token-mode");
+            $("am-want").textContent = onoff(d.require_token);
+            $("am-here").textContent = onoff(d.active_here);
+            $("am-sync").textContent = d.in_sync ? "yes" : "NO";
+            $("am-hosts").querySelector("tbody").innerHTML = d.hosts.map((h) =>
+                `<tr><td>${esc(h.host)}${h.self ? " - this host" : ""}</td><td>${esc(onoff(h.active))}</td>` +
+                `<td>${esc(h.error || "")}</td></tr>`).join("");
+        } catch (e) { $("am-msg").textContent = "token-mode: " + e.message; }
+    }
+
+    async function loadTokens() {
+        try {
+            const cfg = await api("GET", "/auth/config");
+            $("tk-role").innerHTML = Object.keys(cfg.roles || {}).map((r) => `<option>${esc(r)}</option>`).join("");
+            $("tk-list").querySelector("tbody").innerHTML = Object.entries(cfg.tokens || {}).map(([id, t]) =>
+                `<tr><td>${esc(id)}</td><td>${esc(t.user)}</td><td>${esc(t.role)}</td><td>${esc(t.label)}</td>` +
+                `<td>${t.disabled ? "disabled" : "enabled"}</td></tr>`).join("");
+        } catch (e) { $("tk-msg").textContent = "tokens: " + e.message; }
+    }
+
+    async function setMode(want) {
+        const what = want ? "turn token only ON" : "turn token only OFF";
+        if (!confirm(`${what}, then reload every host and the manager?`)) return;
+        $("am-msg").textContent = "applying…";
+        try {
+            const d = await api("PUT", "/auth/token-mode", {require_token: want, force: $("am-force").checked});
+            $("am-msg").textContent = d.hosts.map((h) => `${h.host}: ${h.reloaded ? "reloading" : "NOT reloaded: " + h.error}`).join("\n")
+                + "\nwaiting for hosts to come back…";
+            setTimeout(loadMode, 12000);
+        } catch (e) { $("am-msg").textContent = e.message; }
+    }
+
+    $("am-on").onclick = () => setMode(true);
+    $("am-off").onclick = () => setMode(false);
+    $("am-refresh").onclick = () => { loadMode(); loadTokens(); };
+    $("tk-create").onclick = async () => {
+        try {
+            const d = await api("POST", "/auth/tokens", {user: $("tk-user").value.trim(), role: $("tk-role").value,
+                                                         label: $("tk-label").value.trim()});
+            $("tk-msg").textContent = `token ${d.token_id}: ${d.token}\nshown once, copy it now`;
+            loadTokens();
+        } catch (e) { $("tk-msg").textContent = e.message; }
+    };
+    loadMode(); loadTokens();
+})();
+
+(function () {
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+    let polling = null;
+    async function call(method, path, body) {
+        const r = await fetch("/api/v1/settings/storage" + path, {method, headers: {"Content-Type": "application/json"},
+                                                                body: body ? JSON.stringify(body) : undefined});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
+        return j.data;
+    }
+    const opts = () => ({verify: $("sp-verify").value, allow_stale: $("sp-stale").checked});
+    function rows(list) {
+        return "<table class='sp-table'>" + list.map((r) => {
+            const cls = r.ok === true ? "sp-ok" : r.ok === false ? "sp-bad" : "sp-note";
+            const mark = r.ok === true ? "ok" : r.ok === false ? "FAIL" : "note";
+            return `<tr><td class="${cls}">${mark}</td><td>${esc(r.check)}</td><td>${esc(r.detail)}</td></tr>`;
+        }).join("") + "</table>";
+    }
+    function showJob(m) {
+        if (!m || m.state === "idle") { $("sp-log").textContent = ""; return; }
+        $("sp-log").textContent = `move ${m.id}: ${m.state}${m.progress ? " · " + m.progress : ""}` +
+            (m.error ? "\nerror: " + m.error : "") + "\n" + (m.log || []).join("\n");
+        if (m.state === "running" && !polling) polling = setInterval(load, 2000);
+        if (m.state !== "running" && polling) { clearInterval(polling); polling = null; }
+    }
+    function render(d) {
+        $("sp-file").textContent = d.config_file;
+        $("sp-host").textContent = d.host;
+        $("sp-table").querySelector("tbody").innerHTML = d.keys.map((k) => {
+            const pending = !k.live && k.in_use && k.in_use !== k.path ? `<div class="sp-bad">in use until restart: ${esc(k.in_use)}</div>` : "";
+            return `<tr data-key="${esc(k.key)}">
+                <td><b>${esc(k.label)}</b> <code>${esc(k.key)}</code><div class="sp-desc">${esc(k.desc)}</div></td>
+                <td class="sp-path">${esc(k.path)}${k.exists ? "" : " <span class='sp-note'>(not there yet)</span>"}${pending}</td>
+                <td>${esc(k.source)}</td>
+                <td><input placeholder="${esc(k.default)}" value="${esc(k.configured || "")}"></td>
+                <td style="white-space:nowrap"><button data-act="check">Check</button>
+                    ${k.live ? '<button data-act="move">Move</button>' : ""}
+                    <button data-act="set">Set path</button>
+                    <button data-act="reset" title="drop the setting, back to the default">Default</button></td></tr>`;
+        }).join("");
+        const plan = d.default_plan || [];
+        $("sp-plan").innerHTML = plan.length ? "<p>Moves to reach the defaults:</p>" + rows(plan.map((p) =>
+            ({ok: null, check: p.key, detail: p.from + "  ->  " + p.to}))) : "<p class='sp-note'>Every live location is at its default.</p>";
+        $("sp-defaults").disabled = !plan.length;
+        showJob(d.move);
+    }
+    async function load() {
+        try { render(await call("GET", "")); } catch (e) { $("sp-msg").textContent = e.message; }
+    }
+    $("sp-table").addEventListener("click", async (ev) => {
+        const b = ev.target.closest("button"); if (!b) return;
+        const tr = b.closest("tr"), key = tr.dataset.key, input = tr.querySelector("input");
+        const path = input.value.trim() || input.placeholder;
+        $("sp-msg").textContent = ""; $("sp-check").innerHTML = "";
+        try {
+            if (b.dataset.act === "check" || b.dataset.act === "move") {
+                $("sp-msg").textContent = "checking " + path + " …";
+                const c = await call("POST", "/check", {key, path, allow_stale: $("sp-stale").checked});
+                $("sp-check").innerHTML = `<p><b>${esc(key)}</b> → <code>${esc(c.target)}</code></p>` + rows(c.rows) +
+                    "<p>Cluster</p>" + rows(c.cluster);
+                $("sp-msg").textContent = c.can_move ? "checks passed" : (c.ok ? "filesystem ok; the cluster does not allow a move now" : "checks failed");
+                if (b.dataset.act === "move" && c.can_move &&
+                        confirm(`Move ${key}\n${c.source}\n-> ${c.target}\n\nmethod: ${c.method}`)) {
+                    showJob(await call("POST", "/move", {key, path, ...opts()}));
+                    $("sp-msg").textContent = "move started";
+                }
+            } else if (b.dataset.act === "set" || b.dataset.act === "reset") {
+                const body = {key, path: b.dataset.act === "reset" ? null : input.value.trim() || null};
+                try { render(await call("PUT", "", body)); }
+                catch (e) {
+                    if (!/holds data/.test(e.message) || !confirm(e.message + "\n\nStart empty there anyway?")) throw e;
+                    render(await call("PUT", "", {...body, fresh: true}));
+                }
+                $("sp-msg").textContent = "saved";
+            }
+        } catch (e) { $("sp-msg").textContent = e.message; }
+    });
+    $("sp-defaults").onclick = async () => {
+        if (!confirm("Move every live location to its default now?")) return;
+        try { showJob(await call("POST", "/move", {defaults: true, ...opts()})); $("sp-msg").textContent = "move started"; }
+        catch (e) { $("sp-msg").textContent = e.message; }
+    };
+    $("sp-refresh").onclick = load;
+    load();
+})();
+</script>
+{% endblock %}

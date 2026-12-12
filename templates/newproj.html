@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+
+{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='compose.css') }}">
+<style>
+  .np-steps { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 12px; align-items: start; }
+  @media (max-width: 1100px) { .np-steps { grid-template-columns: minmax(0, 1fr); } }
+  .np-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .np-fields { display: flex; flex-wrap: wrap; gap: 10px 16px; }
+  .np-fields .wide input { width: 420px; max-width: 100%; }
+  .np-opt { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; cursor: pointer; }
+  .np-opt small { display: block; color: var(--c-muted); }
+  .np-opt .cnt { margin-left: auto; color: var(--c-muted); font-size: 11px; white-space: nowrap; }
+  .np-needs { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 8px; }
+  .np-table { width: 100%; border-collapse: collapse; background: none; }
+  .np-table th, .np-table td { border: 0; border-top: 1px solid var(--c-line); padding: 4px 8px 4px 0; text-align: left; vertical-align: top; font-size: 12px; background: none; }
+  .np-table th { color: var(--c-muted); font-weight: 600; border-top: 0; }
+  .np-table tr.nofit td { color: var(--c-muted); }
+  .np-by-rule { color: var(--c-accent); } .np-by-count { color: var(--c-ok); } .np-by-none { color: var(--c-err); }
+  a.np-count { color: inherit; text-decoration: underline dotted; cursor: pointer; }
+  .np-note { border-left: 3px solid var(--c-warn); padding: 2px 0 2px 8px; margin-top: 6px; font-size: 12px; }
+  .np-rule { border-left: 3px solid var(--c-accent); padding: 2px 0 2px 8px; margin-top: 6px; font-size: 12px; }
+  .np-sub { margin: 10px 0 4px; font-size: 12px; font-weight: 600; color: var(--c-muted); }
+  .np-tpl-fields { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 4px 0 6px 24px; }
+  .np-launch li { font-size: 12px; } .np-launch small { color: var(--c-muted); }
+  .np-run { font-size: 13px; } .np-run pre { max-height: 220px; overflow: auto; font-size: 11px; }
+  .np-ready { border-left: 3px solid var(--c-ok); padding: 4px 8px; }
+  .np-failed { border-left: 3px solid var(--c-err); padding: 4px 8px; }
+</style>
+<!-- New project: answers in, a parent container with a mock launch testlist out, then a check run.
+     API: /api/v1/patterns, /patterns/options, /patterns/targets, /patterns/uses, /newproj[/preview], /runs. -->
+<div class="cmp" id="np">
+  <div class="cmp-bar">
+    <div class="cmp-title">
+      <h1>New project</h1>
+      <small>A new parent container in its own directory, with a launch testlist that starts the emulator.
+        Create runs it once so you see the machine come up before you start work.</small>
+    </div>
+    <button class="cmp-go" id="np-go" type="button" disabled>Create and run the launch</button>
+  </div>
+  <div class="cmp-result" id="np-result" hidden></div>
+
+  <div class="np-steps">
+    <div class="np-col">
+      <section class="cmp-panel">
+        <h2>1 Project</h2>
+        <div class="np-fields">
+          <label class="cmp-field">Name <input id="np-name" size="24" autocomplete="off" spellcheck="false"></label>
+          <label class="cmp-field">Archtype <input id="np-arch" size="10" list="np-archs" autocomplete="off"></label>
+          <datalist id="np-archs"></datalist>
+          <label class="cmp-field">Home page section <input id="np-platform" size="30" list="np-platforms" autocomplete="off"
+            placeholder="such as MSDOS i386"></label>
+          <datalist id="np-platforms"></datalist>
+          <label class="cmp-field wide">Description <input id="np-desc" autocomplete="off"></label>
+          <label class="cmp-field">Shared project <select id="np-proj"></select></label>
+          <label class="cmp-field" id="np-projname-wrap" hidden>New shared project name <input id="np-projname" size="16" autocomplete="off"></label>
+        </div>
+      </section>
+
+      <section class="cmp-panel">
+        <h2>2 Machine to launch <small id="np-scope"></small></h2>
+        <p class="cmp-hint">Tick what the guest needs. Counts are testlists of this archtype that use it; click one to see them.
+          Rules are what people stated.</p>
+        <div class="np-needs" id="np-needs"></div>
+        <div id="np-backends"><p class="cmp-empty">Give an archtype first.</p></div>
+        <div id="np-uses"></div>
+        <div id="np-rules"></div>
+        <div class="np-sub">Boot unit, the machine the launch testlist starts</div>
+        <div id="np-targets"><p class="cmp-empty">Give an archtype first.</p></div>
+      </section>
+
+      <section class="cmp-panel">
+        <h2>3 Code this project compiles</h2>
+        <div id="np-roles"><p class="cmp-empty">Loading…</p></div>
+        <div id="np-starter-wrap" hidden>
+          <div class="np-sub">Starter testlist, copied as the first build of your code</div>
+          <div id="np-starters"></div>
+          <div class="np-sub">Where the code comes from</div>
+          <div id="np-source">
+            <label class="np-opt"><input type="radio" name="np-src" value="" checked><span>Leave it to the starter<small>It builds the code it was copied with.</small></span></label>
+            <label class="np-opt"><input type="radio" name="np-src" value="git"><span>A git URL, checked out into GIT_SRC_DIR
+              <small><input id="np-git-url" size="44" placeholder="https://… or user@host:path"> <button type="button" id="np-git-inspect">Inspect</button>
+              <span id="np-git-info"></span></small></span></label>
+            <label class="np-opt"><input type="radio" name="np-src" value="empty"><span>An empty src folder<small>Put the code there yourself.</small></span></label>
+            <label class="np-opt"><input type="radio" name="np-src" value="path"><span>A folder already under /testsrc
+              <small><input id="np-src-path" size="44" placeholder="/testsrc/…"></small></span></label>
+          </div>
+        </div>
+      </section>
+
+      <section class="cmp-panel">
+        <details id="np-extra-wrap">
+          <summary><h2 style="display:inline">4 Copy more testlists whole</h2> <small>optional</small></summary>
+          <div id="np-examples"><p class="cmp-empty">Pick an emulator first.</p></div>
+        </details>
+      </section>
+    </div>
+
+    <div class="np-col">
+      <section class="cmp-panel" id="np-run-panel" hidden>
+        <h2>Check run</h2>
+        <div class="np-run" id="np-run"></div>
+      </section>
+      <section class="cmp-panel cmp-preview">
+        <h2>Check before creating</h2>
+        <ul class="cmp-checks" id="np-checks"></ul>
+        <h2>Launch testlist <small id="np-launch-id"></small></h2>
+        <ol class="np-launch" id="np-launch"></ol>
+        <h2>PARENT</h2>
+        <pre class="cmp-files" id="np-parent"></pre>
+        <h2>Files written <small id="np-size"></small></h2>
+        <pre class="cmp-files" id="np-files"></pre>
+        <h2>Borrowed pins and outputs</h2>
+        <ul class="cmp-refs" id="np-refs"></ul>
+      </section>
+      <section class="cmp-panel">
+        <h2>Known project patterns</h2>
+        <p class="cmp-hint">Existing containers grouped by their parts.</p>
+        <div id="np-patterns"></div>
+      </section>
+    </div>
+  </div>
+</div>
+<script src="{{ url_for('static', filename='newproj.js') }}"></script>
+{% endblock %}

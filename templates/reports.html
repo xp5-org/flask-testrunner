@@ -2,23 +2,23 @@
 
 {% block content %}
 <style>
-  #rp-wrap { font-family: sans-serif; padding: 16px; color:#222; }
-  #rp-wrap .sub { color:#777; font-size:0.85rem; margin-bottom:12px; }
+  #rp-wrap { font-family: sans-serif; padding: 16px; color:var(--text, #222); }
+  #rp-wrap .sub { color:var(--muted, #777); font-size:0.85rem; margin-bottom:12px; }
   #rp-bar { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin-bottom:10px; }
   #rp-bar2 { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; margin-bottom:10px; }
-  #rp-bar label, #rp-bar2 label { display:flex; flex-direction:column; font-size:0.75rem; color:#666; gap:2px; }
+  #rp-bar label, #rp-bar2 label { display:flex; flex-direction:column; font-size:0.75rem; color:var(--th-text, #666); gap:2px; }
   #rp-bar select, #rp-bar input, #rp-bar2 select { padding:5px 8px; min-width:200px; }
   #rp-arch { display:flex; gap:8px; align-items:center; margin-bottom:12px; font-size:0.85rem; }
   #rp-arch button { padding:5px 10px; cursor:pointer; }
   #rp-arch button:disabled { opacity:.45; cursor:not-allowed; }
-  #rp-msg { color:#555; }
+  #rp-msg { color:var(--text, #555); }
   #rp-table { border-collapse:collapse; width:100%; font-size:0.88rem; }
-  #rp-table th, #rp-table td { border-bottom:1px solid #e4e4e4; padding:5px 10px; text-align:left; }
-  #rp-table th { background:#f4f4f4; }
+  #rp-table th, #rp-table td { border-bottom:1px solid var(--border, #e4e4e4); padding:5px 10px; text-align:left; }
+  #rp-table th { background:var(--surface2, #f4f4f4); }
   #rp-table .num { text-align:right; font-variant-numeric:tabular-nums; }
-  #rp-table .PASS { color:#1a7f37; font-weight:600; }
-  #rp-table .FAIL { color:#c62828; font-weight:600; }
-  #rp-table .WARN { color:#b26a00; font-weight:600; }
+  #rp-table .PASS { color:var(--success, #1a7f37); font-weight:600; }
+  #rp-table .FAIL { color:var(--danger, #c62828); font-weight:600; }
+  #rp-table .WARN { color:var(--warning, #b26a00); font-weight:600; }
 </style>
 <div id="rp-wrap">
   <h2>Reports</h2>

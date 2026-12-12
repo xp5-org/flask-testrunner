@@ -18,37 +18,37 @@
 
 #ce-form .field { margin-bottom: 14px; }
 #ce-form label.field-label {
-    display: block; font-weight: 600; color: #666;
+    display: block; font-weight: 600; color: var(--th-text, #666);
     text-transform: uppercase; font-size: 0.7rem; letter-spacing: 0.05em;
     margin-bottom: 4px;
 }
-#ce-form .hint { font-size: 0.75rem; color: #888; margin-top: 3px; }
+#ce-form .hint { font-size: 0.75rem; color: var(--muted, #888); margin-top: 3px; }
 #ce-form textarea, #ce-form select, #ce-form input[type=text] {
-    width: 100%; padding: 6px; border: 1px solid #ccc; border-radius: 4px;
-    font: inherit; font-size: 0.85rem; box-sizing: border-box; background: #fff;
+    width: 100%; padding: 6px; border: 1px solid var(--border, #ccc); border-radius: 4px;
+    font: inherit; font-size: 0.85rem; box-sizing: border-box; background: var(--surface, #fff);
 }
 #ce-form textarea { min-height: 90px; resize: vertical; }
 #ce-form .readonly {
-    background: #f1f1f1; color: #555; padding: 6px; border: 1px solid #e0e0e0;
+    background: var(--surface2, #f1f1f1); color: var(--text, #555); padding: 6px; border: 1px solid var(--border, #e0e0e0);
     border-radius: 4px; font-size: 0.85rem; word-break: break-word;
 }
 #ce-form .check { display: flex; align-items: center; gap: 8px; font-size: 0.85rem; }
 #ce-form .check input { margin: 0; }
-.ce-card { background: #fff; border: 1px solid #ddd; border-radius: 5px; padding: 15px; }
+.ce-card { background: var(--surface, #fff); border: 1px solid var(--border, #ddd); border-radius: 5px; padding: 15px; }
 #ce-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
-#ce-status { font-size: 0.8rem; color: #666; }
-#ce-status.error, #ce-pl-status.error { color: #721c24; }
-#ce-status.saved, #ce-pl-status.saved { color: #155724; }
+#ce-status { font-size: 0.8rem; color: var(--th-text, #666); }
+#ce-status.error, #ce-pl-status.error { color: var(--danger, #721c24); }
+#ce-status.saved, #ce-pl-status.saved { color: var(--success, #155724); }
 #ce-frame {
-    width: 100%; height: 78vh; border: 1px solid #ddd; border-radius: 5px;
-    background: #fff;
+    width: 100%; height: 78vh; border: 1px solid var(--border, #ddd); border-radius: 5px;
+    background: var(--surface, #fff);
 }
 .ce-preview-head {
     display: flex; align-items: center; gap: 10px; margin-bottom: 6px;
-    font-size: 0.8rem; color: #666;
+    font-size: 0.8rem; color: var(--th-text, #666);
 }
-.ce-dirty { color: #c77700; font-weight: 600; }
-.ce-preset { border: 1px solid #e0e0e0; border-radius: 4px; padding: 8px; margin-top: 8px; }
+.ce-dirty { color: var(--warning, #c77700); font-weight: 600; }
+.ce-preset { border: 1px solid var(--border, #e0e0e0); border-radius: 4px; padding: 8px; margin-top: 8px; }
 .ce-preset .archs { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; font-size: 0.78rem; }
 .ce-preset .archs label { display: flex; align-items: center; gap: 4px; }
 /* Demo playlists: everything wraps inside the 420px form column, nothing is clipped. */
@@ -57,7 +57,7 @@
 .ce-pl-head .ce-pl-del { margin-left: auto; }
 .ce-pl-head input[type=text] { flex: 1 1 100%; }
 .ce-pl-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 6px;
-             margin: 6px 0 0 12px; padding-top: 6px; border-top: 1px solid #eee; font-size: 0.8rem; }
+             margin: 6px 0 0 12px; padding-top: 6px; border-top: 1px solid var(--border-soft, #eee); font-size: 0.8rem; }
 .ce-pl-row .ce-pl-name { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
 .ce-pl-row .ce-pl-name .hint { display: block; margin-top: 1px; }
 .ce-pl-row .ce-pl-btns { display: flex; gap: 4px; margin-left: auto; }
@@ -66,7 +66,7 @@
 </style>
 
 <h1>Container Editor</h1>
-<p id="ce-intro" style="font-size:0.85rem;color:#666;">
+<p id="ce-intro" style="font-size:0.85rem;color:var(--th-text, #666);">
     Edits one directory's <code>__testparent__.py</code>. The preview on the
     right is the live container page, re-rendered with the layout selected
     here — unsaved choices show up in the preview before they are written.
@@ -153,6 +153,28 @@
             </div>
         </div>
 
+        <div class="field">
+            <label class="field-label">Activity charts</label>
+            <div class="check">
+                <input type="checkbox" id="ce-activity-thumbnails">
+                <label for="ce-activity-thumbnails">Show activity chart thumbnails on the container page; a click opens the full-size PNG. The Activity section's Generate chart button works either way</label>
+            </div>
+        </div>
+
+        <div class="field">
+            <label class="field-label" for="ce-depends-on">Depends on</label>
+            <textarea id="ce-depends-on" rows="6" spellcheck="false" style="font-family:monospace;width:100%;" placeholder='[{"container": "86box-remote-monitor--i386", "slots": ["C"], "lanes": ["box_binary"]},
+ {"container": "linuxpuppet--i386", "tools": ["linuxpuppet_floppy"]}]'></textarea>
+            <div class="hint">
+                The parent containers this one takes builds from, as a JSON list; empty means none. Each entry names
+                <code>container</code> and either <code>slots</code> with <code>lanes</code>, meaning those build lanes
+                of the parent's slot, or <code>tools</code>, meaning tokens from the parent's tool registry. No shared
+                project is needed. Tests show a stale badge once the parent registers a newer build.
+                A parent sets nothing here: the child declares it, and the parent lists it below.
+            </div>
+            <div id="ce-dependants" class="hint" style="margin-top:6px;"></div>
+        </div>
+
         <div class="field" id="ce-slots-field">
             <label class="field-label">Build slots (pins)</label>
             <div id="ce-slots"></div>
@@ -221,6 +243,35 @@
             <div class="check" style="margin-top:6px;">
                 <input type="checkbox" id="ce-status-hide-unreported">
                 <label for="ce-status-hide-unreported">Leave a system blank when a test has no runs on it (a Linux-only test shows no win / mac / bsd lines)</label>
+            </div>
+        </div>
+
+        <div class="field" id="ce-tiles">
+            <label class="field-label">Home page tiles</label>
+            <div class="check">
+                <input type="checkbox" id="ce-home-tiles">
+                <label for="ce-home-tiles">Tile this container's row, for projects with too many testlists for buttons (<code>home_tiles</code>)</label>
+            </div>
+            <input type="text" id="ce-home-cards" style="width:100%;" placeholder="build_release, play_release, release_smoke">
+            <div class="hint">
+                Each testlist becomes a small square coloured by its latest status, in a grid like a contribution graph;
+                hover for the name, click to open it. Testlists whose id contains one of the words above keep a full
+                pass/fail button. Empty means the build and play release lists.
+            </div>
+        </div>
+
+        <div class="field" id="ce-sections">
+            <label class="field-label">Home page row</label>
+            <div class="check"><input type="radio" name="ce-sec-mode" id="ce-sec-all" value="all">
+                <label for="ce-sec-all">Show every testlist (default)</label></div>
+            <div class="check"><input type="radio" name="ce-sec-mode" id="ce-sec-some" value="some">
+                <label for="ce-sec-some">Show only testlists in the ticked groups</label></div>
+            <div id="ce-sec-list" style="margin:4px 0 0 22px;"></div>
+            <div class="hint">
+                Which of this container's testlists get a button on its row on the home page
+                (<code>shown_sections</code>), by the group the container page lists them under.
+                The row ends with a "+N hidden" link. The container page always shows everything,
+                and hidden testlists still run in batches.
             </div>
         </div>
 
@@ -345,6 +396,8 @@ function formValues() {
         build_tracker:    el("ce-build-tracker").checked,
         ab_testing:       el("ce-ab-testing").checked,
         ab_follow_latest: el("ce-ab-follow-latest").checked,
+        activity_thumbnails: el("ce-activity-thumbnails").checked,
+        depends_on:       el("ce-depends-on").value.trim(),
         tool_registry:    el("ce-tool-registry").checked,
         status_by_platform: el("ce-status-by-platform").value === "platform",
         status_hide_unreported: el("ce-status-hide-unreported").checked,
@@ -354,8 +407,43 @@ function formValues() {
         slot_labels:      labelsValue(),
         batch_presets:    presetValues(),
         demo_playlists:   playlists.map(p => ({ name: p.name, tests: p.tests.slice(), shown: p.shown })),
+        shown_sections:   sectionValues(),
+        home_tiles:       el("ce-home-tiles").checked,
+        home_cards:       el("ce-home-cards").value.split(/[,\s]+/).filter(Boolean),
     };
 }
+
+let sectionCatalog = [];  // [{key, label}] from GET .../parent page_sections
+function sectionValues() {
+    if (!el("ce-sec-some").checked) return [];
+    return [...el("ce-sec-list").querySelectorAll("input:checked")].map(i => i.value);
+}
+function sectionRender(shown) {
+    shown = shown || [];
+    const keys = sectionCatalog.map(s => s.key);
+    // a stored key the catalog no longer lists (renamed run group) stays visible so it can be unticked
+    const cat = sectionCatalog.concat(shown.filter(k => !keys.includes(k)).map(k => ({ key: k, label: `${k} (unknown)` })));
+    el("ce-sec-some").checked = shown.length > 0;
+    el("ce-sec-all").checked = !shown.length;
+    const list = el("ce-sec-list");
+    list.innerHTML = "";
+    cat.forEach((s, i) => {
+        const d = document.createElement("div");
+        d.className = "check";
+        const cb = document.createElement("input");
+        cb.type = "checkbox"; cb.id = `ce-sec-${i}`; cb.value = s.key; cb.checked = shown.includes(s.key);
+        const lb = document.createElement("label");
+        lb.htmlFor = cb.id; lb.textContent = s.label; lb.title = s.key;
+        d.append(cb, lb); list.append(d);
+    });
+    sectionModeSync();
+}
+function sectionModeSync() {
+    const some = el("ce-sec-some").checked;
+    el("ce-sec-list").style.opacity = some ? "" : "0.5";
+    el("ce-sec-list").querySelectorAll("input").forEach(i => { i.disabled = !some || sectionsLocked; });
+}
+let sectionsLocked = false;
 
 let slotNames     = [];  // build_slots being edited: ["A", "B", ...]
 let slotLabelVals = [];  // nickname per slotNames[i], "" if none
@@ -516,6 +604,8 @@ function setForm(values) {
     el("ce-build-tracker").checked   = !!values.build_tracker;
     el("ce-ab-testing").checked      = !!values.ab_testing;
     el("ce-ab-follow-latest").checked = !!values.ab_follow_latest;
+    el("ce-activity-thumbnails").checked = !!values.activity_thumbnails;
+    el("ce-depends-on").value        = values.depends_on || "";
     el("ce-tool-registry").checked   = !!values.tool_registry;
     el("ce-status-by-platform").value = values.status_by_platform ? "platform" : "latest";
     el("ce-status-hide-unreported").checked = !!values.status_hide_unreported;
@@ -527,6 +617,9 @@ function setForm(values) {
     setPresets(values.batch_presets);
     playlists = (values.demo_playlists || []).map(p => ({ name: p.name, tests: p.tests.slice(), shown: p.shown }));
     plRender();
+    sectionRender(values.shown_sections);
+    el("ce-home-tiles").checked = !!values.home_tiles;
+    el("ce-home-cards").value = (values.home_cards || []).join(", ");
 }
 
 function isDirty() {
@@ -589,6 +682,35 @@ async function loadContainerList() {
     return select.value;
 }
 
+function depsText(deps) {
+    if (!deps || (Array.isArray(deps) && !deps.length)) return "";
+    // One entry per line, keys in a fixed order, so an untouched box compares equal after a reload.
+    const list = Array.isArray(deps) ? deps : [deps];
+    return "[" + list.map(d => {
+        const o = { container: d.container };
+        if (d.slots && d.slots.length) { o.slots = d.slots; o.lanes = d.lanes || []; }
+        if (d.tools && d.tools.length) o.tools = d.tools;
+        return JSON.stringify(o);
+    }).join(",\n ") + "]";
+}
+
+async function loadDependants(cid) {
+    const box = el("ce-dependants");
+    box.textContent = "";
+    try {
+        const res = await fetch(`/api/v1/containers/${encodeURIComponent(cid)}/dependencies`);
+        if (!res.ok) return;
+        const kids = ((await res.json()).data || {}).children || [];
+        if (!kids.length) return;
+        box.innerHTML = "<strong>Dependants:</strong> " + kids.map(k => {
+            const what = [(k.slots || []).length ? `slot ${k.slots.join(", ")} of ${(k.lanes || []).join(", ")}` : "",
+                          (k.tools || []).length ? `tools ${k.tools.join(", ")}` : ""].filter(Boolean).join("; ");
+            const id = encodeURIComponent(k.container);
+            return `<a href="/containeredit/${id}">${k.container}</a>` + (what ? ` takes ${what}` : "");
+        }).join(" · ");
+    } catch (e) { console.error(e); }
+}
+
 async function loadContainer(cid) {
     if (!cid) return;
     current = cid;
@@ -612,6 +734,8 @@ async function loadContainer(cid) {
             build_tracker:    !!parent.build_tracker,
             ab_testing:       !!parent.ab_testing,
             ab_follow_latest: !!parent.ab_follow_latest,
+            activity_thumbnails: !!parent.activity_thumbnails,
+            depends_on:       depsText(parent.depends_on),
             tool_registry:    !!parent.tool_registry,
             status_by_platform: !!parent.status_by_platform,
             status_hide_unreported: parent.status_hide_unreported !== false,
@@ -621,7 +745,11 @@ async function loadContainer(cid) {
             slot_labels:      parent.slot_labels || {},
             batch_presets:    [],
             demo_playlists:   (parent.demo_playlists || []).map(p => ({ name: p.name || "", tests: p.tests || [], shown: p.shown !== false })),
+            shown_sections:   (parent.shown_sections || []).slice(),
+            home_tiles:       !!parent.home_tiles,
+            home_cards:       (parent.home_cards || []).slice(),
         };
+        sectionCatalog = data.page_sections || [];
         plChoices = data.child_tests || [];
         plLocked = (data.computed_keys || []).includes("demo_playlists");
         // Round-trip through the form so saved compares equal to an
@@ -651,6 +779,9 @@ async function loadContainer(cid) {
         el("ce-build-tracker").disabled = computed.includes("build_tracker");
         el("ce-ab-testing").disabled  = computed.includes("ab_testing");
         el("ce-ab-follow-latest").disabled = computed.includes("ab_follow_latest");
+        el("ce-activity-thumbnails").disabled = computed.includes("activity_thumbnails");
+        el("ce-depends-on").disabled = computed.includes("depends_on");
+        loadDependants(cid);
         el("ce-tool-registry").disabled = computed.includes("tool_registry");
         el("ce-status-by-platform").disabled = computed.includes("status_by_platform");
         el("ce-status-hide-unreported").disabled = computed.includes("status_hide_unreported");
@@ -659,6 +790,9 @@ async function loadContainer(cid) {
         slotsLocked = computed.includes("build_slots");
         slotRender();
         setPresetsDisabled(computed.includes("batch_presets"));
+        sectionsLocked = computed.includes("shown_sections");
+        el("ce-sec-all").disabled = el("ce-sec-some").disabled = sectionsLocked;
+        sectionModeSync();
 
         setStatus("");
         refreshPreview();
@@ -692,6 +826,22 @@ async function save() {
             delete payload.slot_labels;
         if (!payload.demo_playlists.length && !(saved && saved.demo_playlists.length))
             delete payload.demo_playlists;
+        if (!payload.shown_sections.length && !(saved && saved.shown_sections.length))
+            delete payload.shown_sections;
+        if (!payload.home_cards.length && !(saved && saved.home_cards.length))
+            delete payload.home_cards;
+        if (!payload.home_tiles && !(saved && saved.home_tiles))
+            delete payload.home_tiles;
+        if (!payload.activity_thumbnails && !(saved && saved.activity_thumbnails))
+            delete payload.activity_thumbnails;
+        if (saved && payload.depends_on === saved.depends_on) {
+            delete payload.depends_on;
+        } else if (payload.depends_on === "") {
+            payload.depends_on = null;
+        } else {
+            try { payload.depends_on = JSON.parse(payload.depends_on); }
+            catch (e) { setStatus(`Depends on is not valid JSON: ${e.message}`, "error"); return; }
+        }
 
         const res = await fetch(`/api/v1/containers/${encodeURIComponent(current)}/parent`, {
             method: "PUT",
@@ -718,10 +868,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     const cid = await loadContainerList();
     el("ce-container").addEventListener("change", e => loadContainer(e.target.value));
     el("ce-view").addEventListener("change", refreshPreview);
+    for (const id of ["ce-sec-all", "ce-sec-some"]) el(id).addEventListener("change", sectionModeSync);
+    el("ce-sections").addEventListener("change", () => { el("ce-dirty").textContent = isDirty() ? "unsaved changes" : ""; });
     el("ce-status-by-platform").addEventListener("change", refreshPreview);
     ["ce-description", "ce-batch-all", "ce-batch-failed", "ce-batch-tools",
      "ce-build-tracker", "ce-ab-testing", "ce-status-by-platform",
-     "ce-host-arch-gating", "ce-distributed-batch"].forEach(id => {
+     "ce-host-arch-gating", "ce-distributed-batch", "ce-home-tiles", "ce-home-cards",
+     "ce-ab-follow-latest", "ce-tool-registry", "ce-activity-thumbnails", "ce-depends-on"].forEach(id => {
         el(id).addEventListener("input", () => {
             el("ce-dirty").textContent = isDirty() ? "unsaved changes" : "";
         });

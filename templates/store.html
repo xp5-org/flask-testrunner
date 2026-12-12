@@ -1,0 +1,928 @@
+{% extends "base.html" %}
+
+{% block content %}
+<style>
+/* Same vocabulary as the container page, test_detail.html: collapsible section heads, link-style section actions,
+   compact container tables, view buttons. */
+.view-switch-label { font-weight: 600; color: var(--th-text, #666); text-transform: uppercase; font-size: 0.7rem; letter-spacing: 0.05em; }
+.view-btn { background: var(--surface2, #e9ecef); color: var(--text, #333); border: 1px solid var(--border, #ccc); padding: 4px 14px; border-radius: 3px; }
+.view-btn:hover { background: var(--gray-bg, #dee2e6); }
+.view-btn.active { background: var(--button, #007bff); color: var(--button-text, #fff); border-color: var(--link, #0056b3); }
+.view-btn.active:hover { background: var(--button-hover, #0056b3); }
+.view-btn .n { font-size: 0.7rem; opacity: 0.75; margin-left: 4px; }
+.page-tools { display: flex; gap: 6px; align-items: center; margin: 4px 0 8px 0; font-size: 0.85rem; flex-wrap: wrap; }
+
+.test-plan-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; row-gap: 2px; min-height: 24px;
+                  margin: 10px 0 4px 0; line-height: 1.2; font-size: 0.85rem; }
+.test-plan-note { color: var(--muted, #888); font-size: 0.8rem; }
+.test-plan-head > .test-plan-note { flex: 0 0 calc(100% - 22px); margin-left: 22px; }
+.test-plan-head:has(> .sec-toggle.collapsed) > .test-plan-note { display: none; }
+.sec-toggle { background: none !important; border: 0; padding: 0 2px; cursor: pointer; font-size: 0.9rem; color: var(--th-text, #666); transition: transform .12s; }
+.sec-toggle.collapsed { transform: rotate(-90deg); }
+.sec-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 2px 0 6px 22px; font-size: 0.85rem; }
+.sec-actions .sec-link, .container-table a { color: var(--link, #007bff); }
+.sec-body { margin-left: 22px; }
+[data-sec][hidden] { display: none !important; }
+
+.container-table { table-layout: fixed; margin-bottom: 10px; }
+.container-table th { padding: 4px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.container-table td { white-space: nowrap; font-size: 0.8rem; padding: 3px 8px; overflow: hidden; text-overflow: ellipsis; }
+.container-table th:nth-child(n), .container-table td:nth-child(n) { width: auto; }
+.container-table tbody tr:nth-child(even) { background: var(--surface2, #f7f7f7); }
+.container-table.paired tbody tr:nth-child(even) { background: none; }
+.container-table.paired tbody tr:nth-child(4n+3), .container-table.paired tbody tr:nth-child(4n+4) { background: var(--surface2, #f7f7f7); }
+.container-table code { font-size: 0.95em; }
+.container-table tr.bt-missing td { color: var(--danger, #b00); }
+.container-table tr.bt-hidden td { color: var(--muted, #999); }
+.container-table td.num { text-align: right; font-family: monospace; }
+.bt-plat { font-size: 0.75rem; font-weight: 600; padding: 0 4px; border-radius: 3px; background: var(--surface2, #eef0f3); color: var(--text, #444); }
+.bt-plat.none { color: var(--muted, #999); background: none; font-weight: 400; }
+.bt-msg { font-size: 0.8rem; color: var(--th-text, #666); white-space: pre-wrap; }
+.bt-msg.error { color: var(--danger, #b00); }
+
+.usage-bar { height: 8px; border-radius: 3px; background: var(--surface2, #eee); overflow: hidden; display: flex; }
+.usage-bar span { display: block; height: 100%; }
+.usage-bar .mine { background: var(--button, #007bff); }
+.usage-bar .other { background: var(--muted, #aaa); opacity: 0.45; }
+
+.edit-row > td { white-space: normal !important; background: var(--surface, #fff); padding: 8px 12px !important; }
+.edit-row[hidden] { display: none; }
+.form-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin: 4px 0; }
+.form-row > label { flex: 1; min-width: 140px; }
+#store-page label { font-size: 0.78rem; color: var(--th-text, #666); display: block; }
+#store-page label.inline { display: inline-flex; align-items: center; gap: 4px; }
+#store-page input, #store-page select, #store-page textarea { font-size: 0.8rem; padding: 3px 6px; border: 1px solid var(--border, #ccc);
+  border-radius: 3px; background: var(--surface, #fff); color: var(--text, #333); box-sizing: border-box; }
+#store-page .form-row input, #store-page .form-row select, #store-page textarea { width: 100%; }
+#store-page input[type=checkbox], #store-page input[type=radio] { width: auto; }
+#store-page input[type=search] { width: 240px; }
+.use { margin-top: 8px; border-top: 1px solid var(--border-soft, #eee); padding-top: 6px; }
+.btn-row { margin-top: 6px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+button.danger { background: var(--danger, #b02a1a); }
+button:disabled { background: var(--gray-bg, #bbb); cursor: not-allowed; }
+.snap-tbl td { white-space: normal; vertical-align: top; }
+.snap-tbl tr.same td { color: var(--muted, #999); }
+#db-status { position: sticky; bottom: 0; margin-top: 10px; padding: 6px 10px; border-radius: 3px; font-size: 0.8rem;
+             white-space: pre-wrap; display: none; border: 1px solid var(--border, #ccc); background: var(--surface, #fff); }
+#db-status.ok { display: block; color: var(--ok-text, #155724); background: var(--ok-bg, #d4edda); }
+#db-status.err { display: block; color: var(--bad-text, #721c24); background: var(--bad-bg, #f8d7da); }
+</style>
+
+<div id="store-page">
+  <h2>Store</h2>
+  <p class="test-plan-note">What the cluster keeps on the shared mount: VM disks, media and program files, the build and tool
+    objects testlists register, and snapshots. Free space is the filesystem each store is on.</p>
+
+  <div class="test-plan-head">
+    <button type="button" class="sec-toggle" data-sec-toggle="usage" onclick="toggleSec('usage')" title="show / hide this section">▼</button>
+    <span class="view-switch-label">Disk usage</span>
+  </div>
+  <div data-sec="usage" class="sec-body"><div id="st-usage"><span class="test-plan-note">loading…</span></div>
+    <div id="st-src" hidden></div></div>
+
+  <div class="page-tools" id="st-tabs">
+    <span class="view-switch-label">View</span>
+    <button type="button" class="view-btn" data-tab="disks">VM disks<span class="n" id="n-disks"></span></button>
+    <button type="button" class="view-btn" data-tab="media">Media &amp; programs<span class="n" id="n-media"></span></button>
+    <button type="button" class="view-btn" data-tab="builds">Build objects<span class="n" id="n-builds"></span></button>
+    <button type="button" class="view-btn" data-tab="builder">Disk builder</button>
+    <button type="button" class="view-btn" data-tab="snaps">Snapshots</button>
+  </div>
+
+  <!-- VM disks -->
+  <div class="st-pane" data-tab="disks">
+    <div class="test-plan-head">
+      <button type="button" class="sec-toggle" data-sec-toggle="disks" onclick="toggleSec('disks')" title="show / hide this section">▼</button>
+      <span class="view-switch-label">VM disks</span>
+      <span class="test-plan-note">hard disk images in <code>/testsrc/images</code> and the KVM base images in <code>/testsrc/kvm_images</code></span>
+    </div>
+    <div data-sec="disks">
+      <div class="sec-actions">
+        <span class="view-switch-label">Platform</span><select id="disks-plat" onchange="renderDisks()"></select>
+        <input type="search" id="disks-q" placeholder="filter by name" oninput="renderDisks()">
+        <a href="#" class="sec-link" onclick="loadStore(true); return false;">reread</a>
+      </div>
+      <div class="sec-body" id="disks-out"></div>
+    </div>
+  </div>
+
+  <!-- Media & programs -->
+  <div class="st-pane" data-tab="media">
+    <div class="test-plan-head">
+      <button type="button" class="sec-toggle" data-sec-toggle="media-lib" onclick="toggleSec('media-lib')" title="show / hide this section">▼</button>
+      <span class="view-switch-label">Media Library</span>
+      <span class="test-plan-note">whole images copied into <code id="ml-root">/testsrc/images</code> over SMB, subdirs are fine;
+        floppies are exported into a project as its own copy, ISOs and hard disks are referenced in place</span>
+    </div>
+    <div data-sec="media-lib">
+      <div class="sec-actions">
+        <span class="view-switch-label">Kind</span>
+        <select id="ml-filter" onchange="renderMedia()">
+          <option value="">all kinds</option>
+          <option value="floppy">floppies</option>
+          <option value="iso">ISOs</option>
+          <option value="hdd">hard disks</option>
+        </select>
+        <span class="view-switch-label">Platform</span><select id="ml-plat" onchange="renderMedia(); renderFiles();"></select>
+        <a href="#" class="sec-link" onclick="scanMedia(); return false;" title="pick up new files and mark removed ones missing">rescan</a>
+      </div>
+      <div class="sec-body" id="ml-list"><span class="test-plan-note">loading…</span></div>
+    </div>
+
+    <div class="test-plan-head">
+      <button type="button" class="sec-toggle" data-sec-toggle="media-files" onclick="toggleSec('media-files')" title="show / hide this section">▼</button>
+      <span class="view-switch-label">Programs and other files</span>
+      <span class="test-plan-note">archives, installers and program folders in <code>/testsrc/images</code> that are not disk or ISO
+        images; the platform is a guess from the name</span>
+    </div>
+    <div data-sec="media-files" class="sec-body"><div id="files-out"></div></div>
+  </div>
+
+  <!-- Build objects -->
+  <div class="st-pane" data-tab="builds">
+    <div class="test-plan-head">
+      <button type="button" class="sec-toggle" data-sec-toggle="builds" onclick="toggleSec('builds')" title="show / hide this section">▼</button>
+      <span class="view-switch-label">Build objects</span>
+      <span class="test-plan-note">files registered by testlists into <code>/testsrc/build_store</code>: slot builds, release zips and
+        the tool outputs other testlists borrow</span>
+    </div>
+    <div data-sec="builds">
+      <div class="sec-actions">
+        <input type="search" id="builds-q" placeholder="container, testlist, output or file" oninput="renderBuilds()">
+        <select id="builds-type" onchange="renderBuilds()">
+          <option value="">builds and tools</option><option value="build">builds</option><option value="tool">tool outputs</option></select>
+        <label class="inline"><input type="checkbox" id="builds-hidden" onchange="renderBuilds()"> show hidden</label>
+        <label class="inline"><input type="checkbox" id="builds-missing" onchange="renderBuilds()"> only missing files</label>
+        <span id="builds-sum" class="test-plan-note"></span>
+      </div>
+      <div class="sec-body" id="builds-out"></div>
+    </div>
+  </div>
+
+  <!-- Disk builder -->
+  <div class="st-pane" data-tab="builder">
+    <div class="test-plan-head">
+      <button type="button" class="sec-toggle" data-sec-toggle="mk" onclick="toggleSec('mk')" title="show / hide this section">▼</button>
+      <span class="view-switch-label">Make a new disk</span>
+      <span class="test-plan-note">a FAT disk saved into a project; a bootable hard disk gets <code>C:\DOS</code>, and the ticked artifacts
+        are stuffed into it</span>
+    </div>
+    <div data-sec="mk" class="sec-body">
+      <div class="form-row">
+        <label style="flex:2; min-width:220px;">Project
+          <select id="mk-proj"><option value="">select project</option></select></label>
+        <label>Disk name <input id="mk-name" placeholder="newdisk.img"></label>
+        <label style="flex:0 0 110px;">Media
+          <select id="mk-media" onchange="mkMediaChange()"><option value="hdd">hard disk</option><option value="floppy">floppy</option></select></label>
+        <label style="flex:0 0 90px;">FAT
+          <select id="mk-fat"><option value="">auto</option><option value="12">FAT12</option><option value="16">FAT16</option></select></label>
+        <label id="mk-size-hdd" style="flex:0 0 100px;">Size, MB <input id="mk-size-mb" type="number" min="1" value="32"></label>
+        <label id="mk-size-flop" style="flex:0 0 120px; display:none;">Floppy size
+          <select id="mk-size-kb">
+            <option value="360">360 KB</option><option value="720">720 KB</option><option value="1200">1.2 MB</option>
+            <option value="1440" selected>1.44 MB</option><option value="2880">2.88 MB</option>
+          </select></label>
+      </div>
+      <div class="btn-row"><span class="view-switch-label">Artifacts</span><span id="mk-artifacts" class="btn-row" style="margin:0;"></span></div>
+      <div class="btn-row" id="mk-bootprio-wrap" style="display:none;">
+        <span class="view-switch-label" title="only one artifact can own C:\CONFIG.SYS and C:\AUTOEXEC.BAT">Boot config from</span>
+        <span id="mk-bootprio" class="btn-row" style="margin:0;"></span>
+      </div>
+      <div class="btn-row">
+        <label class="inline"><input type="checkbox" id="mk-boot"> bootable DOS, hard disk only</label>
+        <label class="inline"><input type="checkbox" id="mk-src"> empty <code>src/</code> dir</label>
+        <label class="inline"><input type="checkbox" id="mk-ow"> overwrite if it exists</label>
+        <button type="button" onclick="createDisk()">Create disk</button>
+      </div>
+    </div>
+
+    <div class="test-plan-head">
+      <button type="button" class="sec-toggle" data-sec-toggle="arts" onclick="toggleSec('arts')" title="show / hide this section">▼</button>
+      <span class="view-switch-label">Artifacts</span>
+      <span class="test-plan-note">DOS directory trees captured from a disk, such as <code>C:\WATCOM</code>, to stuff into other disks</span>
+    </div>
+    <div data-sec="arts">
+      <div class="sec-actions"><a href="#" class="sec-link" onclick="toggleEl('cap-form'); return false;">+ capture an artifact</a></div>
+      <div class="sec-body">
+        <div id="cap-form" hidden>
+          <div class="form-row">
+            <label style="flex:2; min-width:220px;">Source disk image <select id="cap-src"><option value="">select image</option></select></label>
+            <label>DOS dir, under C:\ <input id="cap-dosdir" placeholder="WATCOM"></label>
+            <label>Artifact name <input id="cap-name" placeholder="watcom"></label>
+            <label>Inject dest, default the DOS dir <input id="cap-dest" placeholder="WATCOM"></label>
+          </div>
+          <div class="form-row"><label style="flex:3;">Description <input id="cap-desc" placeholder="OpenWatcom 2.0 full install tree"></label></div>
+          <div class="btn-row">
+            <label class="inline"><input type="checkbox" id="cap-ow"> overwrite if it exists</label>
+            <button type="button" onclick="captureArtifact()">Capture</button>
+          </div>
+        </div>
+        <div id="art-list"><span class="test-plan-note">loading…</span></div>
+      </div>
+    </div>
+
+    <div class="test-plan-head">
+      <button type="button" class="sec-toggle" data-sec-toggle="edit" onclick="toggleSec('edit')" title="show / hide this section">▼</button>
+      <span class="view-switch-label">Edit an existing disk</span>
+      <span class="test-plan-note">inject more artifacts into a disk a project already has, or remove top-level dirs from it</span>
+    </div>
+    <div data-sec="edit">
+      <div class="sec-actions">
+        <span class="view-switch-label">Disk</span>
+        <select id="disk-sel" onchange="loadDiskContents()" style="min-width:320px;"><option value="">select image</option></select>
+        <a href="#" class="sec-link" onclick="loadDiskContents(); return false;">reread</a>
+      </div>
+      <div class="sec-body">
+        <div id="disk-dirs"><span class="test-plan-note">select an image</span></div>
+        <div id="inject-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Snapshots -->
+  <div class="st-pane" data-tab="snaps">
+    <div class="test-plan-head">
+      <button type="button" class="sec-toggle" data-sec-toggle="snaps" onclick="toggleSec('snaps')" title="show / hide this section">▼</button>
+      <span class="view-switch-label">Snapshots</span>
+      <span class="test-plan-note">every snapshot store of one container, a line per testlist and VM config: QEMU savevm timelines,
+        86Box ready snapshots per VM config, and the snapshots a testlist keeps per 86Box binary</span>
+    </div>
+    <div data-sec="snaps">
+      <div class="sec-actions">
+        <span class="view-switch-label">Container</span>
+        <select id="snap-container" onchange="loadSnapSummary()" style="min-width:280px;"><option value="">loading…</option></select>
+        <span id="snap-sum" class="test-plan-note"></span>
+      </div>
+      <div class="sec-body" id="snap-summary"></div>
+    </div>
+
+    <div id="snap-reg" hidden>
+      <div class="test-plan-head">
+        <button type="button" class="sec-toggle" data-sec-toggle="snap-detail" onclick="toggleSec('snap-detail')" title="show / hide this section">▼</button>
+        <span class="view-switch-label">Timeline of <span id="snap-test-label"></span></span>
+        <span class="test-plan-note">the live set in <code>&lt;testlist&gt;_snapscurrent/</code>, which the next Play resumes from, and earlier
+          sets in <code>&lt;testlist&gt;_snapsarchive/&lt;run_id&gt;/</code>; disk Δ is what the guest wrote since the previous snapshot</span>
+      </div>
+      <div data-sec="snap-detail">
+        <div class="sec-actions">
+          <label class="inline"><input type="checkbox" id="snap-changed" onchange="loadSnaps()"> only snapshots whose disk changed</label>
+          <a href="#" class="sec-link" onclick="closeSnaps(); return false;">close</a>
+        </div>
+        <div class="sec-body" id="snap-out"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="db-status"></div>
+</div>
+
+<script>
+let ARTIFACTS = [], IMAGES = [], MEDIA = [], PROJECTS = [], TESTS = [];
+let STORE = {objects: [], usage: [], counts: {}};
+let SNAP_TEST = "";
+const ROW_CAP = 400;
+const ML_OPEN = new Set();   // media ids whose edit row is open; a rerender keeps them open
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function snippet(s, n) {
+  s = String(s || "").replace(/\s+/g, " ").trim();
+  return s.length > n ? s.slice(0, n) + "…" : s;
+}
+const gb = (n) => n == null ? "" : n >= 1e12 ? (n / 1e12).toFixed(2) + " TB" : n >= 1e9 ? (n / 1e9).toFixed(1) + " GB"
+                : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : n >= 1e3 ? (n / 1e3).toFixed(0) + " KB" : n + " B";
+const day = (t) => t ? new Date(t * 1000).toLocaleString([], {dateStyle: "short", timeStyle: "short"}) : "";
+const none = (s) => `<span class="test-plan-note">${s}</span>`;
+const plat = (p) => p ? `<span class="bt-plat">${esc(p)}</span>` : '<span class="bt-plat none">any</span>';
+
+function status(msg, ok) {
+  const el = document.getElementById("db-status");
+  el.textContent = msg;
+  el.className = ok ? "ok" : "err";
+}
+async function postJSON(url, body) {
+  const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  return r.json();
+}
+function toggleSec(name) {
+  const body = document.querySelector(`[data-sec="${name}"]`);
+  body.hidden = !body.hidden;
+  document.querySelector(`[data-sec-toggle="${name}"]`).classList.toggle("collapsed", body.hidden);
+}
+function toggleEl(id) { const e = document.getElementById(id); e.hidden = !e.hidden; }
+function table(cols, rows, cls) {
+  return `<table class="container-table ${cls || ""}"><colgroup>${cols.map(c => `<col${c[1] ? ` style="width:${c[1]}"` : ""}>`).join("")}</colgroup>
+    <thead><tr>${cols.map(c => `<th>${c[0]}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+// platform filter selects: the values in use, "any" for items without one
+function fillPlatSelect(id, values) {
+  const sel = document.getElementById(id), keep = sel.value;
+  const vals = [...new Set(values.map(v => v || "any"))].sort();
+  sel.innerHTML = '<option value="">all platforms</option>' + vals.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+  if (vals.includes(keep)) sel.value = keep;
+}
+const platOk = (want, p) => !want || (p || "any") === want;
+
+// ── tabs ─────────────────────────────────────────────────────────────
+function showTab(name) {
+  document.querySelectorAll("#st-tabs .view-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".st-pane").forEach(p => p.hidden = p.dataset.tab !== name);
+  if (!/snaps=/.test(location.hash) || name !== "snaps") history.replaceState(null, "", "#tab=" + name);
+}
+document.querySelectorAll("#st-tabs .view-btn").forEach(b => b.onclick = () => showTab(b.dataset.tab));
+
+// ── store inventory ──────────────────────────────────────────────────
+// sourcedir is counted in the background, one project at a time; this says how far the count is.
+function srcCount(c) {
+  const btn = (cmd, label, tip) => ` <a href="#" onclick="srcControl('${cmd}');return false" title="${tip}">${label}</a>`;
+  const projLink = ` <a href="#" onclick="toggleSrcProjects();return false" title="size of each project folder">${SRC_OPEN ? "hide projects" : "projects"}</a>`;
+  const prog = `${c.done}/${c.of || "?"}`;
+  const pause = btn("pause", "pause", "hold the scan where it is"),
+        stop = btn("stop", "stop", "end the scan; it stays off until start"),
+        start = (label, tip) => btn("start", label, tip);
+  let line;
+  if (c.state === "counting") line = `<span class="test-plan-note" title="${esc(c.current || "")}">counting ${prog}</span>${pause}${stop}`;
+  else if (c.state === "paused") line = `<span class="test-plan-note">paused at ${prog}</span>${start("resume", "go on with the scan")}${stop}`;
+  else if (c.state === "stopped") line = `<span class="test-plan-note">stopped${c.finished ? "" : " at " + prog}</span>${start("start", "start the scan again; an unfinished pass resumes")}`;
+  else if (c.state === "done") line = `<span class="test-plan-note" title="on ${esc(c.host || "")}">${srcAgo(c.finished)}</span>${start("recount", "count sourcedir again in the background")}`;
+  else line = `<span class="test-plan-note">not counted</span>${start("start", "count sourcedir in the background")}`;
+  return `<br>${line}${projLink}`;
+}
+async function srcControl(command) {
+  const j = await postJSON("/api/v1/store/sourcedir/control", {command});
+  if (j.error) { alert(j.error.message); return; }
+  const r = await (await fetch("/api/v1/store?kind=builds")).json();
+  if (r.data) { STORE.usage = r.data.usage; renderUsage(); pollSrcCount(); }
+  if (SRC_OPEN) loadSrcProjects();
+}
+function srcAgo(t) {
+  if (!t) return "";
+  const m = Math.round((Date.now() / 1000 - t) / 60);
+  return m < 90 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+}
+
+// Per-project sizes of sourcedir, opened from the sourcedir usage row; each project can be rescanned on its own.
+let SRC_OPEN = false, srcProjPoll = null;
+function toggleSrcProjects() {
+  SRC_OPEN = !SRC_OPEN;
+  document.getElementById("st-src").hidden = !SRC_OPEN;
+  renderUsage();
+  if (SRC_OPEN) loadSrcProjects();
+}
+async function loadSrcProjects() {
+  const el = document.getElementById("st-src");
+  try {
+    const j = await (await fetch("/api/v1/store/sourcedir")).json();
+    if (j.error) throw new Error(j.error.message);
+    const ps = j.data.projects, total = ps.reduce((a, p) => a + (p.bytes || 0), 0);
+    const rows = ps.map(p => {
+      const cs = j.data.count.state;
+      const busy = cs === "stopped" ? "" : p.state === "scanning" ? none(cs === "paused" ? "paused" : "scanning…")
+        : p.state === "queued" ? none("queued") : "";
+      return `<tr><td><b>${esc(p.name)}</b></td>
+        <td class="num">${p.bytes == null ? none("not counted") : gb(p.bytes)}</td>
+        <td class="num">${p.bytes ? (100 * p.bytes / total).toFixed(1) + "%" : ""}</td>
+        <td class="num">${p.files == null ? "" : p.files.toLocaleString()}</td>
+        <td>${p.at ? srcAgo(p.at) : ""}</td>
+        <td>${busy || (cs === "stopped" ? "" : `<a href="#" onclick="srcRescan('${esc(p.name)}');return false" title="scan this project folder again in the background">rescan</a>`)}</td></tr>`;
+    }).join("");
+    el.innerHTML = `<p class="test-plan-note">${ps.length} project folders in <code>/testsrc/sourcedir</code>, largest first, ${gb(total)} in all.</p>`
+      + table([["Project", "30%"], ["Size", "12%"], ["Share", "8%"], ["Files", "12%"], ["Scanned", "14%"], ["", ""]], rows);
+    clearTimeout(srcProjPoll);
+    if (SRC_OPEN && (j.data.count.state === "counting" || ps.some(p => p.state)))
+      srcProjPoll = setTimeout(loadSrcProjects, 10000);
+  } catch (e) {
+    el.innerHTML = `<span class="bt-msg error">${esc(e.message)}</span>`;
+  }
+}
+async function srcRescan(name) {
+  const r = await fetch(`/api/v1/store/sourcedir/${encodeURIComponent(name)}/rescan`, {method: "POST"});
+  const j = await r.json();
+  if (j.error) alert(j.error.message);
+  loadSrcProjects();
+}
+// While the count runs, reread only the usage rows every 20 s so the progress moves.
+let srcPoll = null;
+function pollSrcCount() {
+  const src = (STORE.usage || []).find(u => u.store === "sourcedir");
+  if (srcPoll || !src || !src.count || src.count.state !== "counting") return;
+  srcPoll = setTimeout(async () => {
+    srcPoll = null;
+    try {
+      const j = await (await fetch("/api/v1/store?kind=builds")).json();
+      if (j.data) { STORE.usage = j.data.usage; renderUsage(); }
+    } catch (e) {}
+    pollSrcCount();
+  }, 20000);
+}
+function renderUsage() {
+  const rows = STORE.usage.map(u => {
+    const fs = u.fs;
+    if (!fs) return `<tr><td><b>${esc(u.store)}</b></td><td><code>${esc(u.path)}</code></td><td colspan="5">${none("not mounted")}</td></tr>`;
+    const mine = Math.min(100, 100 * u.bytes / fs.total), other = Math.max(0, 100 * fs.used / fs.total - mine);
+    return `<tr><td><b>${esc(u.store)}</b></td><td><code>${esc(u.path)}</code></td><td class="num">${u.objects}${u.count ? " projects" : ""}</td>
+      <td class="num">${gb(u.bytes)}${u.count ? srcCount(u.count) : ""}</td>
+      <td><div class="usage-bar" title="this store ${gb(u.bytes)}, rest of the filesystem ${gb(fs.used - u.bytes)}, free ${gb(fs.free)}">
+        <span class="mine" style="width:${mine}%"></span><span class="other" style="width:${other}%"></span></div></td>
+      <td class="num">${gb(fs.free)}</td><td class="num">${gb(fs.total)}, ${(100 * fs.used / fs.total).toFixed(0)}% used</td></tr>`;
+  }).join("");
+  document.getElementById("st-usage").innerHTML = table([["Store", "12%"], ["Path", "22%"], ["Objects", "8%"], ["Held", "10%"],
+    ["", ""], ["Free", "10%"], ["Filesystem", "16%"]], rows);
+  for (const k of ["disks", "media", "builds"])
+    document.getElementById("n-" + k).textContent = STORE.counts[k] ?? "";
+}
+
+function fileLink(o) {
+  return o.missing || o.type === "folder" ? "" :
+    `<a href="/api/v1/store/file?store=${encodeURIComponent(o.store)}&path=${encodeURIComponent(o.rel_path)}">download</a>`;
+}
+
+function renderDisks() {
+  const q = document.getElementById("disks-q").value.toLowerCase(), want = document.getElementById("disks-plat").value;
+  const rows = STORE.objects.filter(o => o.kind === "disks" && platOk(want, o.platform)
+    && (!q || (o.rel_path + " " + o.name + " " + o.description).toLowerCase().includes(q)));
+  document.getElementById("disks-out").innerHTML = !rows.length ? none("no disks") :
+    table([["Store", "10%"], ["File", "30%"], ["Type", "7%"], ["Platform", "8%"], ["Description", ""], ["Size", "8%"],
+           ["Modified", "12%"], ["", "7%"]],
+      rows.map(o => `<tr class="${o.missing ? "bt-missing" : ""}"><td>${esc(o.store)}</td>
+        <td title="${esc(o.rel_path)}">${o.missing ? "✕ " : ""}<code>${esc(o.rel_path)}</code></td>
+        <td><span class="bt-plat">${esc(o.type)}</span>${o.unindexed ? ' <span class="test-plan-note" title="not in the media index yet; rescan in Media &amp; programs">new</span>' : ""}</td>
+        <td>${plat(o.platform)}</td><td title="${esc(o.description)}">${esc(o.description)}</td><td class="num">${gb(o.size)}</td>
+        <td>${esc(day(o.mtime))}</td><td>${fileLink(o)}</td></tr>`).join(""));
+}
+
+function renderFiles() {
+  const want = document.getElementById("ml-plat").value;
+  const rows = STORE.objects.filter(o => o.kind === "media" && o.media_id == null && !o.unindexed && platOk(want, o.platform));
+  document.getElementById("files-out").innerHTML = !rows.length ? none("none") :
+    table([["File", "40%"], ["Type", "14%"], ["Platform", "9%"], ["Size", "9%"], ["Modified", "14%"], ["", ""]],
+      rows.map(o => `<tr><td title="${esc(o.rel_path)}"><code>${esc(o.rel_path)}${o.type === "folder" ? "/" : ""}</code></td>
+        <td><span class="bt-plat">${esc(o.type)}</span>${o.files != null ? " " + o.files + " files" : ""}</td><td>${plat(o.platform)}</td>
+        <td class="num">${gb(o.size)}</td><td>${esc(day(o.mtime))}</td><td>${fileLink(o)}</td></tr>`).join(""));
+}
+
+function renderBuilds() {
+  const q = document.getElementById("builds-q").value.toLowerCase();
+  const type = document.getElementById("builds-type").value;
+  const hid = document.getElementById("builds-hidden").checked, miss = document.getElementById("builds-missing").checked;
+  const rows = STORE.objects.filter(o => o.kind === "builds" && (!type || o.type === type) && (hid || !o.hidden)
+    && (!miss || o.missing)
+    && (!q || [o.container, o.test_id, o.name, o.filename, o.variant, o.label].join(" ").toLowerCase().includes(q)));
+  const seen = new Set(); let bytes = 0;
+  for (const o of rows) if (!o.missing && !seen.has(o.rel_path)) { seen.add(o.rel_path); bytes += o.size; }
+  document.getElementById("builds-sum").textContent = `${rows.length} shown, ${gb(bytes)} on disk`;
+  const tl = (t) => (t || "").split(".").pop().replace(/^__testlist__/, "");
+  document.getElementById("builds-out").innerHTML = !rows.length ? none("none") :
+    table([["#", "4%"], ["Kind", "6%"], ["Container", "15%"], ["Testlist", "15%"], ["Output", "13%"], ["File", ""], ["Slot", "4%"],
+           ["Platform", "8%"], ["Size", "7%"], ["Registered", "10%"], ["Report", "6%"]],
+      rows.slice(0, ROW_CAP).map(o => `<tr class="${o.missing ? "bt-missing" : o.hidden ? "bt-hidden" : ""}">
+        <td class="num">${esc(o.type === "build" ? o.num ?? o.id : "t" + o.id)}</td>
+        <td title="${o.system ? "system install" : ""}${o.hidden ? " hidden" : ""}">${esc(o.type)}</td>
+        <td title="${esc(o.container)}"><a href="/test/${encodeURIComponent(o.container)}">${esc(o.container)}</a></td>
+        <td title="${esc(o.variant || "")}">${esc(tl(o.test_id))}</td><td title="${esc(o.label || o.name || "")}">${o.download && !o.missing ? `<a href="${esc(o.download)}">${esc(o.label || o.name || "")}</a>` : esc(o.label || o.name || "")}</td>
+        <td title="${esc(o.rel_path)}">${o.missing ? '<span title="stored file is gone">✕ </span>' : ""}<code>${esc(o.filename || "")}</code></td>
+        <td>${esc(o.slot || "")}</td><td>${o.target || o.platform ? `<span class="bt-plat">${esc(o.target || o.platform)}</span>` : ""}</td>
+        <td class="num">${gb(o.size)}</td><td>${esc(day(o.created_at))}</td>
+        <td>${o.report ? `<a href="${esc(o.report)}" target="_blank">report</a>` : ""}</td></tr>`).join("")) +
+    (rows.length > ROW_CAP ? none(`first ${ROW_CAP} of ${rows.length}; filter to narrow`) : "");
+}
+
+async function loadStore(refresh) {
+  try {
+    const j = await (await fetch("/api/v1/store" + (refresh ? "?refresh=1" : ""))).json();
+    if (j.error) throw new Error(j.error.message);
+    STORE = j.data;
+    fillPlatSelect("disks-plat", STORE.objects.filter(o => o.kind === "disks").map(o => o.platform));
+    fillPlatSelect("ml-plat", STORE.objects.filter(o => o.kind === "media").map(o => o.platform));
+    renderUsage(); renderDisks(); renderFiles(); renderBuilds();
+    if (MEDIA.length) renderMedia();
+    pollSrcCount();
+  } catch (e) {
+    document.getElementById("st-usage").innerHTML = `<span class="bt-msg error">${esc(e.message)}</span>`;
+  }
+}
+
+// ── disk builder: artifacts and disks ────────────────────────────────
+async function loadArtifacts() {
+  const j = await (await fetch("/api/list_artifacts")).json();
+  ARTIFACTS = j.artifacts || [];
+  renderArtifacts(); renderInjectList(); renderArtifactChecks();
+}
+function hasBootfiles(a) { return a.bootfiles && a.bootfiles.length; }
+
+function renderArtifacts() {
+  const el = document.getElementById("art-list");
+  if (!ARTIFACTS.length) { el.innerHTML = none("no artifacts captured yet"); return; }
+  el.innerHTML = table([["Name", "14%"], ["Inject to", "12%"], ["Files", "6%"], ["Size", "8%"], ["Captured from", "22%"],
+                        ["Boot cfg", "10%"], ["Description", ""]],
+    ARTIFACTS.map(a => `<tr class="${a._tarball_exists ? "" : "bt-missing"}"><td><b>${esc(a.name)}</b></td>
+      <td><code>C:\\${esc(a.dest)}</code></td><td class="num">${esc(a.file_count || "")}</td>
+      <td class="num">${a._tarball_exists ? gb(a._tarball_size) : "no tarball"}</td>
+      <td title="${esc((a.captured_from || "") + " " + (a.captured_at || ""))}">${esc(a.captured_from || "")}${a.captured_dos_dir ? ` <code>C:\\${esc(a.captured_dos_dir)}</code>` : ""}</td>
+      <td>${hasBootfiles(a) ? esc(a.bootfiles.join(", ")) : ""}</td>
+      <td title="${esc(a.description || "")}">${esc(a.description || "")}</td></tr>`).join(""));
+}
+
+async function loadImages() {
+  const j = await (await fetch("/api/list_disk_images")).json();
+  IMAGES = (j.images || []).filter(i => i.exists);
+  const opts = '<option value="">select image</option>' +
+    IMAGES.map(i => `<option value="${esc(i.path)}">${esc(i.project)}/${esc(i.filename)}, ${esc(i.size_mb)} MB</option>`).join("");
+  document.getElementById("disk-sel").innerHTML = opts;
+  document.getElementById("cap-src").innerHTML = opts;
+}
+
+async function loadDiskContents() {
+  const path = document.getElementById("disk-sel").value;
+  const el = document.getElementById("disk-dirs");
+  if (!path) { el.innerHTML = none("select an image"); renderInjectList(); return; }
+  el.innerHTML = none("reading…");
+  const j = await (await fetch("/api/disk_toplevel?path=" + encodeURIComponent(path))).json();
+  if (j.status !== "ok") { el.innerHTML = `<span class="bt-msg error">${esc(j.message)}</span>`; return; }
+  el.innerHTML = !j.dirs.length ? none("the disk has no top-level dirs") :
+    table([["Top-level dir on the disk", ""], ["", "12%"]],
+      j.dirs.map(d => `<tr><td><code>C:\\${esc(d)}</code></td>
+        <td><button type="button" class="danger" onclick="removeDir('${esc(d)}')">Remove</button></td></tr>`).join(""));
+  renderInjectList();
+}
+
+function renderInjectList() {
+  const el = document.getElementById("inject-list");
+  if (!document.getElementById("disk-sel").value || !ARTIFACTS.length) { el.innerHTML = ""; return; }
+  el.innerHTML = table([["Artifact to inject", "30%"], ["Into", ""], ["", "28%"]],
+    ARTIFACTS.map(a => `<tr><td><b>${esc(a.name)}</b></td><td><code>C:\\${esc(a.dest)}</code></td><td>
+      ${hasBootfiles(a) ? `<label class="inline"><input type="checkbox" id="applybf-${esc(a.name)}"> apply ${esc(a.bootfiles.join("/"))}</label>` : ""}
+      <button type="button" ${a._tarball_exists ? "" : "disabled"} onclick="injectArtifact('${esc(a.name)}')">Inject</button></td></tr>`).join(""));
+}
+
+async function injectArtifact(name) {
+  const path = document.getElementById("disk-sel").value;
+  if (!path) { status("Select a target disk image first.", false); return; }
+  const bfBox = document.getElementById("applybf-" + name);
+  status("Injecting " + name + "…", true);
+  const j = await postJSON("/api/inject_artifact", {name, hdd_img_path: path, apply_bootfiles: !!(bfBox && bfBox.checked)});
+  status(j.message, j.status === "ok");
+  if (j.status === "ok") loadDiskContents();
+}
+
+async function removeDir(dest) {
+  const path = document.getElementById("disk-sel").value;
+  if (!confirm("Delete C:\\" + dest + " from the disk image?")) return;
+  status("Removing C:\\" + dest + "…", true);
+  const j = await postJSON("/api/remove_from_disk", {dest, hdd_img_path: path});
+  status(j.message, j.status === "ok");
+  if (j.status === "ok") loadDiskContents();
+}
+
+async function captureArtifact() {
+  const body = {
+    name: document.getElementById("cap-name").value.trim(),
+    source_img: document.getElementById("cap-src").value,
+    dos_dir: document.getElementById("cap-dosdir").value.trim(),
+    dest: document.getElementById("cap-dest").value.trim() || undefined,
+    description: document.getElementById("cap-desc").value.trim(),
+    overwrite: document.getElementById("cap-ow").checked,
+  };
+  if (!body.name || !body.source_img || !body.dos_dir) { status("Need a source image, DOS dir, and artifact name.", false); return; }
+  status("Capturing " + body.name + "; large trees take a while…", true);
+  const j = await postJSON("/api/capture_artifact", body);
+  status(j.message, j.status === "ok");
+  if (j.status === "ok") loadArtifacts();
+}
+
+function mkMediaChange() {
+  const floppy = document.getElementById("mk-media").value === "floppy";
+  document.getElementById("mk-size-hdd").style.display  = floppy ? "none" : "";
+  document.getElementById("mk-size-flop").style.display = floppy ? "" : "none";
+  const boot = document.getElementById("mk-boot");
+  boot.disabled = floppy;
+  if (floppy) boot.checked = false;
+}
+
+function renderArtifactChecks() {
+  const el = document.getElementById("mk-artifacts");
+  const usable = ARTIFACTS.filter(a => a._tarball_exists);
+  if (!usable.length) { el.innerHTML = none("none captured yet"); return; }
+  el.innerHTML = usable.map(a => `<label class="inline" title="into C:\\${esc(a.dest)}${hasBootfiles(a) ? ", carries " + esc(a.bootfiles.join(", ")) : ""}">
+      <input type="checkbox" class="mk-art" value="${esc(a.name)}" onchange="renderBootPriority()"> ${esc(a.name)}</label>`).join("");
+  renderBootPriority();
+}
+
+// Among the ticked artifacts that carry root boot config, pick which one's CONFIG.SYS and AUTOEXEC.BAT win, or none.
+function renderBootPriority() {
+  const checked = Array.from(document.querySelectorAll(".mk-art:checked")).map(c => c.value);
+  const eligible = ARTIFACTS.filter(a => checked.includes(a.name) && hasBootfiles(a));
+  const wrap = document.getElementById("mk-bootprio-wrap");
+  const el = document.getElementById("mk-bootprio");
+  if (!eligible.length) { wrap.style.display = "none"; el.innerHTML = ""; return; }
+  wrap.style.display = "";
+  const prev = (document.querySelector('input[name=mk-bootprio]:checked') || {}).value;
+  const sel = eligible.some(a => a.name === prev) ? prev : "";
+  const opts = [{name: "", label: "none, keep the disk's own"}].concat(eligible.map(a => ({name: a.name, label: a.name})));
+  el.innerHTML = opts.map(o => `<label class="inline"><input type="radio" name="mk-bootprio" value="${esc(o.name)}"
+      ${o.name === sel ? "checked" : ""}> ${esc(o.label)}</label>`).join("");
+}
+
+async function loadProjects() {
+  const j = await (await fetch("/api/list_projects")).json();
+  PROJECTS = j.projects || [];
+  document.getElementById("mk-proj").innerHTML = projectOptions();
+  if (MEDIA.length) renderMedia();   // export selects need the project list
+}
+function projectOptions() {
+  return '<option value="">select project</option>' +
+    PROJECTS.map(p => `<option value="${esc(p.testlist)}">${esc(p.name)}</option>`).join("");
+}
+
+async function createDisk() {
+  const media = document.getElementById("mk-media").value;
+  const body = {
+    testlist_path: document.getElementById("mk-proj").value,
+    disk_name: document.getElementById("mk-name").value.trim(),
+    media,
+    fat_bits: document.getElementById("mk-fat").value || null,
+    bootable: document.getElementById("mk-boot").checked,
+    make_src_dir: document.getElementById("mk-src").checked,
+    overwrite: document.getElementById("mk-ow").checked,
+  };
+  if (media === "floppy") body.size_kb = parseInt(document.getElementById("mk-size-kb").value, 10);
+  else body.size_mb = parseInt(document.getElementById("mk-size-mb").value, 10);
+  if (!body.testlist_path || !body.disk_name) { status("Pick a project and enter a disk name.", false); return; }
+  const artifacts = Array.from(document.querySelectorAll(".mk-art:checked")).map(c => c.value);
+  const bootPrio = (document.querySelector('input[name=mk-bootprio]:checked') || {}).value || "";
+  status("Creating disk " + body.disk_name + "…", true);
+  const j = await postJSON("/api/create_disk", body);
+  if (j.status !== "ok") { status(j.message, false); return; }
+  // stuff the ticked artifacts in; only the boot-config pick applies its root CONFIG.SYS and AUTOEXEC.BAT
+  let log = j.message;
+  for (const name of artifacts) {
+    status(log + "\nInjecting " + name + "…", true);
+    const ij = await postJSON("/api/inject_artifact", {name, hdd_img_path: j.path, apply_bootfiles: (name === bootPrio)});
+    log += "\n" + ij.message;
+    if (ij.status !== "ok") { status(log, false); loadImages(); return; }
+  }
+  status(log, true);
+  loadImages(); loadProjects();
+}
+
+// ── media library ────────────────────────────────────────────────────
+// Whole images dropped into /testsrc/images over SMB; the files are the source of truth, the index holds the notes.
+async function loadMedia() {
+  const j = await (await fetch("/api/list_media")).json();
+  if (j.status !== "ok") { document.getElementById("ml-list").innerHTML = `<span class="bt-msg error">${esc(j.message)}</span>`; return; }
+  MEDIA = j.media || [];
+  if (j.root) document.getElementById("ml-root").textContent = j.root;
+  renderMedia();
+}
+
+async function scanMedia() {
+  status("Scanning media library…", true);
+  const j = await postJSON("/api/scan_media", {});
+  status(j.message, j.status === "ok");
+  loadMedia();
+  loadStore(true);
+}
+
+function toggleMediaRow(id) {
+  ML_OPEN.has(id) ? ML_OPEN.delete(id) : ML_OPEN.add(id);
+  const row = document.getElementById("ml-edit-" + id);
+  if (row) row.hidden = !ML_OPEN.has(id);
+  const a = document.getElementById("ml-tog-" + id);
+  if (a) a.textContent = ML_OPEN.has(id) ? "close" : "edit";
+}
+
+function platformChoices() {
+  const s = new Set(TESTS.map(t => t.system).filter(Boolean));
+  MEDIA.forEach(m => m.platform && s.add(m.platform));
+  return [...s].sort();
+}
+
+function renderMedia() {
+  const el = document.getElementById("ml-list");
+  const kind = document.getElementById("ml-filter").value, want = document.getElementById("ml-plat").value;
+  const items = MEDIA.filter(m => (!kind || m.kind === kind) && platOk(want, m.platform));
+  if (!MEDIA.length) {
+    el.innerHTML = none(`nothing indexed yet; copy images into <code>${esc(document.getElementById("ml-root").textContent)}</code> and rescan`);
+    return;
+  }
+  if (!items.length) { el.innerHTML = none("no items match"); return; }
+  const plats = platformChoices();
+  el.innerHTML = `<datalist id="ml-plats">${plats.map(p => `<option value="${esc(p)}">`).join("")}</datalist>` +
+    table([["Name", "17%"], ["Kind", "7%"], ["Platform", "8%"], ["File", "25%"], ["Size", "8%"], ["Description", ""], ["", "6%"]],
+    items.map(m => `
+    <tr class="${m.missing ? "bt-missing" : ""}">
+      <td title="${esc(m.shortname || m.filename)}">${m.missing ? '<span title="file not found on disk">✕ </span>' : ""}${esc(m.shortname || m.filename)}</td>
+      <td><span class="bt-plat">${esc(m.kind)}</span></td>
+      <td title="${m.platform_override ? "set by hand" : "guessed from the name"}">${plat(m.platform)}</td>
+      <td title="${esc(m.rel_path)}"><code>${esc(m.rel_path)}</code></td>
+      <td class="num">${m.missing ? "missing" : esc(gb(m.size_bytes))}</td>
+      <td title="${esc(m.description || "")}">${m.description ? esc(snippet(m.description, 140)) : none("no description")}</td>
+      <td><a href="#" id="ml-tog-${m.id}" onclick="toggleMediaRow(${m.id}); return false;">${ML_OPEN.has(m.id) ? "close" : "edit"}</a></td>
+    </tr>
+    <tr class="edit-row" id="ml-edit-${m.id}" ${ML_OPEN.has(m.id) ? "" : "hidden"}><td colspan="7">
+      <div class="form-row">
+        <label>Shortname <input id="ml-sn-${m.id}" value="${esc(m.shortname || "")}" placeholder="${esc(m.filename)}"></label>
+        <label style="flex:0 0 130px;">Kind
+          <select id="ml-kind-${m.id}">
+            <option value="" ${m.kind_override ? "" : "selected"}>auto: ${esc(m.kind)}</option>
+            <option value="floppy" ${m.kind_override === "floppy" ? "selected" : ""}>floppy</option>
+            <option value="iso" ${m.kind_override === "iso" ? "selected" : ""}>iso</option>
+            <option value="hdd" ${m.kind_override === "hdd" ? "selected" : ""}>hdd</option>
+          </select></label>
+        <label style="flex:0 0 160px;" title="the container system it is for; empty goes back to the guess">Platform
+          <input id="ml-plat-${m.id}" list="ml-plats" value="${esc(m.platform_override || "")}" placeholder="guess: ${esc(m.platform_guess || "none")}"></label>
+      </div>
+      <label>Description
+        <textarea id="ml-desc-${m.id}" rows="3" placeholder="what this image is, for example: Windows 3.1 install CD, boots to setup">${esc(m.description || "")}</textarea></label>
+      <div class="btn-row"><button type="button" onclick="saveMedia(${m.id})">Save</button></div>
+      ${m.missing ? `<div class="use"><span class="test-plan-note">The file is gone from <code>${esc(m.abs_path)}</code>. The notes are kept;
+          copying the image back clears this on the next rescan.</span>
+        <div class="btn-row"><button type="button" class="danger" onclick="forgetMedia(${m.id})">Forget this item</button>
+          <span class="test-plan-note">drops the entry and its notes; nothing on disk is touched</span></div></div>`
+        : renderMediaUse(m)}
+    </td></tr>`).join(""), "paired");
+}
+
+// A floppy is copied per project, since a test writes to it; an ISO or hard disk is referenced where it sits.
+function renderMediaUse(m) {
+  if (m.kind === "floppy") {
+    return `<div class="use"><span class="view-switch-label">Export a copy into a project</span>
+        <div class="form-row">
+          <label style="flex:2;">Project <select id="ml-proj-${m.id}">${projectOptions()}</select></label>
+          <label>Save as <input id="ml-name-${m.id}" value="${esc(m.filename)}" placeholder="newfloppy.img"></label>
+        </div>
+        <div class="btn-row">
+          <label class="inline"><input type="checkbox" id="ml-ow-${m.id}"> overwrite if it exists</label>
+          <button type="button" onclick="exportMedia(${m.id})">Export</button>
+        </div></div>`;
+  }
+  return `<div class="use"><span class="view-switch-label">Referenced in place</span>
+      <span class="test-plan-note">point the testlist CONFIG at this path</span>
+      <div class="btn-row"><code id="ml-path-${m.id}">${esc(m.abs_path)}</code>
+        <button type="button" onclick="copyPath(${m.id})">Copy path</button></div>
+      ${m.kind === "iso" ? none("Shared read-only: several instances can mount it as a cdrom at once, nothing may write to it.") : ""}</div>`;
+}
+
+async function saveMedia(id) {
+  const j = await postJSON("/api/update_media", {
+    id,
+    shortname:   document.getElementById("ml-sn-" + id).value,
+    description: document.getElementById("ml-desc-" + id).value,
+    kind:        document.getElementById("ml-kind-" + id).value,
+    platform:    document.getElementById("ml-plat-" + id).value,
+  });
+  status(j.message, j.status === "ok");
+  if (j.status === "ok") { loadMedia(); loadStore(true); }
+}
+
+// Only offered on missing items: drops an index row and its notes, never a file on the share.
+async function forgetMedia(id) {
+  const m = MEDIA.find(x => x.id === id) || {};
+  if (!confirm(`Forget "${m.shortname || m.filename || id}" and its description?\n\n`
+             + `This only removes the library entry; nothing is deleted from disk. `
+             + `If the file comes back, it is indexed again as a new item without notes.`)) return;
+  const j = await postJSON("/api/forget_media", {id});
+  status(j.message, j.status === "ok");
+  loadMedia();
+}
+
+async function exportMedia(id) {
+  const proj = document.getElementById("ml-proj-" + id).value;
+  if (!proj) { status("Pick a project to export into.", false); return; }
+  status("Exporting…", true);
+  const j = await postJSON("/api/export_media", {
+    id, testlist_path: proj,
+    dest_name: document.getElementById("ml-name-" + id).value.trim(),
+    overwrite: document.getElementById("ml-ow-" + id).checked,
+  });
+  status(j.message, j.status === "ok");
+  if (j.status === "ok") loadImages();
+}
+
+async function copyPath(id) {
+  const p = document.getElementById("ml-path-" + id).textContent;
+  try {
+    await navigator.clipboard.writeText(p);
+    status("Copied: " + p, true);
+  } catch (e) {
+    status("Copy failed; select it by hand:\n" + p, false);
+  }
+}
+
+// ── snapshots: per container summary, one testlist's timeline on demand ──
+const SNAP_KIND = {qemu: "QEMU timeline", rmm_ready: "86Box ready", rmm_run: "86Box per binary"};
+
+async function loadTests() {
+  const j = await (await fetch("/api/v1/tests")).json();
+  TESTS = ((j.data || {}).tests || []);
+  const byC = {};
+  for (const t of TESTS) byC[t.container_id] = byC[t.container_id] || t.group_label || t.container_id;
+  const sel = document.getElementById("snap-container");
+  const ids = Object.keys(byC).sort((a, b) => byC[a].localeCompare(byC[b]));
+  sel.innerHTML = '<option value="">pick a container</option>' +
+    ids.map(c => `<option value="${esc(c)}">${esc(byC[c])}, ${esc(c)}</option>`).join("");
+  if (MEDIA.length) renderMedia();   // platform choices come from the containers' systems
+  // /store#snaps=<test id or module>: the testbuilder's "table" link
+  const m = /snaps=([^&]+)/.exec(location.hash);
+  if (m) {
+    const want = decodeURIComponent(m[1]);
+    const t = TESTS.find(x => x.id === want || x.module === want);
+    if (t) { sel.value = t.container_id; await loadSnapSummary(); openSnaps(t.id); showTab("snaps"); }
+  }
+}
+
+async function loadSnapSummary() {
+  const c = document.getElementById("snap-container").value;
+  const out = document.getElementById("snap-summary"), sum = document.getElementById("snap-sum");
+  sum.textContent = "";
+  if (!c) { out.innerHTML = ""; return; }
+  out.innerHTML = none("reading…");
+  try {
+    const j = await (await fetch(`/api/v1/containers/${encodeURIComponent(c)}/snaps`)).json();
+    if (j.error) throw new Error(j.error.message);
+    const d = j.data, rows = d.rows || [];
+    sum.textContent = `${d.totals.snaps} snapshots in ${d.totals.stores} stores, ${gb(d.totals.bytes)} on disk`;
+    if (!rows.length) { out.innerHTML = none("this container has no snapshot stores"); return; }
+    const tl = (id) => (id || "").split(".").pop();
+    out.innerHTML = table([["Testlist", "24%"], ["VM config", "20%"], ["Kind", "12%"], ["Snapshots", "9%"], ["Archived", "10%"],
+                           ["On disk", "9%"], ["Newest", "11%"], ["", ""]],
+      rows.map(r => `<tr><td title="${esc(r.test)}">${esc(tl(r.test)) || none("none")}</td>
+        <td title="${esc(r.dir)}">${r.vm_id ? `<code>${esc(r.vm_id)}</code>` : none("own disks")}</td>
+        <td>${esc(SNAP_KIND[r.kind] || r.kind)}${r.kind === "qemu" && !r.snapshots_enabled ? ' <span class="test-plan-note" title="CONFIG snapshots is off">off</span>' : ""}</td>
+        <td class="num">${r.snaps}${r.keys ? ` <span class="test-plan-note" title="one folder per 86Box binary">in ${r.keys}</span>` : ""}</td>
+        <td class="num">${r.kind === "qemu" ? `${r.archived_snaps} in ${r.archived_sets} set${r.archived_sets === 1 ? "" : "s"}` : ""}</td>
+        <td class="num">${gb(r.bytes)}</td><td>${esc(day(r.newest))}</td>
+        <td>${r.kind === "qemu" ? `<a href="#" onclick="openSnaps('${esc(r.test)}'); return false;">timeline</a>` : ""}</td></tr>`).join(""));
+  } catch (e) {
+    out.innerHTML = `<span class="bt-msg error">${esc(e.message)}</span>`;
+  }
+}
+
+function openSnaps(id) {
+  SNAP_TEST = id;
+  document.getElementById("snap-test-label").textContent = id.split(".").pop();
+  document.getElementById("snap-reg").hidden = false;
+  loadSnaps();
+}
+function closeSnaps() { SNAP_TEST = ""; document.getElementById("snap-reg").hidden = true; }
+
+function snapTable(set) {
+  if (!set.snaps || !set.snaps.length) return none("no snapshots");
+  return table([["#", "4%"], ["Tag", "12%"], ["Step", "30%"], ["vmstate", "8%"], ["Disk Δ", "8%"], ["Disks", ""], ["Taken", "14%"]],
+    set.snaps.map(s => {
+      const disks = Object.entries(s.disks || {}).map(([k, d]) => d.error
+          ? `<div class="bt-msg error">${esc(k)}: ${esc(d.error)}</div>`
+          : `<div title="${esc(d.fingerprint || "")}">${esc(k)}: alloc ${gb(d.allocated_bytes)}, Δ ${gb(d.changed_bytes)}${d.sha256 ? " sha " + esc(d.sha256.slice(0, 12)) : ""}</div>`).join("");
+      return `<tr class="${s.changed ? "" : "same"}">
+        <td class="num">${esc(s.id)}</td><td><code>${esc(s.tag)}</code></td>
+        <td>${esc(s.step_title || s.label || "")}<div class="test-plan-note">${esc(s.step_action || "")}, uid ${esc(s.step_uid || "")}, pos ${esc(s.plan_pos ?? "")}${s.branch > 1 ? ", branch " + esc(s.branch) : ""}</div></td>
+        <td class="num">${gb(s.vm_state_size)}</td><td class="num">${s.changed ? gb(s.changed_bytes) : "none"}</td>
+        <td>${disks}</td><td>${esc(day(s.taken_at))}<div class="test-plan-note">${esc(s.run_id || "")}</div></td></tr>`;
+    }).join(""), "snap-tbl");
+}
+
+async function loadSnaps() {
+  const id = SNAP_TEST;
+  const out = document.getElementById("snap-out");
+  if (!id) { out.innerHTML = ""; return; }
+  const q = document.getElementById("snap-changed").checked ? "?changed=1" : "";
+  out.innerHTML = none("loading…");
+  try {
+    const [cur, arc] = await Promise.all([
+      fetch(`/api/v1/tests/${encodeURIComponent(id)}/snaps${q}`).then(r => r.json()),
+      fetch(`/api/v1/tests/${encodeURIComponent(id)}/snaps/archive${q}`).then(r => r.json())]);
+    if (cur.error) throw new Error(cur.error.message);
+    const c = cur.data, a = (arc.data || {}).sets || [];
+    const st = !c.snapshots_enabled ? "snapshots are off for this testlist"
+      : !c.count ? "no saved snapshots; Play starts fresh"
+      : c.reset_snaps_on_start ? "reset_snaps_on_start is on; Play archives these and starts fresh"
+      : c.resumable ? `Play resumes at #${esc(c.snaps[c.snaps.length - 1].id)}` : "last snapshot not resumable; Play archives and starts fresh";
+    const link = (r) => r ? ` <a href="${esc(r)}" target="_blank">report</a>` : "";
+    let html = `<div class="test-plan-head"><span class="view-switch-label">Current</span><span>${st}${link(c.report)}</span>
+        <span class="test-plan-note"><code>${esc(c.current_dir)}</code>${c.run_id ? ", started by " + esc(c.run_id) : ""}</span></div>${snapTable(c)}`;
+    html += a.length ? a.map(s => `<div class="test-plan-head"><span class="view-switch-label">Archived ${esc(s.run_id)}</span>
+        <span>${esc(day(s.archived_at))}${s.reason ? ", " + esc(s.reason) : ""}${link(s.report)}</span>
+        <span class="test-plan-note"><code>${esc(s.dir)}</code></span></div>${snapTable(s)}`).join("")
+      : none(`no archived sets in <code>${esc((arc.data || {}).archive_dir || "")}</code>`);
+    out.innerHTML = html;
+  } catch (e) {
+    out.innerHTML = `<span class="bt-msg error">${esc(e.message)}</span>`;
+  }
+}
+
+{
+  const m = /tab=(\w+)/.exec(location.hash);
+  showTab(/snaps=/.test(location.hash) ? "snaps" : m ? m[1] : "disks");
+}
+loadStore();
+loadArtifacts();
+loadImages();
+loadProjects();
+loadMedia();
+mkMediaChange();
+loadTests();
+</script>
+{% endblock %}

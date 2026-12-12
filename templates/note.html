@@ -1,0 +1,221 @@
+{% extends "base.html" %}
+
+{% block content %}
+<style>
+  #nd { max-width:1100px; }
+  #nd .crumb { margin-bottom:6px; }
+  #nd h2 { margin:4px 0 10px; }
+  #nd h2 .nid { color:var(--muted, #777); font-weight:normal; font-size:1rem; }
+  #nd .bar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+  #nd .bar button, #nd .edit-only input, #nd .edit-only select, #nd .edit-only textarea,
+  #nd .addc button, #nd .addc textarea { font-size:1rem; padding:3px 6px; }
+  #nd .fields { border-collapse:collapse; margin-bottom:14px; }
+  #nd .fields th { text-align:right; color:var(--th-text, #666); font-weight:normal; padding:3px 12px 3px 0; vertical-align:top; white-space:nowrap; }
+  #nd .fields td { padding:3px 0; vertical-align:top; }
+  #nd .fields input, #nd .fields textarea { width:100%; min-width:360px; box-sizing:border-box; }
+  #nd .edit-only { display:none; }
+  #nd.editing .edit-only { display:revert; }
+  #nd.editing .view-only { display:none; }
+  #nd textarea.big { width:100%; box-sizing:border-box; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:10px; font-size:0.85rem; background:var(--surface2, #eee); }
+  .k-action { background:var(--bad-bg, #fde8e4); color:var(--danger, #a12a14); } .k-review { background:var(--info-bg, #e6efff); color:var(--info, #1a4fa8); }
+  .s-pending, .s-open { background:var(--warn-bg, #fff2cc); } .s-approved { background:var(--ok-bg, #dff3df); } .s-executed, .s-done, .s-resolved { background:var(--surface2, #e8e8e8); color:var(--th-text, #666); }
+  .s-rejected, .s-failed { background:var(--bad-bg, #f9d6d0); }
+  .cmt { border:1px solid var(--border, #ddd); border-radius:6px; margin-bottom:10px; }
+  .cmt.hl { border-color:var(--info, #1a5fd4); box-shadow:0 0 0 1px var(--info, #1a5fd4); }
+  .cmt .ch { display:flex; gap:10px; align-items:baseline; padding:5px 10px; background:var(--surface, #fafafa);
+    border-bottom:1px solid var(--border-soft, #e2e2e2); border-radius:6px 6px 0 0; font-size:0.9rem; }
+  .cmt .ch .num a { font-weight:600; text-decoration:none; }
+  .cmt .ch .who { font-weight:600; }
+  .cmt .ch .at { color:var(--muted, #777); }
+  .cmt .ch .sp { flex:1; }
+  .cmt pre { margin:0; padding:8px 10px; white-space:pre-wrap; word-break:break-word; font-family:inherit; }
+  .ev { color:var(--muted, #777); font-size:0.85rem; margin:-4px 0 10px 12px; }
+  #nd pre.box { background:var(--surface2, #f5f5f5); border:1px solid var(--border, #e2e2e2); border-radius:4px; padding:6px;
+    white-space:pre-wrap; max-height:320px; overflow:auto; font-size:0.85rem; margin:6px 0; }
+  #nd .addc { margin-top:14px; }
+  #nd .addc .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:6px; }
+  #nd-err { color:var(--danger, #b02a1a); margin-bottom:8px; }
+  #nd-ok { color:var(--success, #2a8a3a); margin-left:6px; }
+  .meta { color:var(--muted, #777); font-size:0.9rem; }
+</style>
+
+<div id="nd">
+  <div class="crumb"><a href="/notes">← Notes &amp; review queue</a></div>
+  <div id="nd-err"></div>
+  <div id="nd-main"><div class="meta">loading…</div></div>
+</div>
+
+<script>
+const NID = {{ nid|tojson }};
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const when = t => t ? new Date(t * 1000).toLocaleString() : "";
+const STATUSES = {note: ["open", "archived"], review: ["open", "ack", "resolved", "wontfix"]};
+let IT = null, ME = null;
+
+async function api(method, path, body) {
+  const r = await fetch(path, {method, headers: {"Content-Type": "application/json"},
+                               body: body === undefined ? undefined : JSON.stringify(body)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error((j.error && j.error.message) || r.statusText);
+  return j.data;
+}
+function showErr(e) { $("nd-err").textContent = e ? String(e.message || e) : ""; }
+
+function refLink(r) {
+  const v = esc(r.value);
+  if (r.type === "test") return `<a href="/testbuilder/${v}">test:${v}</a>`;
+  if (r.type === "url") return `<a href="${v}" target="_blank">${v}</a>`;
+  return `${esc(r.type)}:${v}`;
+}
+
+function permalink(anchor) { return location.origin + "/notes/" + NID + (anchor ? "#" + anchor : ""); }
+async function copyLink(anchor, btn) {
+  const url = permalink(anchor);
+  try { await navigator.clipboard.writeText(url); }
+  catch (e) { prompt("Link:", url); return; }
+  if (btn) { const t = btn.textContent; btn.textContent = "copied"; setTimeout(() => btn.textContent = t, 1200); }
+}
+
+function render(it) {
+  const by = (it.created_by || {}).who || "?";
+  const a = it.action;
+  const actTxt = a ? (a.manual ? `manual: ${esc(a.manual)}` :
+      `${esc(a.method)} ${esc(a.path)}${a.query ? "?" + esc(a.query) : ""}${a.body != null ? "\n" + esc(JSON.stringify(a.body, null, 1)) : ""}`) : "";
+  const refs = (it.refs || []).map(refLink).join(" · ");
+  const editable = it.kind !== "action";
+  const stOpts = (STATUSES[it.kind] || []).map(s => `<option ${s === it.status ? "selected" : ""}>${s}</option>`).join("");
+
+  // workflow buttons, as on the list page
+  let btns = "";
+  if (it.kind === "action" && it.status === "pending")
+    btns += `<button onclick="act('approve')">approve</button><button onclick="act('reject')">reject</button>`;
+  if (it.kind === "action" && it.status === "approved")
+    btns += a && a.manual ? `<button onclick="setStatus('done')">mark done</button>` : `<button onclick="execute()">execute now</button>`;
+  if (it.kind === "action" && ["pending", "approved"].includes(it.status))
+    btns += `<button onclick="setStatus('cancelled')">cancel</button>`;
+
+  // comment chain: description is #0, then comments #1.., status/edit events between them by time
+  const thread = [{n: 0, by, at: it.created_at, body: it.body || "(no description)", anchor: "c0"}];
+  (it.comments || []).forEach((c, i) => thread.push({n: i + 1, by: (c.by || {}).who || "?", at: c.at, body: c.body, anchor: "c" + (i + 1)}));
+  const events = (it.history || []).filter(h => h.event !== "created");
+  const rows = [];
+  let ei = 0;
+  for (const c of thread) {
+    while (ei < events.length && c.n > 0 && events[ei].at <= c.at) rows.push(evRow(events[ei++]));
+    rows.push(`<div class="cmt" id="${c.anchor}"><div class="ch">
+        <span class="num"><a href="#${c.anchor}">${c.n === 0 ? "Description" : "Comment " + c.n}</a></span>
+        <span class="who">${esc(c.by)}</span><span class="at">${when(c.at)}</span><span class="sp"></span>
+        <button onclick="copyLink('${c.anchor}', this)">link</button>
+        <button onclick="quote(${c.n})">reply</button></div>
+      <pre>${esc(c.body)}</pre></div>`);
+  }
+  while (ei < events.length) rows.push(evRow(events[ei++]));
+
+  $("nd-main").innerHTML = `
+    <h2><span class="view-only">${esc(it.title)}</span>
+      <input class="edit-only" id="e-title" value="${esc(it.title)}" style="width:80%;font-size:1.1rem">
+      <span class="nid">#${esc(it.id)}</span></h2>
+    <div class="bar">
+      <button onclick="copyLink('', this)">copy link</button>
+      ${editable ? `<button class="view-only" onclick="editMode(true)">edit</button>
+        <button class="edit-only" onclick="save()">save</button><button class="edit-only" onclick="editMode(false)">cancel</button>` : ""}
+      ${btns}<span id="nd-ok"></span>
+    </div>
+    <table class="fields">
+      <tr><th>Kind</th><td><span class="pill k-${esc(it.kind)}">${esc(it.kind)}</span></td></tr>
+      <tr><th>Status</th><td><span class="view-only pill s-${esc(it.status)}">${esc(it.status)}</span>
+        ${editable ? `<select class="edit-only" id="e-status">${stOpts}</select>` : ""}</td></tr>
+      <tr><th>Scope</th><td>${it.scope === "global" ? "global" : `<a href="/notes?scope=${encodeURIComponent(it.scope)}">${esc(it.scope)}</a>`}</td></tr>
+      <tr><th>Reported</th><td>${esc(by)} · ${when(it.created_at)}</td></tr>
+      <tr><th>Modified</th><td>${when(it.updated_at)}</td></tr>
+      <tr><th>Assignee</th><td><span class="view-only">${esc(it.assignee || "—")}</span>
+        <input class="edit-only" id="e-assignee" value="${esc(it.assignee || "")}" placeholder="user / host"></td></tr>
+      <tr><th>Tags</th><td><span class="view-only">${esc((it.tags || []).join(", ") || "—")}</span>
+        <input class="edit-only" id="e-tags" value="${esc((it.tags || []).join(", "))}" placeholder="comma separated"></td></tr>
+      <tr><th>Refs</th><td><span class="view-only">${refs || "—"}</span>
+        <textarea class="edit-only" id="e-refs" rows="3" placeholder="one per line: test:<id>  run:<run_id>  file:/testsrc/...">${esc((it.refs || []).map(r => r.type + ":" + r.value).join("\n"))}</textarea></td></tr>
+      ${actTxt ? `<tr><th>Action</th><td><pre class="box">${actTxt}</pre></td></tr>` : ""}
+      ${it.decision ? `<tr><th>Decision</th><td>${esc(it.decision.verdict)} by ${esc((it.decision.by || {}).who)} ${when(it.decision.at)}${it.decision.note ? " — " + esc(it.decision.note) : ""}</td></tr>` : ""}
+      ${it.execution ? `<tr><th>Execution</th><td>by ${esc((it.execution.by || {}).who)} ${when(it.execution.at)}: HTTP ${esc(it.execution.status_code)}${it.execution.response ? `<pre class="box">${esc(it.execution.response)}</pre>` : ""}</td></tr>` : ""}
+    </table>
+    <div class="edit-only"><div class="meta">Description</div>
+      <textarea class="big" id="e-body" rows="8">${esc(it.body || "")}</textarea></div>
+    <div class="view-only">${rows.join("")}</div>
+    <div class="addc view-only">
+      <div class="meta">Add comment${ME ? " as " + esc(ME.who) : ""}</div>
+      <textarea class="big" id="c-body" rows="5"></textarea>
+      <div class="row"><button onclick="addComment()">comment</button></div>
+    </div>`;
+  highlight();
+}
+
+function evRow(h) { return `<div class="ev">${esc(h.by || "?")} ${when(h.at)}: ${esc(h.event)}${h.fields ? " (" + esc(h.fields.join(", ")) + ")" : ""}</div>`; }
+
+function highlight() {
+  document.querySelectorAll(".cmt.hl").forEach(el => el.classList.remove("hl"));
+  const el = location.hash && document.getElementById(location.hash.slice(1));
+  if (el) { el.classList.add("hl"); el.scrollIntoView({block: "center"}); }
+}
+window.addEventListener("hashchange", highlight);
+
+function editMode(on) { $("nd").classList.toggle("editing", on); }
+function quote(n) {
+  const body = n === 0 ? (IT.body || "") : (IT.comments[n - 1] || {}).body || "";
+  const ta = $("c-body");
+  ta.value = `(In reply to ${n === 0 ? "description" : "comment " + n})\n` + body.split("\n").map(l => "> " + l).join("\n") + "\n\n" + ta.value;
+  ta.focus();
+}
+
+async function load() {
+  try { IT = await api("GET", `/api/v1/notes/${NID}`); document.title = `#${IT.id} ${IT.title}`; render(IT); }
+  catch (e) { showErr(e); $("nd-main").innerHTML = ""; }
+}
+async function run(fn, msg) {
+  showErr();
+  try { await fn(); await load(); if (msg) { $("nd-ok").textContent = msg; setTimeout(() => $("nd-ok") && ($("nd-ok").textContent = ""), 1500); } }
+  catch (e) { showErr(e); }
+}
+const addComment = () => run(async () => {
+  const t = $("c-body").value;
+  await api("POST", `/api/v1/notes/${NID}/comments`, {body: t});
+  location.hash = "c" + ((IT.comments || []).length + 1);
+}, "comment added");
+const commentText = () => ($("c-body") || {}).value || "";
+const act = verb => run(() => api("POST", `/api/v1/notes/${NID}/${verb}`, {note: commentText()}));
+const setStatus = st => run(async () => {
+  if (commentText().trim()) await api("POST", `/api/v1/notes/${NID}/comments`, {body: commentText()});
+  await api("PATCH", `/api/v1/notes/${NID}`, {status: st});
+});
+const execute = () => run(async () => {
+  if (!confirm("Run this approved action now?")) return;
+  const r = await api("POST", `/api/v1/notes/${NID}/execute`);
+  if (r.status_code >= 400) throw new Error(`action returned HTTP ${r.status_code}`);
+});
+
+function save() {
+  const patch = {};
+  const title = $("e-title").value.trim(), body = $("e-body").value, assignee = $("e-assignee").value.trim() || null;
+  const tags = $("e-tags").value.split(",").map(s => s.trim()).filter(Boolean);
+  const refs = $("e-refs").value.split("\n").map(s => s.trim()).filter(Boolean);
+  if (title !== IT.title) patch.title = title;
+  if (body !== (IT.body || "")) patch.body = body;
+  if (assignee !== (IT.assignee || null)) patch.assignee = assignee;
+  if (tags.join(",") !== (IT.tags || []).join(",")) patch.tags = tags;
+  if (refs.join("\n") !== (IT.refs || []).map(r => r.type + ":" + r.value).join("\n")) patch.refs = refs;
+  if (!title) { showErr("title is required"); return; }
+  const st = $("e-status") && $("e-status").value;
+  run(async () => {
+    if (Object.keys(patch).length) await api("PATCH", `/api/v1/notes/${NID}`, patch);
+    if (st && st !== IT.status) await api("PATCH", `/api/v1/notes/${NID}`, {status: st});
+    editMode(false);
+  }, "saved");
+}
+
+(async () => {
+  try { ME = (await api("GET", "/api/v1/auth/whoami")).actor; } catch (e) {}
+  load();
+})();
+</script>
+{% endblock %}

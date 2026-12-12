@@ -3,26 +3,26 @@
 {% block content %}
 <style>
   /* plain body font / size and the stylesheet's table look, like the home page */
-  #ce-wrap .sub { color:#666; margin-bottom:12px; line-height:1.35; }
+  #ce-wrap .sub { color:var(--th-text, #666); margin-bottom:12px; line-height:1.35; }
   #ce-filters { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
   #ce-filters input, #ce-filters select, #ce-filters button { font-size:1rem; padding:3px 6px; }
   #ce-actions { display:flex; gap:10px; align-items:center; margin-bottom:12px; }
   #ce-actions button { font-size:1rem; padding:4px 12px; }
-  #ce-clear { color:#b02a1a; }
-  #ce-stale { display:none; background:#fff6e5; border:1px solid #e6c48a; color:#8a5a00;
+  #ce-clear { color:var(--danger, #b02a1a); }
+  #ce-stale { display:none; background:var(--warn-bg, #fff6e5); border:1px solid var(--warning, #e6c48a); color:var(--warning, #8a5a00);
     border-radius:4px; padding:8px 10px; margin-bottom:12px; }
   #ce-table td { vertical-align:top; line-height:1.3; }
   #ce-table td.nw { white-space:nowrap; }
-  #ce-table tr.warn td.lvl { color:#c77700; }
-  #ce-table tr.error td.lvl { color:#b02a1a; font-weight:600; }
-  #ce-table tr.acked td { color:#aaa; }
-  #ce-table tr.acked td.lvl { color:#aaa; font-weight:normal; }
-  #ce-table pre { background:#fafafa; border:1px solid #e2e2e2; border-radius:4px; padding:6px; margin:6px 0 0;
+  #ce-table tr.warn td.lvl { color:var(--warning, #c77700); }
+  #ce-table tr.error td.lvl { color:var(--danger, #b02a1a); font-weight:600; }
+  #ce-table tr.acked td { color:var(--muted, #aaa); }
+  #ce-table tr.acked td.lvl { color:var(--muted, #aaa); font-weight:normal; }
+  #ce-table pre { background:var(--surface, #fafafa); border:1px solid var(--border, #e2e2e2); border-radius:4px; padding:6px; margin:6px 0 0;
     max-height:200px; overflow:auto; font-size:0.85rem; white-space:pre-wrap; display:none; }
   #ce-table tr.open pre { display:block; }
-  #ce-table .more { cursor:pointer; color:#1a5fd4; }
+  #ce-table .more { cursor:pointer; color:var(--info, #1a5fd4); }
   #ce-table button.ack { font-size:0.9rem; white-space:nowrap; }
-  .muted { color:#999; }
+  .muted { color:var(--muted, #999); }
 </style>
 
 <div id="ce-wrap">

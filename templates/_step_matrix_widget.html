@@ -1,4 +1,7 @@
-<div id="stepmatrix-float">
+{#- compact: the home page, one status line and the cluster button. full: container and matrix pages, run controls,
+    the run of this page's tests on another host, and the cluster panel open on a container page. -#}
+{%- set stepmatrix_mode = "compact" if stepmatrix_mode == "compact" else "full" -%}
+<div id="stepmatrix-float" class="sm-{{ stepmatrix_mode }}" data-mode="{{ stepmatrix_mode }}">
   <div id="stepmatrix-panel" style="display:none"></div>
   <span id="stepmatrix-dot"></span>
   <span id="stepmatrix-host"></span>
@@ -22,48 +25,74 @@
   position:fixed; bottom:14px; right:14px; z-index:9999;
   display:flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end;
   max-width:calc(100vw - 28px);
-  background:#fff; border:1px solid #999; border-radius:4px;
+  background:var(--surface, #fff); border:1px solid var(--border, #999); border-radius:4px;
   padding:5px 10px; font:12px/1.3 ui-monospace,"JetBrains Mono",Consolas,monospace;
-  box-shadow:0 1px 4px rgba(0,0,0,.25); color:#111;
+  box-shadow:0 1px 4px rgba(0,0,0,.25); color:var(--text, #111);
 }
-#stepmatrix-float.suspended{ border-color:#7b3fa0; background:#f8f2fc; }
-#stepmatrix-float.remote{ border-color:#c77e1d; }
+#stepmatrix-float.suspended{ border-color:var(--accent, #7b3fa0); background:var(--accent-bg, #f8f2fc); }
+#stepmatrix-float.remote{ border-color:var(--warning, #c77e1d); }
 #stepmatrix-dot{width:8px;height:8px;border-radius:50%;background:#888;flex:none;}
-#stepmatrix-host{font-weight:700;color:#444;white-space:nowrap;}
+#stepmatrix-host{font-weight:700;color:var(--text, #444);white-space:nowrap;}
 #stepmatrix-host:empty{display:none;}
 #stepmatrix-label{white-space:nowrap;max-width:46vw;overflow:hidden;text-overflow:ellipsis;}
-#stepmatrix-float.suspended #stepmatrix-label{color:#7b3fa0;font-weight:700;}
+#stepmatrix-float.suspended #stepmatrix-label{color:var(--accent, #7b3fa0);font-weight:700;}
 #stepmatrix-ctl{display:inline-flex;gap:4px;align-items:center;}
 #stepmatrix-float button{
-  cursor:pointer; font:inherit; border:1px solid #999; background:#f2f2f2; color:#111;
+  cursor:pointer; font:inherit; border:1px solid var(--border, #999); background:var(--surface2, #f2f2f2); color:var(--text, #111);
   border-radius:3px; padding:2px 8px;
 }
-#stepmatrix-float button:hover{ background:#e6e6e6; }
-#stepmatrix-float button.sm-go{ background:#28a745; border-color:#1e7e34; color:#fff; }
-#stepmatrix-float button.sm-stop{ background:#dc3545; border-color:#b02a37; color:#fff; }
+#stepmatrix-float button:hover{ background:var(--surface2, #e6e6e6); }
+#stepmatrix-float button.sm-go{ background:#28a745; border-color:var(--success, #1e7e34); color:var(--button-text, #fff); }
+#stepmatrix-float button.sm-stop{ background:#dc3545; border-color:var(--danger, #b02a37); color:var(--button-text, #fff); }
 #stepmatrix-float button:disabled{opacity:.4; cursor:default;}
-#stepmatrix-float #stepmatrix-cluster.active{ background:#fff4e0; border-color:#c77e1d; }
-#stepmatrix-timer{color:#666; margin-left:4px;}
+#stepmatrix-float #stepmatrix-cluster.active{ background:var(--warn-bg, #fff4e0); border-color:var(--warning, #c77e1d); }
+#stepmatrix-timer{color:var(--th-text, #666); margin-left:4px;}
+#stepmatrix-float.sm-compact #stepmatrix-ctl,
+#stepmatrix-float.sm-compact #stepmatrix-edit,
+#stepmatrix-float.sm-compact #stepmatrix-expand{ display:none !important; }
+#stepmatrix-float.sm-compact #stepmatrix-label{ max-width:28ch; }
 #stepmatrix-panel{
   position:absolute; right:-1px; bottom:calc(100% + 6px);
   width:min(640px, calc(100vw - 28px)); max-height:60vh; overflow-x:hidden; overflow-y:auto;
-  background:#fff; border:1px solid #999; border-radius:4px;
+  background:var(--surface, #fff); border:1px solid var(--border, #999); border-radius:4px;
   box-shadow:0 1px 6px rgba(0,0,0,.25); padding:6px 10px;
 }
-#stepmatrix-panel h4{ margin:6px 0 3px; font-size:11px; color:#777; text-transform:uppercase; letter-spacing:.04em; }
+#stepmatrix-panel h4{ margin:6px 0 3px; font-size:11px; color:var(--muted, #777); text-transform:uppercase; letter-spacing:.04em; }
 #stepmatrix-panel table{ border-collapse:collapse; width:100%; }
 #stepmatrix-panel td{ padding:2px 8px 2px 0; vertical-align:top; }
-#stepmatrix-panel td.h{ font-weight:700; white-space:nowrap; }
-#stepmatrix-panel tr.here td{ background:#fff8e6; }
-#stepmatrix-panel .muted{ color:#888; }
-#stepmatrix-panel .st-running{ color:#c77e1d; } #stepmatrix-panel .st-suspended{ color:#7b3fa0; font-weight:700; }
-#stepmatrix-panel .st-idle{ color:#2e7d46; } #stepmatrix-panel .st-offline{ color:#b02a1a; }
-#stepmatrix-panel .st-stale{ color:#c77700; font-weight:700; }
-#stepmatrix-panel tr.err td{ color:#b02a1a; } #stepmatrix-panel tr.err td.muted{ color:#888; }
-#stepmatrix-panel tr.err td.r{ min-width:200px; white-space:normal; overflow-wrap:anywhere; }
+#stepmatrix-panel td.h{ font-weight:700; white-space:normal; overflow-wrap:anywhere; word-break:break-word; max-width:150px; }
+#stepmatrix-panel td:last-child{ white-space:nowrap; }
+#stepmatrix-panel td a{ white-space:nowrap; }
+/* A host's run label wraps inside the panel; the panel clips sideways, so a nowrap label would be cut. */
+#stepmatrix-panel td.w{ white-space:normal; overflow-wrap:anywhere; }
+#stepmatrix-panel tr.here td{ background:var(--warn-bg, #fff8e6); }
+#stepmatrix-panel .muted{ color:var(--muted, #888); }
+#stepmatrix-panel .st-running{ color:var(--warning, #c77e1d); } #stepmatrix-panel .st-suspended{ color:var(--accent, #7b3fa0); font-weight:700; }
+#stepmatrix-panel .st-idle{ color:var(--success, #2e7d46); } #stepmatrix-panel .st-offline{ color:var(--danger, #b02a1a); }
+#stepmatrix-panel .st-stale{ color:var(--warning, #c77700); font-weight:700; }
+#stepmatrix-panel tr.err td{ color:var(--danger, #b02a1a); } #stepmatrix-panel tr.err td.muted{ color:var(--muted, #888); }
+#stepmatrix-panel tr.err td.r{ min-width:min(200px, 30vw); white-space:normal; overflow-wrap:anywhere; }
+#stepmatrix-panel tr.err td.l{ overflow-wrap:anywhere; }
 #stepmatrix-panel .err-head{ display:flex; justify-content:space-between; align-items:center; }
-#stepmatrix-panel .err-head button{ font-size:11px; padding:0 6px; }
-#stepmatrix-panel button{ padding:0 6px !important; }
+#stepmatrix-panel .err-head button{ font-size:10px; padding:0 6px; }
+#stepmatrix-panel button{ padding:0 4px !important; font-size:10px; line-height:11px; }
+/* Folded host row: name and step, click to show the full run text below; the buttons stay on one line beside it. */
+#stepmatrix-panel .sm-run{ cursor:pointer; flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+#stepmatrix-panel .sm-run:hover{ text-decoration:underline; }
+#stepmatrix-panel .sm-btns{ white-space:nowrap; flex:none; }
+#stepmatrix-panel .sm-line{ display:flex; align-items:center; gap:4px; min-width:0; }
+/* Hosts table: fixed columns so a folded row is one line; whatever does not fit ends in an ellipsis. */
+#stepmatrix-panel table.sm-hosts{ table-layout:fixed; }
+#stepmatrix-panel table.sm-hosts col.c-h, #stepmatrix-panel table.sm-hosts td.h{ width:22%; }
+#stepmatrix-panel table.sm-hosts col.c-s, #stepmatrix-panel table.sm-hosts td.s{ width:62px; }
+#stepmatrix-panel tr.one td, #stepmatrix-panel tr.one td.h, #stepmatrix-panel tr.one td.w{
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:none; overflow-wrap:normal; word-break:normal; }
+#stepmatrix-panel tr.one .sm-run{ white-space:nowrap; }
+@media (max-width:700px){
+  #stepmatrix-panel table.sm-hosts col.c-h, #stepmatrix-panel table.sm-hosts td.h{ width:20%; }
+  #stepmatrix-panel table.sm-hosts col.c-s, #stepmatrix-panel table.sm-hosts td.s{ width:58px; }
+}
+#stepmatrix-panel .sm-more{ margin-top:2px; }
 </style>
 <script>
 (function(){
@@ -95,14 +124,15 @@
   var ebtn  = document.getElementById("stepmatrix-edit");
   var cbtn  = document.getElementById("stepmatrix-cluster");
   var panel = document.getElementById("stepmatrix-panel");
+  var compact = float.dataset.mode === "compact";
   var REASON = {breakpoint:"breakpoint", step:"single-step", fault:"FAULT", run_to:"run-to",
                 user:"paused", draft_invalid:"draft invalid"};
   var remoteTarget = null;   // {host, run_id} while the bar shows another host's run
-  var session = null, pollTimer = null, local = {}, cluster = null, panelOpen = false, panelHtml = "";
-  // Most recent dispatch/queue failures (GET /api/v1/cluster/errors, level
-  // error, not yet acknowledged on /cluster/errors), refreshed every
-  // ERR_EVERY ms -- not on every activity poll.
-  var errs = [], errsAt = 0, ERR_EVERY = 10000;
+  var relNodes = [];   // release nodes from /api/v1/widget: not workers, listed so their running instances show
+  var session = null, pollTimer = null, local = {}, cluster = null, panelOpen = !compact && !!container, panelHtml = "";
+  var expanded = {};   // host|run_id -> true while that host row shows its full run text
+  // Newest unacknowledged dispatch and queue errors; the server rereads them every 10 s.
+  var errs = [];
   btn.disabled = !lastTestId;
   // On the matrix page itself the expand button would open this same page.
   if (window.__MATRIX_PAGE__) btn.style.display = "none";
@@ -144,8 +174,40 @@
     }
     return t + " · " + step
          + (live.started_at ? " · " + dur(now - live.started_at) : "")
+         + leftText(live.test_id, live.started_at, now)
          + (live.batch ? " · " + localBatchText(live.batch) : "");
   }
+  // The folded host row: testlist name and step position only.
+  function liveShort(live){
+    if (!live) return "";
+    var s = live.session, t = short(live.test_id);
+    if (s && s.state === "suspended") return t + " · suspended before " + s.next_ordinal + "/" + s.total;
+    if (s && s.running_step) return t + " · step " + s.running_step.ordinal + "/" + s.total;
+    return t + (live.step ? " · " + live.step : "");
+  }
+  // The expanded host row's second line: what the folded line leaves out, without repeating the name and step.
+  function liveDetail(live, now){
+    if (!live) return "";
+    var s = live.session, parts = [];
+    if (s && s.state === "suspended") parts.push(REASON[s.reason] || s.reason);
+    else if (s && s.running_step){ if (s.running_step.title) parts.push(s.running_step.title); }
+    else if (live.step_name) parts.push(live.step_name);
+    if (live.started_at) parts.push(dur(now - live.started_at));
+    var left = leftText(live.test_id, live.started_at, now).replace(/^ · /, "");
+    if (left) parts.push(left);
+    if (live.batch) parts.push(localBatchText(live.batch));
+    return parts.join(" · ");
+  }
+  // Median of a test's last 3 runs (cluster.estimates), or null with no history.
+  function est(testId){ return (cluster && cluster.estimates && cluster.estimates[testId]) || null; }
+  // " · ~4m10s left" for a running test, " · over est by 1m02s" once past it.
+  function leftText(testId, startedAt, now){
+    var e = est(testId);
+    if (!e || !startedAt) return "";
+    var left = e.seconds - (now - startedAt);
+    return left >= 0 ? " · ~" + dur(left) + " left" : " · over est by " + dur(-left);
+  }
+  function estTitle(e){ return "median of the last " + e.runs + " run" + (e.runs > 1 ? "s" : ""); }
   function distItem(host){
     // The dist/run batch item a host is running, joined for its label.
     if (!cluster || !host.item) return null;
@@ -205,6 +267,7 @@
           : "RUNNING " + (session.mode === "step" ? "single-step " : "") + (data.step || "")
             + " — " + (data.testid || data.testname || ""))
         + (batch ? " · " + localBatchText(batch) : "");
+      if (compact) label.textContent = (suspended ? "SUSPENDED " : "RUNNING ") + short(session.module);
       label.title = session.module;
       var allowed = session.allowed_commands || [];
       ctl.querySelectorAll("button[data-cmd]").forEach(function(b){
@@ -222,7 +285,7 @@
       ctl.style.display = "none";
     } else {
       // Idle here: show who is running this page's tests, if anyone.
-      remote.forEach(function(h){
+      if (!compact) remote.forEach(function(h){
         if (!shown && relevant(h.live.test_id, h.live.batch && h.live.batch.container)) shown = h;
       });
       if (shown){
@@ -287,46 +350,81 @@
     var stale = cluster.hosts.filter(function(h){ return h.stale_code; }).length;
     if (recentErr) parts.push("⚠ " + recentErr + " fail" + (recentErr > 1 ? "s" : "") + " (1h)");
     if (stale) parts.push("⚠ " + stale + " stale");
-    cbtn.textContent = "⇄ " + (parts.join(" · ") || cluster.hosts.length + " hosts") + (panelOpen ? " ▾" : " ▴");
+    cbtn.textContent = "⇄ " + (parts.join(" · ") || (cluster.hosts.length + relNodes.length) + " hosts") + (panelOpen ? " ▾" : " ▴");
     cbtn.classList.toggle("active", !!(remote.length || queued));
-    cbtn.style.display = cluster.hosts.length > 1 || queued || recentErr || stale ? "" : "none";
+    cbtn.style.display = cluster.hosts.length + relNodes.length > 1 || queued || recentErr || stale ? "" : "none";
     if (!panelOpen){ panel.style.display = "none"; return; }
 
-    var rows = cluster.hosts.map(function(h){
-      var di = distItem(h), state, what = "";
+    // a host with more than one run slot in use: one row per run, each with its own buttons
+    var hostRows = [].concat.apply([], cluster.hosts.map(function(h){
+      var ls = h.lives || [];
+      if (ls.length < 2) return [h];
+      return ls.map(function(L){
+        var it = (h.items || []).filter(function(i){ return i.run_id === L.run_id; })[0] || null;
+        return Object.assign({}, h, {live: L, item: it});
+      });
+    }));
+    var rows = hostRows.map(function(h){
+      var di = distItem(h), state, what = "", open = false;
       if (h.state === "idle"){ state = '<span class="st-idle">idle</span>'; }
       else if (!h.live){ state = '<span class="st-running">' + esc(h.state) + '</span>'; }
       else {
         var sus = h.live.session && h.live.session.state === "suspended";
         state = '<span class="' + (sus ? "st-suspended" : "st-running") + '">' + (sus ? "suspended" : "running") + '</span>';
-        what = esc(liveText(h.live, now));
-        if (di) what += ' <span class="muted">· ' + esc(batchText(di.batch))
-                      + (di.batch.requested_by ? " from " + esc(di.batch.requested_by) : "") + '</span>'
-                      + (di.batch.kind === "run" || di.batch.kind === "batch" ? ' <button type="button" data-stop="' + esc(di.batch.batch_id)
-                         + '" data-container="' + esc(di.batch.container) + '" title="stop this dispatched run (teardown runs)">Stop</button>' : "");
-        else if (h.live.batch) what += ' <span class="muted">(local batch)</span>';
+        var xkey = h.host + "|" + (h.live.run_id || "");
+        open = !!expanded[xkey];
+        var more = esc(liveDetail(h.live, now)), btns = "";
+        if (di) more += ' <span class="muted">' + (more ? "· " : "") + esc(batchText(di.batch))
+                      + (di.batch.requested_by ? " from " + esc(di.batch.requested_by) : "") + '</span>';
+        else if (h.live.batch) more += ' <span class="muted">(local batch)</span>';
+        if (di && (di.batch.kind === "run" || di.batch.kind === "batch"))
+          btns += ' <button type="button" data-stop="' + esc(di.batch.batch_id)
+                + '" data-container="' + esc(di.batch.container) + '" title="stop this dispatched run (teardown runs)">Stop</button>';
         if (h.live.run_id){
           var hb = function(cmd, label, tip){
             return ' <button type="button" data-hostcmd="' + cmd + '" data-host="' + esc(h.host)
               + '" data-run="' + esc(h.live.run_id) + '" title="' + tip + '">' + label + '</button>'; };
           // Every live run on every host gets Pause/Resume and Stop, full stop --
           // no branching on batch kind to decide whether these are offered.
-          what += (sus ? hb("resume", "Resume", "resume this run on " + esc(h.host))
+          btns += (sus ? hb("resume", "Resume", "resume this run on " + esc(h.host))
                        : hb("pause", "Pause", "suspend this run at the next step boundary on " + esc(h.host)))
                 + hb("stop", "Stop", "stop this run on " + esc(h.host) + " (teardown runs)");
         }
+        what = '<div class="sm-line"><span class="sm-run" data-x="' + esc(xkey) + '" title="'
+             + (open ? "click to fold" : esc(liveShort(h.live)) + ": click for the full run text") + '">'
+             + esc(liveShort(h.live)) + (open ? " ▾" : " ▸") + '</span><span class="sm-btns">' + btns + '</span></div>'
+             + (open ? '<div class="sm-more">' + more + '</div>' : "");
       }
       var here = h.live && relevant(h.live.test_id, h.live.batch && h.live.batch.container) && h.state !== "idle";
-      return '<tr class="' + (here && container ? "here" : "") + '"><td class="h">'
+      var hostTip = h.host + (h.host === cluster.me ? " (this)" : "") + (h.host === cluster.manager ? ", queue manager" : "")
+                  + (h.priority ? ", prio" : "") + (h.stale_code ? ", stale code" : "");
+      return '<tr class="' + (here && container ? "here" : "") + (open ? "" : " one") + '"><td class="h" title="' + esc(hostTip) + '">'
         + (h.url && h.host !== cluster.me ? '<a href="' + esc(h.url) + (container ? "/test/" + encodeURIComponent(container) : "/")
                      + '" target="_blank" title="open this host\'s page (' + esc(h.url) + ')">' + esc(h.host) + '</a>' : esc(h.host))
         + (h.host === cluster.me ? ' <span class="muted">(this)</span>' : "")
+        + (h.slots > 1 ? ' <span class="muted" title="run slots in use / slots">' + esc(h.used) + "/" + esc(h.slots) + '</span>' : "")
         + (h.host === cluster.manager ? ' <span class="muted" title="queue manager">★</span>' : "")
         + (h.priority ? ' <span class="muted" title="priority group: filled before other hosts">prio</span>' : "")
         + (h.stale_code ? ' <span class="st-stale" title="not running the manager\'s app code ('
                           + esc(h.code_fp || "no fingerprint: old app.py") + ' vs ' + esc(cluster.code_fp)
                           + '): restart app.py on this host">stale code</span>' : "")
-        + '</td><td>' + state + '</td><td>' + what + '</td></tr>';
+        + '</td><td class="s">' + state + '</td><td class="w">' + what + '</td></tr>';
+    }).join("");
+    Object.keys(expanded).forEach(function(k){
+      if (!hostRows.some(function(h){ return h.live && h.host + "|" + (h.live.run_id || "") === k; })) delete expanded[k];
+    });
+
+    // Release nodes never take queued tests; engaged = an instance in state running.
+    rows += relNodes.map(function(r){
+      var run = (r.instances || []).filter(function(i){ return i.state === "running"; });
+      var state = !r.live ? '<span class="st-offline">offline</span>'
+                : run.length ? '<span class="st-running">running</span>' : '<span class="st-idle">idle</span>';
+      var what = run.map(function(i){
+        return esc(i.name || i.id || i.bundle) + (i.started ? ' <span class="muted">' + dur(now - i.started) + '</span>' : "");
+      }).join(", ");
+      return '<tr class="one"' + (r.live ? "" : ' style="opacity:.55"') + '><td class="h" title="' + esc(r.host + ", release node") + '">'
+        + esc(r.host) + ' <span class="muted" title="' + esc(r.banner || "not a full node: never takes queued tests") + '">release node</span></td><td class="s">'
+        + state + '</td><td class="w">' + what + '</td></tr>';
     }).join("");
 
     var q = [];
@@ -353,6 +451,7 @@
       b.items.forEach(function(i){ if (i.state !== "running") q.push({b: b, i: i, st: pendingWhy(i)}); });
     });
     var qrows = q.map(function(x){
+      x.e = est(x.i.test_id);
       var here = relevant(x.i.test_id, x.b.container);
       // Offered even if the batch was already cancelled: an item that was running at
       // the time and got requeued after its host was lost is pending again.
@@ -360,12 +459,14 @@
         ? ' <button type="button" data-cancel="' + esc(x.b.batch_id) + '" data-container="' + esc(x.b.container) + '">Cancel</button>' : "";
       return '<tr class="' + (here && container ? "here" : "") + '"><td>' + esc(x.i.label || short(x.i.test_id))
         + '</td><td class="h">→ ' + esc(x.i.host) + (x.i.moved_from ? ' <span class="muted">(was ' + esc(x.i.moved_from) + ')</span>' : "")
-        + '</td><td class="muted">' + esc(x.st) + " · " + esc(x.b.kind === "run" ? "run" : (x.b.kind === "batch" ? "batch " : "dist ") + x.b.container)
+        + '</td><td class="muted">' + (x.e ? '<span title="' + esc(estTitle(x.e)) + '">est ' + dur(x.e.seconds) + '</span> · ' : "")
+        + esc(x.st) + " · " + esc(x.b.kind === "run" ? "run" : (x.b.kind === "batch" ? "batch " : "dist ") + x.b.container)
         + (x.b.requested_by ? " from " + esc(x.b.requested_by) : "") + '</td><td>' + cancel + '</td></tr>';
     }).join("");
     var html = '<h4>Hosts' + (cluster.manager ? ' <span class="muted">· manager ' + esc(cluster.manager) + '</span>'
                                                      : ' <span class="st-offline">· no queue manager up</span>') + '</h4>'
-      + '<table>' + (rows || '<tr><td class="muted">no live hosts</td></tr>') + '</table>'
+      + '<table class="sm-hosts"><colgroup><col class="c-h"><col class="c-s"><col></colgroup>'
+      + (rows || '<tr><td class="muted">no live hosts</td></tr>') + '</table>'
       + '<div class="err-head"><h4>Queue</h4>' + (q.length
           ? '<button type="button" id="stepmatrix-cancelall" title="drop every queued (not yet started) run; running ones are left alone">Cancel all queued</button>' : "")
       + '</div><table>' + (qrows || '<tr><td class="muted">nothing queued</td></tr>') + '</table>'
@@ -375,7 +476,7 @@
           var ago = dur(now - e.ts);
           return '<tr class="err"><td class="muted" title="' + esc(new Date(e.ts * 1000).toLocaleString()) + '">' + ago + ' ago</td>'
             + '<td class="h">' + esc(e.host) + '</td>'
-            + '<td title="' + esc(e.test_id || "") + '">' + esc(e.label || short(e.test_id) || "—") + '</td>'
+            + '<td class="l" title="' + esc(e.test_id || "") + '">' + esc(e.label || short(e.test_id) || "—") + '</td>'
             + '<td class="muted">' + esc(e.phase) + '</td>'
             + '<td class="r" title="' + esc(e.reason) + '">' + esc(e.reason) + '</td>'
             + '<td>' + (e.report ? '<a href="' + esc(e.report) + '" target="_blank">report</a>' : "") + '</td></tr>';
@@ -385,27 +486,31 @@
     panel.style.display = "";
   }
 
+  // A runner whose app predates GET /api/v1/widget: the separate calls it answers instead
+  async function legacyPoll(){
+    var get = async function(u){ var r = await fetch(u); return r.ok ? (await r.json()).data : null; };
+    var rn = await get("/api/v1/release-nodes").catch(function(){ return null; });
+    return {local: await get("/api/v1/runs/current"), cluster: await get("/api/v1/cluster/activity"),
+            release_nodes: (rn && rn.nodes) || [],
+            errors: ((await get("/api/v1/cluster/errors?level=error&acked=0&limit=3").catch(function(){ return null; })) || {}).entries};
+  }
+
   async function poll(){
     clearTimeout(pollTimer);
+    // One call per poll to GET /api/v1/widget: this host's run plus the cluster part the server shares across every tab
     try{
-      var res  = await fetch("/api/v1/runs/current");
-      var body = await res.json();
-      local = body.data || {};
+      var res = await fetch("/api/v1/widget");
+      var data = res.ok ? (await res.json()).data || {} : await legacyPoll();
+      local = data.local || {};
+      cluster = data.cluster || null;
+      relNodes = data.release_nodes || [];
+      errs = data.errors || errs;
     } catch (e){
       local = {};
+      cluster = null;
+      relNodes = [];
       dot.style.background = "#888";
       label.textContent = "?";
-    }
-    try{
-      var cres = await fetch("/api/v1/cluster/activity");
-      cluster = cres.ok ? (await cres.json()).data : null;
-    } catch (e){ cluster = null; }
-    if (Date.now() - errsAt > ERR_EVERY){
-      errsAt = Date.now();
-      try{
-        var eres = await fetch("/api/v1/cluster/errors?level=error&acked=0&limit=3");
-        errs = eres.ok ? (await eres.json()).data.entries : errs;
-      } catch (e){}
     }
     render();
     var active = session || (cluster && (cluster.batches.length || cluster.waiting.length));
@@ -420,6 +525,12 @@
   });
 
   panel.addEventListener("click", async function(e){
+    var x = e.target.closest(".sm-run");
+    if (x){
+      if (expanded[x.dataset.x]) delete expanded[x.dataset.x]; else expanded[x.dataset.x] = true;
+      render(true);
+      return;
+    }
     if (e.target.id === "stepmatrix-cancelall"){
       if (!confirm("Cancel EVERY queued run on all hosts (anything not yet started)? Runs already in progress keep going.")) return;
       e.target.disabled = true;

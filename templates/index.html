@@ -6,8 +6,6 @@
 
 
 <style>
-    /* Control height via padding */
-    #most-recent-table td,
 .test-table {
     width: 100%;
     table-layout: auto;
@@ -23,6 +21,25 @@
 }
 .test-table th:nth-child(3), .test-table td:nth-child(3) { width: 12%; }
 .test-table th:nth-child(4), .test-table td:nth-child(4) { width: auto; }
+
+/* tiled rows (PARENT home_tiles): one small square per testlist, like a contribution graph */
+.tile-grid { display: flex; flex-wrap: wrap; gap: 2px; width: 100%; margin-bottom: 4px; }
+.tile-grid span { pointer-events: none; cursor: default; }
+.tile-grid a, .tile-grid span { display: block; width: 10px; height: 10px; border-radius: 2px; background: var(--gray-bg, #ccc); }
+.tile-grid a.green, .tile-grid span.green { background: #2e9e4f; }
+.tile-grid a.red, .tile-grid span.red { background: #d9433a; }
+.tile-grid a.warn, .tile-grid span.warn { background: #ee7a1e; }
+.tile-grid a.busy, .tile-grid span.busy { background: #f2cf1d; }
+.tile-grid a.gray, .tile-grid span.gray { background: var(--gray-bg, #c8c8c8); }
+/* a running or queued testlist's button */
+.buttons-cell button.busy { outline: 2px solid #f2cf1d; }
+.tile-grid a:hover { outline: 2px solid var(--text, #333); }
+/* count readout under the squares: a small table styled like the container page's .container-table */
+table.tile-count { table-layout: fixed; border-collapse: collapse; width: auto; margin: 0 0 6px; }
+table.tile-count th, table.tile-count td { display: table-cell; white-space: nowrap; font-size: 0.85rem; padding: 4px 10px; }
+table.tile-count th { font-weight: 600; text-align: center; }
+table.tile-count td { text-align: center; font-weight: 600; min-width: 64px; }
+table.tile-count td.busy { background-color: #fff3bf !important; color: #6b5600; }
 
 /* tiling the run buttons */
 td button {
@@ -55,15 +72,8 @@ td:last-child {
 
 </style>
 
-<p id="progress-status" style="display:flex; align-items:center; gap:10px;">
-    <span id="progress-text">Progress: Idle</span>
-    <button id="stop-btn" onclick="stopCurrentRun()"
-            style="display:none; background:#dc3545; color:#fff; border:none; border-radius:4px; padding:3px 12px; cursor:pointer;">
-        Stop
-    </button>
-</p>
 
-{% include "_step_matrix_widget.html" %}
+{% with stepmatrix_mode = "compact" %}{% include "_step_matrix_widget.html" %}{% endwith %}
 
 <h3>Filter by System</h3>
 <select id="system-filter">
@@ -85,7 +95,7 @@ td:last-child {
 <br><br>
 
 <script>
-const failedColor = "#f7c5c5";
+const failedColor = "var(--bad-bg, #f7c5c5)";
 
 // POST /api/v1/containers/scan: register container dirs copied/cloned into sourcedir
 async function scanContainers() {
@@ -100,7 +110,7 @@ async function scanContainers() {
         const res = await fetch("/api/v1/containers/scan", { method: "POST" });
         const body = await res.json();
         if (!res.ok) {
-            status.innerHTML = `<span style="color:#b00;">${esc((body.error || {}).message || res.statusText)}</span>`;
+            status.innerHTML = `<span style="color:var(--danger, #b00);">${esc((body.error || {}).message || res.statusText)}</span>`;
             return;
         }
         const d = body.data;
@@ -108,12 +118,12 @@ async function scanContainers() {
         let html = `Scan done in ${d.took_ms} ms: ${parts.join(", ")}.`;
         if (d.added.length) html += ` New: ${d.added.map(a => `<code>${esc(a.container || a.dir)}</code>`).join(", ")}.`;
         if (d.removed.length) html += ` Removed: ${d.removed.map(a => `<code>${esc(a.dir)}</code>`).join(", ")}.`;
-        if (d.errors.length) html += ` <span style="color:#b00;">Stub errors: ${d.errors.map(a => `<code>${esc(a.dir)}</code> ${esc(a.error)}`).join("; ")}.</span>`;
-        if (d.orphans.length) html += ` <span style="color:#8a6d00;">Testlists without a __testparent__.py (not loaded): ${d.orphans.map(o => `<code>${esc(o)}</code>`).join(", ")}.</span>`;
+        if (d.errors.length) html += ` <span style="color:var(--danger, #b00);">Stub errors: ${d.errors.map(a => `<code>${esc(a.dir)}</code> ${esc(a.error)}`).join("; ")}.</span>`;
+        if (d.orphans.length) html += ` <span style="color:var(--warning, #8a6d00);">Testlists without a __testparent__.py (not loaded): ${d.orphans.map(o => `<code>${esc(o)}</code>`).join(", ")}.</span>`;
         if (d.added.length || d.removed.length) html += ` <a href="/">Reload the list</a>`;
         status.innerHTML = html;
     } catch (e) {
-        status.innerHTML = `<span style="color:#b00;">Scan failed: ${esc(e)}</span>`;
+        status.innerHTML = `<span style="color:var(--danger, #b00);">Scan failed: ${esc(e)}</span>`;
     } finally {
         btn.disabled = false;
     }
@@ -149,7 +159,7 @@ document.addEventListener("DOMContentLoaded", async () => {
                     : "";
                 return `<li>${escapeHtml(modname)} <code>(${escapeHtml(path)})</code>${errorLine}</li>`;
             }).join("");
-            html += `<div style="color: red; margin-top: 8px;">
+            html += `<div style="color: var(--danger, red); margin-top: 8px;">
                         <strong>Failed to load:</strong>
                         <ul style="margin: 4px 0 0 0;">${items}</ul>
                       </div>`;
@@ -157,7 +167,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         if (warnings.length > 0) {
             const items = warnings.map(w => `<li>${w.message}</li>`).join("");
-            html += `<div style="color: #8a6d00; margin-top: 8px;">
+            html += `<div style="color: var(--warning, #8a6d00); margin-top: 8px;">
                         <strong>⚠ Testlist warnings:</strong>
                         <ul style="margin: 4px 0 0 0;">${items}</ul>
                       </div>`;
@@ -170,204 +180,108 @@ document.addEventListener("DOMContentLoaded", async () => {
 });
 </script>
 
-{% if latest_summary %}
-<h1>Most Recent: {{ latest_summary[0].test_id.split('.')[-1] }}</h1>
-
-<table id="most-recent-table">
-    <tr><th>Test</th><th>Duration (s)</th><th>Status</th></tr>
-    {% for step in latest_summary %}
-        <tr>
-            <td>{{ step.step_name }}</td>
-            <td>{{ step.duration }}</td>
-            <td class="{{ 'green' if step.status == 'PASS' else ('red' if step.status == 'FAIL' else ('warn' if step.status == 'WARN' else 'gray')) }}">{{ step.status }}</td>
-        </tr>
-    {% endfor %}
-</table>
-{% endif %}
 
 <script>
-const bgcolor1 = "#f5f5f5";
-const bgcolor2 = "#e0e0e0";
+const bgcolor1 = "var(--surface, #f5f5f5)";
+const bgcolor2 = "var(--surface2, #e0e0e0)";
 
-let isPolling = false;
-document.addEventListener("DOMContentLoaded", async () => {
-    window.startTest = async (file, displayName, type) => {
-        const statusEl = document.getElementById("progress-text");
-        statusEl.textContent = `Progress: Starting ${displayName}...`;
-        
-        try {
-            const response = await fetch(`/api/v1/runs`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ test: file, host: "any" })
-            });
-            
-            const started = response.ok ? ((await response.json()).data || {}) : {};
-            if (started.dispatched) {
-                statusEl.textContent = `Progress: ${displayName} queued on ${started.host}`
-                    + (started.manager ? "" : " (waiting for a queue manager)");
-                window.dispatchEvent(new Event("cluster:dispatched"));
-                if (started.host === started.me) waitForStart(started.batch_id);
-            } else if (response.ok) {
-                if (!isPolling) {
-                    isPolling = true;
-                    pollProgress();
-                }
-            } else {
-                let msg = `Error (${response.status})`;
-                try { const b = await response.json(); if (b.error) msg = b.error.message; } catch (e) {}
-                statusEl.textContent = `Progress: ${msg}`;
-            }
-        } catch (err) {
-            console.error("Fetch error:", err);
-            statusEl.textContent = "Progress: Connection failed.";
-        }
-    };
 
-    // Queued onto this host: once the queue manager has started it here,
-    // hand over to the local progress poll.
-    async function waitForStart(batchId) {
-        let b = null;
-        try {
-            const r = await fetch(`/api/v1/batches/${encodeURIComponent(batchId)}`);
-            if (r.ok) b = (await r.json()).data;
-        } catch (e) { /* retry */ }
-        const item = b && b.items[0];
-        if (item && item.state === "running") {
-            if (!isPolling) { isPolling = true; pollProgress(); }
-            return;
-        }
-        if (b && (b.state === "done" || (item && ["pass", "fail", "error", "refused", "lost", "cancelled"].includes(item.state)))) {
-            setTimeout(() => location.reload(), 1500);
-            return;
-        }
-        setTimeout(() => waitForStart(batchId), 2000);
-    }
-
-    async function pollProgress() {
-        const statusEl = document.getElementById("progress-text");
-        const stopBtn  = document.getElementById("stop-btn");
-
-        try {
-            const res = await fetch("/api/v1/runs/current");
-            const data = (await res.json()).data;
-            const batch = data.batch;
-            const batchRunning = !!(batch && batch.status === "running");
-            const busy = batchRunning || (data.step !== "Idle" && data.step !== "Done");
-
-            if (stopBtn) {
-                stopBtn.style.display = busy ? "inline-block" : "none";
-                if (busy) { stopBtn.disabled = false; stopBtn.textContent = "Stop"; }
-            }
-
-            if (data.step === "Done") {
-                if (isPolling) {
-                    statusEl.textContent = "Progress: Complete - Updating tables...";
-                    isPolling = false;
-                    setTimeout(() => location.reload(), 1500);
-                } else {
-                    statusEl.textContent = "Progress: Idle";
-                }
-                return;
-            }
-
-            if (data.step !== "Idle") {
-                isPolling = true;
-                statusEl.textContent = `Progress: ${data.step} - ${data.testid}
-                    - ${data.step_name}
-                    - (${data.testtype})
-                    - ${data.testname}`;
-
-                setTimeout(pollProgress, 2000);
-            } else {
-                statusEl.textContent = "Progress: Idle";
-                isPolling = false;
-            }
-        } catch (e) {
-            console.error("Polling error:", e);
-            setTimeout(pollProgress, 5000);
-        }
-    }
-
-    window.stopCurrentRun = async () => {
-        const stopBtn = document.getElementById("stop-btn");
-        if (stopBtn) {
-            stopBtn.disabled = true;
-            stopBtn.textContent = "Stopping...";
-        }
-        try {
-            await fetch("/api/v1/runs/current/stop", { method: "POST" });
-        } catch (err) {
-            console.error(err);
-        }
-    };
-
-    pollProgress();
-});
+// A runner whose app predates GET /api/v1/home: the same shape built from /tests and /cluster/activity
+async function legacyHome(mode) {
+    const fields = "container_id,display_name,group_label,system,platform,front_tile,front_card,front_shown,variants";
+    const [tr, ar] = await Promise.all([fetch("/api/v1/tests?fields=" + fields), fetch("/api/v1/cluster/activity").catch(() => null)]);
+    const tests = (await tr.json()).data.tests;
+    const busy = new Set();
+    try {
+        const act = ar && ar.ok ? (await ar.json()).data : {};
+        (act.hosts || []).forEach(h => (h.lives || []).forEach(l => l.test_id && busy.add(l.test_id)));
+        (act.batches || []).forEach(b => (b.items || []).forEach(i => {
+            if (["pending", "assigned", "running"].includes(i.state) && i.test_id) busy.add(i.test_id);
+        }));
+    } catch (e) { /* no busy marks */ }
+    const plats = new Map(), systems = new Set();
+    tests.forEach(t => {
+        if (t.system) systems.add(t.system);
+        const p = t.platform || "Unknown";
+        if (!plats.has(p)) plats.set(p, new Map());
+        const conts = plats.get(p);
+        if (!conts.has(t.container_id)) conts.set(t.container_id, {id: t.container_id, label: t.group_label || t.display_name,
+            system: t.system, tiles: !!t.front_tile, hidden: 0, tests: []});
+        const c = conts.get(t.container_id);
+        if (t.front_shown === false) { c.hidden++; return; }
+        (t.variants || []).forEach(v => c.tests.push({variant: v.variant, id: v.id, module: v.module, status: v.status,
+            card: !!t.front_card, busy: busy.has(v.module)}));
+    });
+    const code = t => t.busy ? "B" : ({PASS: "P", FAIL: "F", WARN: "W"})[t.status] || "N";
+    return {mode, systems: Array.from(systems).sort(), platforms: Array.from(plats, ([platform, conts]) => ({platform,
+        containers: Array.from(conts.values(), c => mode === "tiles" ? {...c, squares: c.tests.map(code).join("")} : c)}))};
+}
 
 document.addEventListener("DOMContentLoaded", async () => {
     const container = document.getElementById("testfile-container");
     const systemFilter = document.getElementById("system-filter");
 
-    const testRes = await fetch("/api/v1/tests");
-    const testfiles = (await testRes.json()).data.tests;
+    const homeMode = {{ home_mode|tojson }};
+    // GET /api/v1/home: platforms -> containers, grouped, filtered and marked busy by the server
+    const homeRes = await fetch("/api/v1/home?mode=" + encodeURIComponent(homeMode));
+    const home = homeRes.ok ? (await homeRes.json()).data : await legacyHome(homeMode);
 
-    const platforms = testfiles.reduce((acc, t) => {
-        const p = t.platform || "Unknown";
-        (acc[p] = acc[p] || []).push(t);
-        return acc;
-    }, {});
-
-    const systemSet = new Set(testfiles.map(t => t.system).filter(Boolean));
-    Array.from(systemSet).sort().forEach(sys => {
+    home.systems.forEach(sys => {
         systemFilter.insertAdjacentHTML("beforeend", `<option value="${sys}">${sys}</option>`);
     });
 
-    for (const [platform, tests] of Object.entries(platforms)) {
-        let html = `<div class="platform-section" data-platform="${platform}">
-                        <h3>${platform}</h3>
+    const TILE_COLS = [["green", "Pass"], ["red", "Fail"], ["warn", "Warn"], ["busy", "Running or queued"], ["gray", "Not run"]];
+    const SQUARE_CLS = {P: "green", F: "red", W: "warn", B: "busy", N: "gray"};
+    const statusCls = st => st === "PASS" ? "green" : st === "FAIL" ? "red" : st === "WARN" ? "warn" : "gray";
+    const countTable = (n, cnt) => `<table class="tile-count"><thead><tr><th>Testlists</th>${TILE_COLS.map(([, word]) => `<th>${word}</th>`).join("")}</tr></thead>
+                <tbody><tr><td>${n}</td>${TILE_COLS.map(([c]) => `<td class="${cnt[c] ? c : ""}">${cnt[c]}</td>`).join("")}</tr></tbody></table>`;
+
+    // Squares layout: plain colored squares from the server's one-letter codes, no link, tooltip or hover
+    const squaresHtml = codes => {
+        const cnt = {green: 0, red: 0, warn: 0, gray: 0, busy: 0};
+        const cells = Array.from(codes).map(ch => { const c = SQUARE_CLS[ch] || "gray"; cnt[c]++; return `<span class="${c}"></span>`; }).join("");
+        return codes.length ? `<div class="tile-grid">${cells}</div>` + countTable(codes.length, cnt) : "";
+    };
+
+    // Rows layout: one button per testlist; a PARENT home_tiles container draws linked squares for all but its cards
+    const rowsHtml = (c) => {
+        const tiled = c.tests.filter(t => c.tiles && !t.card);
+        let tileHtml = "";
+        if (tiled.length) {
+            const cnt = {green: 0, red: 0, warn: 0, gray: 0, busy: 0};
+            const cells = tiled.map(t => {
+                const cls = t.busy ? "busy" : statusCls(t.status);
+                cnt[cls]++;
+                const label = t.variant + " | " + t.id + (t.status ? " | " + t.status : " | not run") + (t.busy ? " | running or queued" : "");
+                return `<a class="${cls}" href="/testbuilder/${encodeURIComponent(t.id)}" target="_blank" title="${label.replace(/"/g, "&quot;")}"></a>`;
+            }).join("");
+            tileHtml = `<div class="tile-grid">${cells}</div>` + countTable(tiled.length, cnt);
+        }
+        // opens the testlist; runs start from the testbuilder or container page, never from here
+        return tileHtml + c.tests.filter(t => !c.tiles || t.card).map(t =>
+            `<button class="${statusCls(t.status)}${t.busy ? " busy" : ""}" title="open ${t.id} in the testbuilder"
+                onclick="location.href='/testbuilder/${encodeURIComponent(t.id)}'">${t.variant}</button>`).join("");
+    };
+
+    for (const p of home.platforms) {
+        let html = `<div class="platform-section" data-platform="${p.platform}">
+                        <h3>${p.platform}</h3>
                         <table class="test-table">
                             <tr><th>Name</th><th>Test ID</th><th>System</th><th>Run</th></tr>`;
-
-        // container_id is computed by the API from the container each testlist
-        // declares in its directory's __testparent__.py. Don't rebuild that
-        // rule here -- it used to live only in this file, which made it
-        // invisible why two testlists did or didn't share a row.
-        const grouped = {};
-        tests.forEach(test => {
-            if (!grouped[test.container_id]) grouped[test.container_id] = [];
-            grouped[test.container_id].push(test);
-        });
-
-Object.values(grouped).forEach(group => {
-    const test = group[0];
-    // Each variant carries its own slug id, so buttons on a shared row still
-    // run their own testlist file.
-    const buttons = group.map(t =>
-    (t.variants || Object.entries(t.types || {}).map(([type]) => ({
-        variant: type, id: t.id, status: (t.latest_status || {})[type] || ""
-    }))).map(v => {
-        let cls = "gray";
-        if (v.status === "PASS") cls = "green";
-        if (v.status === "WARN") cls = "warn";
-        if (v.status === "FAIL") cls = "red";
-
-        return `<button class="${cls}" onclick="startTest('${v.id}', '${t.display_name}', '${v.variant}')">${v.variant}</button>`;
-    }).join("")
-).join("");
-
-// The row IS the container, so both its label and its link are the
-// container's id. A child testlist is a button, never a page.
-const testHref = `/test/${encodeURIComponent(test.container_id)}`;
-html += `<tr>
-    <td><a class="test-link" href="${testHref}">${test.group_label || test.display_name}</a></td>
-    <td><a class="test-link" href="${testHref}">${test.container_id}</a></td>
-    <td class="buttons-col">${test.system}</td>
-    <td class="buttons-cell">${buttons}</td>
+        p.containers.forEach(c => {
+            const buttons = home.mode === "tiles" ? squaresHtml(c.squares || "") : rowsHtml(c);
+            // shown_sections in container settings can leave testlists off this row; the container page lists them all
+            const hiddenNote = c.hidden
+                ? ` <a class="test-link" href="/test/${encodeURIComponent(c.id)}" title="left off this row by the container's Home page row setting; the container page lists them all">+${c.hidden} hidden</a>` : "";
+            // The row IS the container, so its label and link are the container's; a testlist is a button, never a page
+            const testHref = `/test/${encodeURIComponent(c.id)}`;
+            html += `<tr>
+    <td><a class="test-link" href="${testHref}">${c.label}</a></td>
+    <td><a class="test-link" href="${testHref}">${c.id}</a></td>
+    <td class="buttons-col">${c.system}</td>
+    <td class="buttons-cell">${buttons}${hiddenNote}</td>
 </tr>`;
-});
-
-
+        });
         html += `</table></div>`;
         container.insertAdjacentHTML("beforeend", html);
     }
@@ -385,8 +299,8 @@ const updateStriping = (rows) => {
         return;
     }
 
-    btn.style.backgroundColor = (i % 2 === 0) ? "#007bff" : "#3399ff";
-    btn.style.color = "white";
+    btn.style.backgroundColor = (i % 2 === 0) ? "var(--button, #007bff)" : "var(--button-hover, #3399ff)";
+    btn.style.color = "var(--button-text, white)";
 });
     });
 };
@@ -394,11 +308,6 @@ const updateStriping = (rows) => {
 
     document.querySelectorAll(".platform-section").forEach(section => {
         const rows = Array.from(section.querySelectorAll("tr")).slice(1);
-        updateStriping(rows);
-    });
-
-    document.querySelectorAll("#most-recent-table").forEach(tbl => {
-        const rows = Array.from(tbl.querySelectorAll("tr")).slice(1);
         updateStriping(rows);
     });
 

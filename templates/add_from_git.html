@@ -33,7 +33,7 @@ const fmt = n => {
     return (i ? n.toFixed(1) : n) + " " + u[i];
 };
 
-function msg(html, bad) { $("g-msg").innerHTML = bad ? `<span style="color:#b00;">${html}</span>` : html; }
+function msg(html, bad) { $("g-msg").innerHTML = bad ? `<span style="color:var(--danger, #b00);">${html}</span>` : html; }
 
 function reset() {
     staged = null;

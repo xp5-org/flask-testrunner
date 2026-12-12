@@ -1,37 +1,52 @@
+import os as _os, sys as _sys
+_HELPERS = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "helpers")
+if _HELPERS not in _sys.path:
+    _sys.path.insert(0, _HELPERS)
 import os
 import sys
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.pycache_prefix = os.path.join(BASE_DIR, "pycache")
+# per-host local bytecode cache, the same dir app.py sets; never the shared tree
+import tempfile
+sys.pycache_prefix = (os.environ.get("RUNNER_PYCACHE")
+                      or os.path.join(tempfile.gettempdir(), "testrunner-pycache"))
 import time
 import re
+import json
 import shutil
+import threading
 import datetime
 import glob
 import importlib
 from collections import defaultdict
+from html import escape as html_escape
 import reporthelper
+import proccheck
 import appstate
 from appstate import progress_state
 from dbhelper import db
 import stepplan
+import cascade
+import grouphelper
 import runsession
 import drafthelper
 import apphelpers
 import dispatchhelper
 import buildhelper
+import projecthelper
+import hostflags
+import resultstore
+import errorlog
 import apphelpers as testid
 
-TESTSRC_HELPERDIR = "/testsrc/helpers"
-TESTSRC_BASEDIR = "/testsrc/"
+import testsrcpaths
+TESTSRC_HELPERDIR = testsrcpaths.PYHELPERS
+TESTSRC_BASEDIR = testsrcpaths.TESTSRC_BASE + os.sep
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-REPORT_DIR = os.path.join(BASE_DIR, "reports")
-compile_logs_dir = os.path.join(BASE_DIR, "compile_logs")
-DB_PATH = os.path.join(BASE_DIR, "report.sqlite")
-TESTSRC_ROOT = "/testsrc/sourcedir"
-# How many directory levels below TESTSRC_ROOT to look for a __testparent__.py
-# before giving up on a branch. Covers both the 1-deep (flask-qemu-automation)
-# and 2-deep (c64/cc65) source trees; scanning stops the moment a marker is
-# found, so raising this doesn't cost anything for shallower trees.
+import storagepaths
+# OCR/screenshot output: COMPILE_LOGS_ROOT/<run_id>/ (shared with qemuhelpers.ocrlogdir)
+COMPILE_LOGS_ROOT = os.path.join(testsrcpaths.TESTSRC_BASE, "compile_logs")
+TESTSRC_ROOT = testsrcpaths.SOURCEDIR
+# max directory depth below TESTSRC_ROOT to search for __testparent__.py
 PROJECT_SCAN_MAX_DEPTH = 3
 
 failed_loads = []
@@ -48,15 +63,7 @@ context = {
 
 TESTLIST_PREFIXES = ("__testlist__")
 
-# A step that succeeded (truthy first element of its (bool, str) return) can
-# still opt into WARN instead of PASS by printing a line starting with this
-# marker in its message -- same convention reporthelper.py already uses for
-# "ARTIFACT:" lines. This keeps the step-function contract untouched: every
-# existing dispatch_functions.py function's plain True/False keeps meaning
-# exactly PASS/FAIL, and nothing needs to widen its return type to pick up
-# WARN. A failing step (success is falsy) is never upgraded by this -- WARN
-# describes an expected, measured property of a passing run, not a softened
-# failure.
+# message line starting with this marker turns a passing step into WARN (cf. "ARTIFACT:" in reporthelper.py)
 WARN_MARKER = "TESTRUNNER_WARN:"
 
 
@@ -87,8 +94,6 @@ class TestrunnerTimer:
         return cls.stop_times.get(test_name)
 
 
-
-
 def load_testfile_from_path(fpath):
     global failed_loads
     rel = os.path.relpath(fpath, TESTSRC_ROOT)
@@ -108,13 +113,8 @@ def load_testfile_from_path(fpath):
 
 
 def load_config_from_path(fpath):
-    """Exec a testlist file in isolation and return its CONFIG dict (or None).
-
-    For a testlist whose CONFIG is computed rather than a pure literal, this is
-    the only way to see the real steps -- static parsing cannot run the helper
-    that builds them. Executing calls init_test_env, which registers the module
-    under whatever __name__ it is given, so the registry is snapshotted and
-    restored to keep a throwaway entry out of the test list.
+    """Exec a testlist file in isolation -> its CONFIG dict, or None.
+    Registry is snapshotted and restored around the exec.
     """
     if not fpath or not os.path.exists(fpath):
         return None
@@ -140,52 +140,32 @@ def load_config_from_path(fpath):
             apphelpers.testfile_registry.update(saved_registry)
 
 
-# What the last full reload_tests() saw on disk, and the registry it built:
-# (signature, frozenset of module names). A reload whose scan matches both is
-# skipped -- re-importing every testlist costs hundreds of NFS round-trips and
-# every page load used to pay it, often twice.
+# last reload_tests() result: (signature, frozenset of module names, {path: (mtime_ns, size)}, racy paths).
+# signature is the scan tuple other caches key on. Racy paths had an mtime too close to the scan to trust
+# and are loaded again on the next reload, since a same-size rewrite in that window keeps the same stat.
 _last_load = None
+# a file whose mtime is within this many ns of the scan start is racy
+_RACY_NS = 3_000_000_000
 
 
 def _scan_testlists():
-    """Walk TESTSRC_ROOT for project dirs and their testlists.
-
-    Returns ([(project_dir, [testlist fnames])], signature). The signature is
-    every .py file's (path, mtime, size) in each project dir -- testlists, the
-    __testparent__.py stub and __testplan__.py alike, since an edit to any of
-    them changes what a reload produces. A new, removed or edited file changes
-    it; nothing else is read.
+    """Registered container dirs -> ([(project_dir, [testlist fnames])], signature).
+    Dirs come from the container registry (projecthelper; filled by POST /api/v1/containers/scan), so no sourcedir walk
+    per call. With nothing registered yet, TESTSRC_ROOT is walked once and the registry seeded from it.
+    signature = every .py file's (path, mtime, size) per project dir.
     """
-    # A project dir is any directory under TESTSRC_ROOT that has a
-    # __testparent__.py beside its testlists. Different source trees nest
-    # these at different depths
-    project_dirs = []
+    project_dirs = projecthelper.registered_dirs()
+    if project_dirs is None:
+        project_dirs, _orphans = projecthelper.find_container_dirs(TESTSRC_ROOT, PROJECT_SCAN_MAX_DEPTH)
+        projecthelper.seed(project_dirs)
+    # a registered dir that lost its stub (deleted, moved) is skipped until the next scan drops it
+    project_dirs = sorted(d for d in project_dirs
+                          if os.path.isfile(os.path.join(d, apphelpers.TESTPARENT_FILE)))
+    return _scan_dirs(project_dirs)
 
-    def _scan_for_project_dirs(dirpath, depth):
-        if os.path.isfile(os.path.join(dirpath, apphelpers.TESTPARENT_FILE)):
-            project_dirs.append(dirpath)
-            return
-        if depth >= PROJECT_SCAN_MAX_DEPTH:
-            return
-        try:
-            entries = os.scandir(dirpath)
-        except OSError:
-            return
-        with entries:
-            subdirs = [e.path for e in entries if e.is_dir(follow_symlinks=False)]
-        for subdir in subdirs:
-            _scan_for_project_dirs(subdir, depth + 1)
 
-    try:
-        top_dirs = sorted(e.path for e in os.scandir(TESTSRC_ROOT)
-                           if e.is_dir(follow_symlinks=False))
-    except OSError:
-        top_dirs = []
-
-    for top_dir in top_dirs:
-        _scan_for_project_dirs(top_dir, 1)
-    project_dirs.sort()
-
+def _scan_dirs(project_dirs):
+    """Container dirs -> ([(project_dir, [fnames])], signature of their .py files)."""
     projects, signature = [], []
     for project_dir in project_dirs:
         try:
@@ -206,73 +186,391 @@ def _scan_testlists():
 
 
 def ensure_loaded():
-    """Full reload only if the registry isn't the one the last reload built.
-
-    No disk scan: for readers that just need a populated registry and the
-    last reload's failed_loads (run_testfile() empties both on every run).
-    """
+    """Reload unless the registry is the one the last reload built. No disk scan when it is."""
     with apphelpers.registry_lock:
         if _last_load is not None and _last_load[1] == frozenset(apphelpers.testfile_registry):
             return
-    reload_tests(force=True)
+    reload_tests()
 
 
-def reload_tests(force=False):
-    """Rebuild testfile_registry from disk, unless nothing changed.
+def _expected_modules(projects):
+    """{modname: abs path} of every testlist file in the scanned project dirs, first path wins per modname."""
+    out = {}
+    for project_dir, fnames in projects:
+        for fname in fnames:
+            if fname == "__init__.py" or not (fname.startswith(TESTLIST_PREFIXES) and fname.endswith(".py")):
+                continue
+            fpath = os.path.join(project_dir, fname)
+            modname = os.path.relpath(fpath, TESTSRC_ROOT).replace(os.sep, ".")[:-3]
+            out.setdefault(modname, os.path.abspath(fpath))
+    return out
 
-    Skipped when the testlist files on disk match the last reload AND the
-    registry still holds what that reload built (run_testfile() clears it and
-    imports only the module it runs). force=True always rebuilds.
-    """
-    global failed_loads, _last_load
-    # The walk happens outside the lock so concurrent readers aren't held up
-    # by directory I/O; only the compare-and-rebuild is serialized.
+
+def _load_into_registry(modname, fpath):
+    load_testfile_from_path(fpath)
+    if modname in apphelpers.testfile_registry:
+        apphelpers.testfile_registry[modname]["__full_path__"] = fpath
+
+
+def reload_tests(force=False, local=False):
+    """Bring testfile_registry up to date with disk.
+    A worker linked to the manager takes the manager's registry snapshot instead (_fed_reload) and scans nothing;
+    local=True or force=True always scans this host's view of the tree.
+    Only the testlists that need it are exec'd again: a testlist whose own file changed, every testlist in a dir where
+    any other .py changed, such as __testparent__.py or __testplan__.py, and a testlist missing from the registry.
+    Entries whose file is gone are dropped. force=True rebuilds every testlist from scratch."""
+    global failed_loads, _last_load, _fed_rev
+    if not force and not local and _fed_reload():
+        return
+    scan_start = time.time_ns()
     projects, signature = _scan_testlists()
+    files = {path: (mtime, size) for path, mtime, size in signature}
+    racy = frozenset(path for path, (mtime, _size) in files.items()
+                     if mtime is None or mtime >= scan_start - _RACY_NS)
 
-    # Serialize the whole clear-then-rebuild against any other thread that
-    # reloads or reads the registry -- see apphelpers.registry_lock.
     with apphelpers.registry_lock:
-        if (not force and _last_load is not None
-                and _last_load[0] == signature
-                and _last_load[1] == frozenset(apphelpers.testfile_registry)):
+        registry = apphelpers.testfile_registry
+        if (not force and _last_load is not None and not _last_load[3]
+                and _last_load[0] == signature and _last_load[1] == frozenset(registry)):
             return
-
-        failed_loads.clear()
-        apphelpers.clear_registries()
 
         if TESTSRC_ROOT not in sys.path:
             sys.path.insert(0, TESTSRC_ROOT)
+        expected = _expected_modules(projects)
 
-        seen_modules = set()
-        for project_dir, fnames in projects:
-            for fname in fnames:
-                if fname == "__init__.py":
-                    continue
-                # Extension check, not just the prefix: a compiled
-                # "__testlist__foo.cpython-313.pyc" starts with the marker too.
-                if not (fname.startswith(TESTLIST_PREFIXES) and fname.endswith(".py")):
-                    continue
-                fpath = os.path.join(project_dir, fname)
+        if force or _last_load is None:
+            failed_loads.clear()
+            apphelpers.clear_registries()
+            for modname, fpath in expected.items():
+                _load_into_registry(modname, fpath)
+        else:
+            old_files = _last_load[2]
+            changed = {p for p in old_files.keys() | files.keys() if old_files.get(p) != files.get(p)}
+            changed |= _last_load[3]
+            dirty_dirs = {os.path.dirname(p) for p in changed
+                          if not os.path.basename(p).startswith(TESTLIST_PREFIXES)}
+            failed = {f["module"] for f in failed_loads}
+            reload_mods = {m for m, fpath in expected.items()
+                           if fpath in changed or os.path.dirname(fpath) in dirty_dirs
+                           or (m not in registry and m not in failed)}
+            drop = (registry.keys() - expected.keys()) | reload_mods
+            if changed or drop:
+                apphelpers._parent_cache.clear()
+                stepplan.clear_plan_cache()
+            for modname in drop:
+                registry.pop(modname, None)
+            failed_loads[:] = [f for f in failed_loads if f["module"] not in drop]
+            for modname in sorted(reload_mods):
+                _load_into_registry(modname, expected[modname])
 
-                # module name from relative path
-                rel_path = os.path.relpath(fpath, TESTSRC_ROOT)
-                modname = rel_path.replace(os.sep, ".")[:-3]
+        _last_load = (signature, frozenset(registry), files, racy)
+        _fed_rev = None
 
-                if modname not in seen_modules:
-                    # Load the module first so decorators populate the registry
-                    load_testfile_from_path(fpath)
 
-                # Only set __full_path__ if the module registered itself
-                if modname in apphelpers.testfile_registry:
-                    apphelpers.testfile_registry[modname]["__full_path__"] = os.path.abspath(fpath)
+def _same_stat(a, b):
+    """Stat pairs equal to the microsecond: an SMB client reports mtime in 100 ns steps, the manager's mount in ns."""
+    if a is None or b is None or a[0] is None or b[0] is None:
+        return a == b
+    return a[0] // 1000 == b[0] // 1000 and a[1] == b[1]
 
-                seen_modules.add(modname)
 
-        _last_load = (signature, frozenset(apphelpers.testfile_registry))
+def refresh_for_run(module_name):
+    """Run start: bring the run's own container dir up to date from this host's disk, whatever the rest of the registry
+    came from. The run's container key, its slot and build inputs, and the {tool} tokens its siblings declare all come
+    from these entries, so a testlist or __testparent__.py edited a moment ago is what the run uses."""
+    global _last_load
+    with apphelpers.registry_lock:
+        entry = apphelpers.testfile_registry.get(module_name) or {}
+        load = _last_load
+    fpath = entry.get("__full_path__")
+    if not fpath or load is None:
+        return
+    project_dir = os.path.dirname(fpath)
+    scan_start = time.time_ns()
+    projects, signature = _scan_dirs([project_dir])
+    files = {p: (m, s) for p, m, s in signature}
+    racy = frozenset(p for p, (m, _s) in files.items() if m is None or m >= scan_start - _RACY_NS)
+    with apphelpers.registry_lock:
+        load = _last_load
+        registry = apphelpers.testfile_registry
+        old = {p: v for p, v in load[2].items() if os.path.dirname(p) == project_dir}
+        changed = {p for p in old.keys() | files.keys() if not _same_stat(old.get(p), files.get(p))}
+        changed |= {p for p in load[3] if os.path.dirname(p) == project_dir}
+        expected = _expected_modules(projects)
+        in_dir = {m for m, e in registry.items()
+                  if e.get("__full_path__") and os.path.dirname(e["__full_path__"]) == project_dir}
+        dir_dirty = any(not os.path.basename(p).startswith(TESTLIST_PREFIXES) for p in changed)
+        failed = {f["module"] for f in failed_loads}
+        reload_mods = {m for m, p in expected.items()
+                       if dir_dirty or p in changed or (m not in registry and m not in failed)}
+        drop = (in_dir - expected.keys()) | reload_mods
+        if drop or changed:
+            apphelpers._parent_cache.clear()
+            stepplan.clear_plan_cache()
+        for m in drop:
+            registry.pop(m, None)
+        failed_loads[:] = [f for f in failed_loads if f["module"] not in drop]
+        for m in sorted(reload_mods):
+            _load_into_registry(m, expected[m])
+        merged = {p: v for p, v in load[2].items() if os.path.dirname(p) != project_dir}
+        merged.update(files)
+        _last_load = (tuple(sorted((p, m, s) for p, (m, s) in merged.items())), frozenset(registry), merged,
+                      frozenset(p for p in load[3] if os.path.dirname(p) != project_dir) | racy)
+    if reload_mods or drop:
+        print(f"registry: run start reloaded {len(reload_mods)} testlist(s) in {_rel(project_dir)} from disk")
+
+
+# ---------------------------------------------------------------- registry feed
+# The manager serves its registry as plain data (GET /api/v1/registry/snapshot) and names its revision in every hub
+# sync reply. A worker installs that snapshot instead of exec'ing ~1000 testlists over its NFS/SMB mount, and fetches
+# again only when the revision changes. A run still execs its own testlist from disk (run_testfile).
+# RUNNER_REGISTRY_FEED=0 turns the feed off on a host.
+
+FEED_ON = os.environ.get("RUNNER_REGISTRY_FEED", "1") != "0"
+FEED_TIMEOUT = 15        # seconds one snapshot fetch may take
+REV_SCAN_EVERY = 5       # manager: seconds between the background rescans that keep registry_rev() current
+_fed_rev = None          # revision of the installed snapshot; None once a local scan replaced it
+_rev_cache = [None, None]            # [_last_load the revision was computed for, revision]
+_rev_scan = {"at": 0.0, "busy": False}
+_rev_lock = threading.Lock()
+feed_state = {"last_take": None, "last_error": None}   # GET /api/v1/registry/feed
+
+
+def _rel(path):
+    """Absolute path under TESTSRC_ROOT -> "/"-separated relative path, the form a snapshot carries."""
+    return os.path.relpath(path, TESTSRC_ROOT).replace(os.sep, "/")
+
+
+def _local(rel):
+    return os.path.join(TESTSRC_ROOT, *rel.split("/"))
+
+
+def _rev_of(load):
+    """(revision, entries with relative paths, relative signature) of the registry `load` describes."""
+    import hashlib
+    with apphelpers.registry_lock:
+        entries = {m: dict(e, __full_path__=_rel(e["__full_path__"])) if e.get("__full_path__") else dict(e)
+                   for m, e in apphelpers.testfile_registry.items()}
+        failed = sorted(f["module"] for f in failed_loads)
+    sig = [(_rel(p), m, s) for p, m, s in load[0]]
+    blob = json.dumps([sig, entries, failed], sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16], entries, sig
+
+
+def registry_rev():
+    """Revision of this host's registry for hub sync replies; never blocks. A rescan runs in the background at most
+    every REV_SCAN_EVERY seconds, so a testlist edit reaches workers a few seconds later. None until the first load."""
+    now = time.monotonic()
+    with _rev_lock:
+        if not _rev_scan["busy"] and now - _rev_scan["at"] >= REV_SCAN_EVERY:
+            _rev_scan.update(busy=True, at=now)
+            threading.Thread(target=_rev_rescan, daemon=True, name="registry-rev").start()
+        load = _last_load
+        if load is None:
+            return None
+        if _rev_cache[0] is load:
+            return _rev_cache[1]
+    rev = _rev_of(load)[0]
+    with _rev_lock:
+        _rev_cache[:] = [load, rev]
+    return rev
+
+
+def _rev_rescan():
+    try:
+        reload_tests(local=True)
+    except Exception as e:
+        print(f"registry feed: rescan failed: {type(e).__name__}: {e}")
+    finally:
+        with _rev_lock:
+            _rev_scan["busy"] = False
+
+
+def registry_snapshot():
+    """This host's registry as plain data with paths relative to TESTSRC_ROOT (GET /api/v1/registry/snapshot)."""
+    reload_tests(local=True)
+    load = _last_load
+    rev, entries, sig = _rev_of(load)
+    with _rev_lock:
+        _rev_cache[:] = [load, rev]
+    with apphelpers.registry_lock:
+        failed = [dict(f) for f in failed_loads]
+    return {"rev": rev, "entries": entries, "signature": sig,
+            "racy": sorted(_rel(p) for p in load[3]), "failed": failed}
+
+
+def _install_snapshot(snap):
+    """Make a fetched snapshot this host's registry, with paths mapped onto this host's mount of the tree.
+    _last_load is set from the manager's stat values, so a later local scan reloads whatever this host sees differently."""
+    global _last_load, _fed_rev
+    entries = {m: dict(e, __full_path__=_local(e["__full_path__"])) if e.get("__full_path__") else dict(e)
+               for m, e in snap["entries"].items()}
+    signature = tuple(sorted((_local(p), m, s) for p, m, s in snap["signature"]))
+    files = {p: (m, s) for p, m, s in signature}
+    with apphelpers.registry_lock:
+        if TESTSRC_ROOT not in sys.path:
+            sys.path.insert(0, TESTSRC_ROOT)
+        apphelpers.clear_registries()
+        apphelpers.testfile_registry.update(entries)
+        failed_loads[:] = [dict(f) for f in snap.get("failed") or []]
+        _last_load = (signature, frozenset(apphelpers.testfile_registry), files,
+                      frozenset(_local(p) for p in snap.get("racy") or []))
+        _fed_rev = snap["rev"]
+
+
+def _fetch_snapshot(base):
+    """GET <base>/api/v1/registry/snapshot -> snapshot dict, or None."""
+    import gzip
+    import urllib.request
+    import authz
+    req = urllib.request.Request(base.rstrip("/") + "/api/v1/registry/snapshot",
+                                 headers=authz.internal_headers({"Accept-Encoding": "gzip"}))
+    try:
+        with urllib.request.urlopen(req, timeout=FEED_TIMEOUT) as r:
+            raw = r.read()
+            if r.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+        snap = json.loads(raw.decode("utf-8"))["data"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        feed_state["last_error"] = {"base": base, "error": f"{type(e).__name__}: {e}", "at": time.time()}
+        print(f"registry feed: {base}: {type(e).__name__}: {e}")
+        return None
+    if not (isinstance(snap, dict) and snap.get("rev") and isinstance(snap.get("entries"), dict)
+            and isinstance(snap.get("signature"), list)):
+        print(f"registry feed: {base}: malformed snapshot")
+        return None
+    return snap
+
+
+def _take_from(base, why):
+    t0 = time.monotonic()
+    snap = _fetch_snapshot(base)
+    if snap is None:
+        return False
+    try:
+        _install_snapshot(snap)
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        print(f"registry feed: {base}: bad snapshot: {type(e).__name__}: {e}")
+        return False
+    secs = round(time.monotonic() - t0, 2)
+    feed_state["last_take"] = {"base": base, "why": why, "seconds": secs, "at": time.time(),
+                               "rev": snap["rev"], "testlists": len(snap["entries"])}
+    print(f"registry feed: {len(snap['entries'])} testlists from {base} ({why}) in {secs:.1f}s, rev {snap['rev']}")
+    return True
+
+
+def _fed_reload():
+    """Worker side of reload_tests(): True when the registry now matches the manager's revision, False to scan locally.
+    Feeds only while this host is not the manager and its last hub sync is fresh and named a revision."""
+    if not FEED_ON:
+        return False
+    import clusterhub
+    client = clusterhub.CLIENT
+    if clusterhub.HUB.active or not client.manager_host() or not client.base:
+        return False
+    rev, base = client.registry_rev, client.base
+    if not rev:
+        return False
+    with apphelpers.registry_lock:
+        if _fed_rev == rev and _last_load is not None and _last_load[1] == frozenset(apphelpers.testfile_registry):
+            return True
+    return _take_from(base, "revision changed")
+
+
+def initial_load():
+    """Startup load. A worker takes the snapshot from the manager named in the lease beacon, the one cluster file it
+    reads anyway at join; the lease holder itself, or a host the manager does not answer, scans the tree."""
+    if FEED_ON:
+        try:
+            import clusterhelper
+            import clusterhub
+            lease = clusterhelper._read(clusterhelper.LEASE_FILE) or {}
+            if lease.get("host") and lease.get("expires", 0) > time.time() \
+                    and hostflags._host_key(lease["host"]) != hostflags._host_key(clusterhelper.me()):
+                for base in clusterhub.CLIENT._candidates(lease):
+                    if _take_from(base, f"startup, manager {lease['host']}"):
+                        return
+        except Exception as e:
+            print(f"registry feed: startup fetch failed: {type(e).__name__}: {e}")
+    reload_tests(local=True)
+
+
+def feed_status():
+    """Where this host's registry came from: the manager's snapshot (fed) or its own scan."""
+    import clusterhub
+    with apphelpers.registry_lock:
+        fed = _fed_rev is not None and _last_load is not None \
+              and _last_load[1] == frozenset(apphelpers.testfile_registry)
+        count = len(apphelpers.testfile_registry)
+    return {"enabled": FEED_ON, "fed": fed, "fed_rev": _fed_rev, "manager_rev": clusterhub.CLIENT.registry_rev,
+            "is_manager": clusterhub.HUB.active, "testlists": count, **feed_state}
+
+
+# ---------------------------------------------------------------- handover digest
+# The hub hashes a testlist's files the moment it hands the item to a node (not while it waits in the queue); the node
+# hashes the same files on its own mount before step 0 and refuses the run when they still differ after DIGEST_WAIT.
+# Files: the testlist itself plus every other .py in its container dir that is not a testlist (__testparent__.py,
+# __testplan__.py, helper modules), the same set whose change makes reload_tests() reload the dir.
+
+DIGEST_WAIT = 30         # seconds a node polls its mount for the manager's file contents before refusing
+DIGEST_POLL = 1.0
+
+
+def _digest_at(rel):
+    """{"rel", "sha", "files": {name: sha}} of the testlist at `rel` (relative to TESTSRC_ROOT) on this host's mount."""
+    import hashlib
+    fpath = _local(rel)
+    d, own = os.path.dirname(fpath), os.path.basename(fpath)
+    names = {own}
+    try:
+        with os.scandir(d) as it:
+            names |= {e.name for e in it if e.name.endswith(".py") and not e.name.startswith(TESTLIST_PREFIXES)
+                      and e.is_file(follow_symlinks=False)}
+    except OSError:
+        pass
+    files = {}
+    for n in sorted(names):
+        try:
+            with open(os.path.join(d, n), "rb") as f:
+                files[n] = hashlib.sha256(f.read()).hexdigest()[:16]
+        except OSError:
+            files[n] = "missing"
+    whole = hashlib.sha256(json.dumps(files, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return {"rel": rel, "sha": whole, "files": files}
+
+
+def testlist_digest(test_id):
+    """Handover digest of a registered testlist (manager side), or None when it is not registered here."""
+    with apphelpers.registry_lock:
+        modname = testid.resolve(test_id, apphelpers.testfile_registry.keys()) or test_id
+        fpath = (apphelpers.testfile_registry.get(modname) or {}).get("__full_path__")
+    return _digest_at(_rel(fpath)) if fpath else None
+
+
+def verify_digest(want, cap=DIGEST_WAIT, poll=DIGEST_POLL):
+    """Node side: (True, None) once this host's files hash as the manager's did at handover, else (False, why)
+    after `cap` seconds. A lagging NFS/SMB client cache usually catches up within a few seconds."""
+    deadline = time.monotonic() + cap
+    while True:
+        got = _digest_at(want["rel"])
+        if got["sha"] == want["sha"]:
+            return True, None
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(poll, left))
+    theirs = want.get("files") or {}
+    diff = sorted(n for n in set(theirs) | set(got["files"]) if theirs.get(n) != got["files"].get(n))
+    return False, (f"testlist files differ from the manager's at handover after {cap:g}s: "
+                   f"{', '.join(diff) or want['rel']} in {os.path.dirname(want['rel'])}")
+
+
+import clusterhub as _clusterhub
+_clusterhub.REGISTRY_REV = registry_rev
+_clusterhub.ITEM_DIGEST = testlist_digest
 
 
 def run_registered_test(name, registry, context):
-    # this runs each individual decorated test step
     for test_func in registry:
         if test_func.test_description == name:
             info = getattr(test_func, "test_info", "")
@@ -292,7 +590,7 @@ def run_registered_test(name, registry, context):
                     log_output = result[1]
                     stdout_output = result[2] if len(result) == 3 else ""
                 else:
-                    success = result # Fallback if test returns a single value
+                    success = result
 
                 if context.get("abort") is True:
                     status = "FAIL"
@@ -322,24 +620,21 @@ def run_registered_test(name, registry, context):
 
 
 def run_testfile(module_name, state=None, options=None):
-    """Run one testlist. `options` (all optional) carries the interactive-run
-    knobs from POST /api/v1/runs: interactive (False for batch items),
-    source (lkg|draft), mode, on_fault, suspend_timeout (minutes),
-    suspend_timeout_action -- see runsession.RunSession."""
+    """Run one testlist. options (all optional), from POST /api/v1/runs: interactive, source (lkg|draft), mode, on_fault, suspend_timeout (minutes), suspend_timeout_action (see runsession.RunSession)."""
     global failed_loads
     failed_loads.clear()
     
     all_tests = []
     test_descriptions = []
     context = {"sock": None, "abort": False, "abort_sticky": False}
-    # Publish the context so /api/v1/instances can reach the live emulator
-    # objects the steps put in it. Deliberately NOT cleared when the run ends:
-    # a test commonly leaves its VM up on purpose, and that instance stays
-    # viewable until the next run replaces the context.
     appstate.live_context.publish(context, module_name)
 
     with apphelpers.registry_lock:
         meta = apphelpers.testfile_registry.get(module_name)
+        if not meta:
+            # a testlist added since the last reload; scan this host's tree, the manager's snapshot may predate it
+            reload_tests(local=True)
+            meta = apphelpers.testfile_registry.get(module_name)
         if not meta:
             print(f"ERROR: {module_name} not found in testfile_registry")
             if state:
@@ -351,28 +646,64 @@ def run_testfile(module_name, state=None, options=None):
             print(f"ERROR: no __full_path__ for {module_name}")
             return []
 
+        # The step registries are cleared so a legacy testlist runs only its own functions. Every other
+        # testfile_registry entry is put back afterwards: a registry holding only this module makes the next
+        # page or API call do a full reload of every testlist under registry_lock, about 4 s with ~1000 testlists.
+        saved_registry = dict(apphelpers.testfile_registry)
         apphelpers.clear_registries()
         mod = load_testfile_from_path(full_path)
-    
+        if module_name in apphelpers.testfile_registry:
+            apphelpers.testfile_registry[module_name]["__full_path__"] = os.path.abspath(full_path)
+            # the entry the exec just registered, not the one read before it: container key and tool flags match this file
+            meta = apphelpers.testfile_registry[module_name]
+        for other, entry in saved_registry.items():
+            if other != module_name:
+                apphelpers.testfile_registry.setdefault(other, entry)
+
     session = None
-    # Which container this run belongs to, for build tracking. A/B runs
-    # (options["build_override"]) swap one CONFIG key for a registered
-    # build's snapshot; every run, A/B or not, records which build it used.
     container_key = testid.container_id(meta.get("id"), meta.get("system"))
     build_override = (options or {}).get("build_override")
-    # "Build A"/"Build B" on a build_tool: the opposite direction from
-    # build_override -- there's no existing build to swap in, this run IS
-    # what produces one. Slot's stored input (buildhelper.set_build_input)
-    # is merged onto CONFIG before the run, and the result is registered
-    # straight into that slot below once the run passes.
+    # "Build A"/"Build B" on a build_tool: slot input (buildhelper.set_build_input) merged onto CONFIG; result registered into the slot on pass
     build_input_slot = (options or {}).get("build_input_slot")
+    # One cell of the container's cascade (cascade.py): CONFIG keys swapped
+    # and steps skipped before anything else sees the config.
+    cascade_cell = None
     build_attr = None
     if mod and hasattr(mod, "CONFIG") and "steps" in mod.CONFIG:
         config = mod.CONFIG
+        try:
+            config, cascade_cell = cascade.apply(config, cascade.parent_for(full_path),
+                                                 (options or {}).get("cell"),
+                                                 container_dir=os.path.dirname(os.path.abspath(full_path)))
+        except (cascade.CascadeError, apphelpers.ParentError) as e:
+            print(f"ERROR: {module_name}: {e}")
+            if state:
+                state.step, state.test_name = "Error", str(e)
+            return []
+        if (options or {}).get("group"):
+            # distributed test group member (grouphelper.py): its CONFIG morph and {group_*} tokens
+            try:
+                config = grouphelper.apply_member(config, options["group"])
+            except (ValueError, KeyError) as e:
+                print(f"ERROR: {module_name}: group member: {e}")
+                if state:
+                    state.step, state.test_name = "Error", str(e)
+                return []
+        if not build_input_slot:
+            # a release list builds as PARENT["release_slot"], e.g. the combined slot, unless "Build <slot>"
+            # picked one. A pinned build does not change that: the list builds its own 86Box
+            build_input_slot = buildhelper.release_slot(container_key, config)
         if build_input_slot:
-            input_overrides = buildhelper.get_build_inputs(container_key).get(build_input_slot) or {}
-            if input_overrides:
-                config = {**config, **input_overrides}
+            all_inputs = buildhelper.get_build_inputs(container_key)
+            try:
+                stacked = buildhelper.apply_slot_stack(config, container_key, build_input_slot, all_inputs)
+            except buildhelper.BuildError as e:
+                print(f"ERROR: {module_name}: {e}")
+                if state:
+                    state.step, state.test_name = "Error", str(e)
+                return []
+            config = stacked or buildhelper.apply_build_input(config, build_input_slot,
+                                                              all_inputs.get(build_input_slot) or {})
         override_build = None
         if build_override:
             try:
@@ -382,36 +713,36 @@ def run_testfile(module_name, state=None, options=None):
                 if state:
                     state.step, state.test_name = "Error", str(e)
                 return []
-        dispatch = dispatchhelper.load_step_dispatch("/testsrc/pyhelpers")
-        # The container plan is captured here, once: expansion inside the
-        # session always uses this copy, so an edit to __testplan__.py
-        # mid-run cannot reach a run already past its boot line.
+        dispatch = dispatchhelper.load_step_dispatch(testsrcpaths.PYHELPERS)
         try:
             plan = (stepplan.load_plan(os.path.dirname(os.path.abspath(full_path)))
                     if stepplan.has_references(config) else None)
-            # strict: a misspelt template id aborts the run rather than
-            # quietly running a shorter test, which would look like a pass.
             session = runsession.RunSession(
                 run_id=getattr(state, "run_id", "") or module_name,
                 module=module_name, full_path=full_path, config=config,
                 raw_steps=config.get("steps") or [], plan=plan,
                 dispatch=dispatch, context=context,
                 interactive=bool((options or {}).get("interactive", True)),
-                # No explicit source: an interactive run uses whichever
-                # version the user made active; batch items always the .py.
-                source=((options or {}).get("source")
+                source=("lkg" if cascade_cell and not cascade.is_vm_matrix(config)
+                        else (options or {}).get("source")
                         or ("draft" if (options or {}).get("interactive", True)
                             and drafthelper.is_active(full_path) else "lkg")),
                 mode=(options or {}).get("mode"),
                 on_fault=(options or {}).get("on_fault"),
                 suspend_timeout=(options or {}).get("suspend_timeout"),
                 suspend_timeout_action=(options or {}).get("suspend_timeout_action"),
+                jitter=bool((options or {}).get("jitter")),
             )
         except (stepplan.PlanError, ValueError) as e:
             print(f"ERROR: {module_name}: {e}")
             if state:
                 state.step, state.test_name = "Error", str(e)
             return []
+        if cascade_cell and not cascade.is_vm_matrix(config):
+            session.follows_draft = False
+        if cascade.is_vm_matrix(config) and config.get("_vm_overrides"):
+            print(f"[vmconfig] {module_name} cell {cascade_cell}: test box_cfg overrides "
+                  f"{', '.join(config['_vm_overrides'])}")
         if override_build is not None:
             try:
                 buildhelper.check_referenced(session.config, override_build, session.plan)
@@ -420,16 +751,44 @@ def run_testfile(module_name, state=None, options=None):
                 if state:
                     state.step, state.test_name = "Error", str(e)
                 return []
+        # tool registry: bind {tool token}s to the newest registered output, else refuse
+        declared = {n: m for m, info in apphelpers.testfile_registry.items()
+                    if info.get("tool_build")
+                    and testid.container_id(info.get("id"), info.get("system")) == container_key
+                    for n in info.get("tool_outputs") or []}
+        try:
+            session.config, _tools_used = buildhelper.apply_tools(
+                container_key, session.config, session.plan or session.raw_steps, declared)
+        except buildhelper.BuildError as e:
+            print(f"ERROR: {module_name}: {e}")
+            if state:
+                state.step, state.test_name = "Error", str(e)
+            return []
+        # build / tool runs write only inside their own container (projecthelper.outside_writes)
+        if meta.get("is_tool") or meta.get("tool_build"):
+            try:
+                buildhelper.check_build_scope(os.path.dirname(os.path.abspath(full_path)),
+                                              session.config)
+            except buildhelper.BuildError as e:
+                print(f"ERROR: {module_name}: {e}")
+                if state:
+                    state.step, state.test_name = "Error", str(e)
+                return []
         try:
             build_attr = buildhelper.attribute(container_key, session.config, build_override)
             if build_input_slot:
-                # Force the slot label -- attribute()'s auto-detect only
-                # matches an EXISTING file's md5 against a registered build,
-                # which for a build_tool is still the previous run's binary
-                # at this point (this one hasn't compiled yet).
                 build_attr = dict(build_attr or {}, slot=build_input_slot)
+            # what the build the run uses needs on this host, from the build store, beside CONFIG["prereqs"];
+            # a build or tool run makes its output rather than running it
+            if build_attr and not (meta.get("is_tool") or meta.get("tool_build")):
+                built = buildhelper.run_prereqs(build_attr)
+                if built:
+                    session.config = dict(session.config, _build_prereqs=built)
         except Exception as e:
             print(f"[buildhelper] attribution failed for {module_name}: {e}")
+            errorlog.log("start", f"build attribution failed: {type(e).__name__}: {e}",
+                         run_id=getattr(state, "run_id", None), test_id=module_name, level="warn",
+                         batch_id=(options or {}).get("batch_id"))
         runsession.sessions.add(session)
     else:
         if build_override:
@@ -447,10 +806,8 @@ def run_testfile(module_name, state=None, options=None):
     config = mod.CONFIG if (mod and hasattr(mod, "CONFIG")) else {}
     if mod and hasattr(mod, "CONFIG"):
         if state:
-            # Container name comes from the registry entry, which init_test_env
-            # filled from the directory's __testparent__.py -- the child never
-            # restates it.
-            reg = apphelpers.testfile_registry.get(module_name) or {}
+            # container name: registry entry from __testparent__.py
+            reg = apphelpers.testfile_registry.get(module_name) or meta or {}
             state.testid = reg.get("id", "")
             state.testtype = config.get("function", "")
             state.testname = module_name
@@ -463,7 +820,22 @@ def run_testfile(module_name, state=None, options=None):
                 state.test_name = "No tests found"
             return []
         print(f"Found {len(session.plan)} steps to run for {module_name}.")
-        results = session.run()
+        audit = None
+        if (options or {}).get("audit"):
+            # audit mode (pyhelpers/runaudit.py): observe what this run launches; off for normal runs
+            import runaudit
+            try:
+                audit = runaudit.AuditSession(getattr(state, "run_id", "") or module_name, module_name).start()
+            except runaudit.AuditBusy as e:
+                print(f"ERROR: {module_name}: {e}")
+                if state:
+                    state.step, state.test_name = "Error", str(e)
+                return []
+        try:
+            results = session.run()
+        finally:
+            if audit is not None:
+                audit.stop()
     else:
         if not all_tests:
             print(f"FINISHED: No tests found after loading {module_name}")
@@ -475,12 +847,8 @@ def run_testfile(module_name, state=None, options=None):
         continue_on_failure = bool(config.get("continue_on_failure", False))
         results = run_tests(test_descriptions, all_tests, context, module_name, continue_on_failure)
 
-    # A GIF recorder started by test_start_gif_capture normally stops itself
-    # when the next step begins, but one started by the LAST step is still
-    # running here. Close it before the report is built, or its .gif lands in
-    # reports/ after _move_assets has already swept the directory and never
-    # gets attached. Objects are duck-typed off the context so this stays
-    # independent of the project's dispatch_functions module.
+    if state:
+        state.step, state.step_name = "Finishing", "stopping recorders"
     for recorder in (context.get("_gif_recorders") or []):
         try:
             if recorder.running:
@@ -488,6 +856,17 @@ def run_testfile(module_name, state=None, options=None):
                 print(f"[gifcapture] {msg}")
         except Exception as e:
             print(f"[gifcapture] failed to stop recorder: {type(e).__name__}: {e}")
+
+    # abandon: no report / result.json / DB row, run files removed; stop keeps them
+    if session is not None and session.stop_kind == "abandon":
+        abandoned_id = getattr(state, "run_id", "") or ""
+        if abandoned_id:
+            shutil.rmtree(os.path.join(storagepaths.path("testlistruns"), abandoned_id), ignore_errors=True)
+        print(f"[abandon] {module_name}: run discarded, no report written")
+        if state:
+            state.step = "Done"
+            state.test_name = ""
+        return results
 
     def get_start(name):
         ts = session.get_start(name) if session is not None else None
@@ -505,35 +884,93 @@ def run_testfile(module_name, state=None, options=None):
         return get_start(name) + dur
 
     total_suite_duration = round(sum(r[5] for r in results), 2)
-    # Reuse the run's own run_id rather than generating a second, independent
-    # timestamp here -- this is also the directory screenshots/gifs have been
-    # written into all along (see appstate.current_reports_dir), so the report
-    # and its assets are pinned to the one identifier instead of two.
-    run_id = getattr(state, "run_id", "") or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    subdir_path = os.path.join(REPORT_DIR, run_id)
+    run_id = getattr(state, "run_id", "") or resultstore.new_run_id(module_name)
+    subdir_path = os.path.join(storagepaths.path("testlistruns"), run_id)
     os.makedirs(subdir_path, exist_ok=True)
+    if session is not None and locals().get("audit") is not None:
+        try:
+            _audit_status = "failed" if any((r[1] or "").upper() in ("FAIL", "ERROR") for r in results) else "passed"
+            audit.write(os.path.join(subdir_path, "audit_manifest.json"), _audit_status)
+            print(f"[audit] manifest written: {subdir_path}/audit_manifest.json ({_audit_status})")
+        except Exception as e:
+            print(f"[audit] could not write manifest: {type(e).__name__}: {e}")
 
-    # Name the report by the same slug the URLs use, so a report on disk and the
-    # id in /test/<id> are the one identifier rather than two spellings of it.
+    if state:
+        state.step_name = "process cleanup check"
+    _pc = proccheck.finish(run_id, module_name, subdir_path)
+    if _pc and _pc["leftover"] and _pc["mode"] in ("warn", "task"):
+        _pc_text = proccheck.summary(_pc)
+        if _pc["mode"] == "task":
+            _nid = proccheck.create_task_note(_pc, module_name, scope=container_key)
+            _pc_text += f"\n\ntask note: /api/v1/notes/{_nid}" if _nid else "\n\ntask note could not be created"
+        _pc_title = f"{len(_pc['leftover'])} process(es) left running"
+        if session is not None:
+            session._log_manual("process_cleanup", _pc_title, _pc_text, status="WARN")
+        else:
+            results.append((f"{len(results) + 1}_process_cleanup: {_pc_title} (manual)", "WARN", "warn",
+                            _pc_text, "", 0.0, ""))
+
     slug = testid.slug_for(module_name, apphelpers.testfile_registry.keys())
     report_path = os.path.join(subdir_path, f"{slug}.html")
 
     if session is not None:
-        # Where the steps came from (LKG / draft revision), what was edited,
-        # retried or ignored mid-run -- the report's own rows cannot carry it.
         try:
             import json
             with open(os.path.join(subdir_path, "session.json"), "w", encoding="utf-8") as f:
                 json.dump(session.snapshot(), f, indent=2, default=str)
         except Exception as e:
             print(f"[session] could not write session.json: {e}")
+    # reports/<run_id>/result.json -> report.sqlite via resultstore.ingest (local now; deferred: queue manager, options["defer_ingest"])
+    passed = not any((r[1] or "").upper() in ("FAIL", "ERROR") for r in results)
+    if state:
+        state.step_name = "capturing build output"
+    tool_builds = None
+    if meta.get("is_tool") and passed and session is not None:
+        try:
+            tool_builds = {"variant": config.get("function", ""),
+                           "slot": build_input_slot,
+                           "captured": buildhelper.capture_from_run(module_name, session.config, container_key)}
+        except Exception as e:
+            print(f"[buildhelper] capturing build output failed for {module_name}: {e}")
+            errorlog.log("ingest", f"capturing build output failed: {type(e).__name__}: {e}",
+                         run_id=run_id, test_id=module_name, batch_id=(options or {}).get("batch_id"))
+    tool_registry = None
+    if meta.get("tool_build") and passed and session is not None:
+        try:
+            tool_registry = {"variant": config.get("function", ""),
+                             "captured": buildhelper.capture_tools_from_run(module_name, session.config, container_key)}
+        except Exception as e:
+            print(f"[buildhelper] capturing tool output failed for {module_name}: {e}")
+            errorlog.log("ingest", f"capturing tool output failed: {type(e).__name__}: {e}",
+                         run_id=run_id, test_id=module_name, batch_id=(options or {}).get("batch_id"))
+    # build objects linked via API (container + md5), not copied
+    build_links = {c["orig_path"]: (container_key, c["md5"])
+                   for grp in (tool_builds, tool_registry)
+                   for c in ((grp or {}).get("captured") or [])}
+    if state:
+        state.step_name = "writing report"
     reporthelper.generate_report(
         results=results,
         report_path=report_path,
-        report_dir=REPORT_DIR,
-        compile_logs_dir=compile_logs_dir,
+        report_dir=storagepaths.path("reports_scratch"),
+        compile_logs_dir=(os.path.join(COMPILE_LOGS_ROOT, state.run_id)
+                          if getattr(state, "run_id", "") else None),
         testlist_name=module_name,
-        build_banner=buildhelper.report_banner_html(build_attr),
+        build_banner=((f"<p><strong>VM config {html_escape(cascade_cell)}</strong>"
+                       f" ({html_escape((config.get('vm_config_info') or {}).get('function') or '')})"
+                       + (f"; test box_cfg overrides {html_escape(', '.join(config.get('_vm_overrides') or []))}"
+                          if config.get('_vm_overrides') else "") + "</p>"
+                       if cascade_cell and cascade.is_vm_matrix(config) else
+                       f"<p><strong>cell {html_escape(cascade_cell)}</strong> of cascade "
+                       f"{html_escape(config.get('cascade', ''))}</p>" if cascade_cell else "")
+                      + (buildhelper.report_banner_html(build_attr) or "")
+                      + (f"<p>Ran on <strong>{html_escape(resultstore.host_tag())}</strong>"
+                         + (f" &middot; {html_escape(hostflags.arch_type())}" if hostflags.arch_type() else "")
+                         + (f" &middot; flags {html_escape(', '.join(hostflags.host_flags()))}" if hostflags.host_flags() else "")
+                         + (f" &middot; drove release node <strong>{html_escape(config['release_node'])}</strong>"
+                            if isinstance(config.get("release_node"), str) and config["release_node"] else "")
+                         + "</p>")),
+        build_links=build_links,
     )
 
     raw_types = meta.get("types", {})
@@ -544,34 +981,41 @@ def run_testfile(module_name, state=None, options=None):
     else:
         test_types = str(raw_types)
 
-    # DB parent name is the container from the directory stub (meta["id"]),
-    # not a string each child repeats for itself.
     config_testparentname = meta.get("id") or module_name
 
-    report_id = db.populate_sqlite(
-        test_id=module_name,
-        testparentname=config_testparentname,
-        test_types=test_types,
-        results=[(n, s, c, o, out, d) for n, s, c, o, out, d, info in results],
-        html_report_path=report_path,
-        total_duration=total_suite_duration,
-        get_start=get_start,
-        get_stop=get_stop
-    )
-
-    try:
-        buildhelper.record_run(report_id, container_key, module_name, build_attr)
-        # A passing tool run registers what it built. A failed one doesn't:
-        # the output path usually still holds the PREVIOUS build then.
-        passed = not any((r[1] or "").upper() in ("FAIL", "ERROR") for r in results)
-        if meta.get("is_tool") and passed and session is not None:
-            new_ids = buildhelper.register_from_run(
-                container_key, module_name, config.get("function", ""),
-                report_id, session.config, slot=build_input_slot)
-            if new_ids:
-                print(f"[buildhelper] registered build(s) {new_ids} for {container_key}")
-    except Exception as e:
-        print(f"[buildhelper] build bookkeeping failed for {module_name}: {e}")
+    defer_ingest = bool((options or {}).get("defer_ingest"))
+    # report metadata: REPORT_TAG k=v tags + A/B pin
+    report_tags = reporthelper.collect_tags(results)
+    if build_attr and build_attr.get("slot"):
+        report_tags.setdefault("pin", build_attr["slot"])
+    # cell (cascade or VM config) of this run
+    if cascade_cell:
+        report_tags.setdefault("cell", cascade_cell)
+    # release node this run drove: the test time is spent there, not on the host that ran the steps
+    if isinstance(config.get("release_node"), str) and config["release_node"]:
+        report_tags.setdefault("release_node", config["release_node"])
+    resultstore.write_result(run_id, {
+        "test_id": module_name,
+        "testparentname": config_testparentname,
+        "test_types": test_types,
+        # "/" separators on every host (URL path)
+        "report_rel_path": os.path.relpath(report_path, os.path.dirname(subdir_path)).replace(os.sep, "/"),
+        "total_duration": total_suite_duration,
+        "results": [{"name": n, "status": st, "color": c, "output": o, "stdout": out,
+                     "duration": d, "start_time": get_start(n), "stop_time": get_stop(n)}
+                    for n, st, c, o, out, d, info in results],
+        "container_key": container_key,
+        "build_attr": build_attr,
+        "tool_builds": tool_builds,
+        "tool_registry": tool_registry,
+        "cascade_cell": cascade_cell,
+        "vm_config": config.get("vm_config_info") if cascade_cell else None,
+        "tags": report_tags,
+    }, defer=defer_ingest)
+    if not defer_ingest:
+        if state:
+            state.step_name = "ingesting results"
+        resultstore.ingest(run_id)
 
     if state:
         state.step = "Done"
@@ -581,17 +1025,14 @@ def run_testfile(module_name, state=None, options=None):
 
 
 def _pause_flag(v):
-    """Coerce a step's pause_on value -- may be a real bool from the testbuilder
-    checkbox, or a string if the .py file was hand-edited."""
+    """pause_on value (bool or hand-edited string) -> bool."""
     if isinstance(v, bool):
         return v
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _live_emu_instances(context):
-    """Every context value that looks like a running emulator instance --
-    QEMU/DOSBox-X/86Box/Basilisk/SIMH all keep a subprocess in .process, so
-    duck-type on that rather than importing every backend's class here."""
+    """Context values that look like running emulator instances (duck-typed on .process)."""
     live = []
     for key, val in (context or {}).items():
         proc = getattr(val, "process", None)
@@ -601,14 +1042,7 @@ def _live_emu_instances(context):
 
 
 def _run_pause_step(test_name, context, info=""):
-    """A step with pause_on=True: hand control to the user instead of running
-    the step's own action. Blocks until every emulator instance launched so
-    far exits (the user closing the window), then marks this step AND every
-    step after it SKIPPED -- not FAIL, since nothing here was ever asserted
-    against automatically; a human looked at it instead. Continuing the
-    automated steps past this point wouldn't make sense anyway once the
-    instance the user was just driving by hand is gone.
-    """
+    """pause_on step: wait until every launched emulator exits, then mark this and all later steps SKIPPED."""
     start = time.time()
     instances = _live_emu_instances(context)
 
@@ -633,18 +1067,13 @@ def _run_pause_step(test_name, context, info=""):
     duration = time.time() - start
     msg = f"paused for manual review ({duration:.1f}s) -- resumed after {names} closed"
     print(f"[pause] {msg}")
-    # The rest of the run assumed a live instance that's now gone -- same
-    # "nothing after this can run for real" signal every other abort uses.
-    # abort_sticky marks this as a *manual* abort: the user took control on
-    # purpose, so unlike an automatic failure (e.g. an OCR failphrase hit),
-    # the teardown step below should NOT auto-run and yank away an instance
-    # they may still be looking at.
     context["abort"] = True
     context["abort_sticky"] = True
     return (test_name, "SKIPPED", "gray", msg, "", duration, info)
 
 
-TEARDOWN_ACTION = "test_terminate_all"
+TEARDOWN_ACTION = "run.terminate_all"
+GIF_STOP_ACTION = "test_stop_gif_capture"
 
 
 def run_tests(test_descriptions, registry, context, module_name, continue_on_failure=False):
@@ -662,7 +1091,6 @@ def run_tests(test_descriptions, registry, context, module_name, continue_on_fai
 
     total = len(unique_tests)
     if total == 0:
-        # reset only these vars at start to explicity set zero/none vals
         progress_state.step = "0/0"
         progress_state.testname = ""
         progress_state.step_name = "No tests found"
@@ -672,24 +1100,26 @@ def run_tests(test_descriptions, registry, context, module_name, continue_on_fai
         results.append(entry)
         progress_state.live_results.append(entry)
 
-    # append steps during testrun
     progress_state.live_results = []
     for index, test_func in enumerate(unique_tests, start=1):
         test_name = getattr(test_func, "test_description", test_func.__name__)
         test_info = getattr(test_func, "test_info", "")
         progress_state.step = f"{index}/{total}"
         progress_state.step_name = test_name
-        progress_state.testname = module_name        # dot path
-        progress_state.testid = progress_state.testid or test_name  # human-friendly name
+        progress_state.testname = module_name
+        progress_state.testid = progress_state.testid or test_name
         progress_state.testtype = progress_state.testtype or getattr(test_func, "testtype", "")
 
         if context.get("abort"):
-            # Teardown must still run after an automatic abort (e.g. an OCR
-            # failphrase hit) so it doesn't leave an emulator orphaned --
-            # unless the abort came from a manual pause_on step, where the
-            # user deliberately took control and teardown would yank away
-            # the instance they're looking at.
-            if getattr(test_func, "action", None) == TEARDOWN_ACTION and not context.get("abort_sticky"):
+            if dispatchhelper.canonical(getattr(test_func, "action", None)) == TEARDOWN_ACTION and not context.get("abort_sticky"):
+                context["abort"] = False
+                result = run_registered_test(test_name, [test_func], context)
+                context["abort"] = True
+                if result:
+                    _publish(result)
+                continue
+
+            if getattr(test_func, "action", None) == GIF_STOP_ACTION:
                 context["abort"] = False
                 result = run_registered_test(test_name, [test_func], context)
                 context["abort"] = True
@@ -708,20 +1138,10 @@ def run_tests(test_descriptions, registry, context, module_name, continue_on_fai
         if result:
             _publish(result)
 
-        # continue_on_failure ("keep running" mode): a testlist that's a
-        # bundle of independent checks rather than a dependent chain opts
-        # into this so one failing step doesn't skip the rest. A manual
-        # pause_on abort (abort_sticky) is never overridden here -- that's
-        # the user deliberately taking control, not a step failure.
         if continue_on_failure and context.get("abort") and not context.get("abort_sticky"):
             context["abort"] = False
 
-    # reset to null after test run completes
-    # progress_state.step = f"{total}/{total}"
-    progress_state.step = "Idle"
-    progress_state.testname = ""
+    # The run stays active through run_testfile's wrap-up; _execute sets "Done" when it ends.
+    progress_state.step = "Finishing"
     progress_state.step_name = ""
-    progress_state.testname = ""
-    progress_state.testtype = ""
-    progress_state.testid = ""
     return results

@@ -1,11 +1,14 @@
 <!doctype html>
 <html>
 <head>
+    <style id="theme-vars">{{ theme_css | safe }}</style>
     <link rel="stylesheet" type="text/css" href="{{ url_for('static', filename='style.css') }}">
     <title>testrunner</title>
-    {% include "navbar.html" %}
 </head>
 <body>
+    {% include "navbar.html" %}
+    <div id="page">
     {% block content %}{% endblock %}
+    </div>
 </body>
 </html>

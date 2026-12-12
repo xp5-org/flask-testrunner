@@ -1,15 +1,22 @@
 /* General Layout */
 body {
-    font-family: sans-serif; 
-    background: #f4f4f4;
-    color: #333;
-    padding: 20px;
+    font-family: var(--font, sans-serif);
+    font-size: var(--font-size, medium);
+    background: var(--bg, #f4f4f4);
+    color: var(--text, #333);
+    margin: 0;
+    padding: 0;
     line-height: 1.1;
+}
+
+/* Page content sits inside #page so the nav bar can run edge to edge. */
+#page {
+    padding: 20px;
 }
 
 h2, h3 {
     margin: 25px 0 10px 0;
-    border-bottom: 1px solid #eee;
+    border-bottom: 1px solid var(--border-soft, #eee);
     padding-bottom: 5px;
 }
 
@@ -19,23 +26,23 @@ table {
     /* table-layout: fixed; */
     border-collapse: collapse;
     margin-bottom: 20px;
-    background: #fff;
-    border: 1px solid #ddd;
+    background: var(--surface, #fff);
+    border: 1px solid var(--border, #ddd);
 }
 
 th {
-    background-color: #f8f9fa;
+    background-color: var(--surface2, #f8f9fa);
     font-weight: 600;
     text-transform: uppercase;
     font-size: 0.7rem;
     letter-spacing: 0.05em;
-    color: #666;
+    color: var(--th-text, #666);
 }
 
 th, td {
     padding: 8px 12px;
     text-align: left;
-    border: 1px solid #eee;
+    border: 1px solid var(--border-soft, #eee);
     overflow: hidden;
     text-overflow: ellipsis;
     /* white-space: nowrap; */
@@ -48,32 +55,32 @@ th:nth-child(3), td:nth-child(3) { width: auto; } /* Run Buttons / Timestamp */
 th:nth-child(4), td:nth-child(4) { width: 15%; } /* Status / Empty Space */
 
 /* Status Styling */
-.green { background-color: #d4edda !important; color: #155724; font-weight: bold; text-align: center; }
-.red   { background-color: #f8d7da !important; color: #721c24; font-weight: bold; text-align: center; }
-.warn  { background-color: #ffe0b2 !important; color: #7a4a00; font-weight: bold; text-align: center; }
-.gray  { background-color: #e2e3e5 !important; color: #383d41; text-align: center; }
+.green { background-color: var(--ok-bg, #d4edda) !important; color: var(--ok-text, #155724); font-weight: bold; text-align: center; }
+.red   { background-color: var(--bad-bg, #f8d7da) !important; color: var(--bad-text, #721c24); font-weight: bold; text-align: center; }
+.warn  { background-color: var(--warn-bg, #ffe0b2) !important; color: var(--warn-text, #7a4a00); font-weight: bold; text-align: center; }
+.gray  { background-color: var(--gray-bg, #e2e3e5) !important; color: var(--gray-text, #383d41); text-align: center; }
 
 /* Interactive Elements */
-.test-link { color: #007bff; cursor: pointer; text-decoration: underline; }
+.test-link { color: var(--link, #007bff); cursor: pointer; text-decoration: underline; }
 .btn-group { display: flex; gap: 4px; flex-wrap: wrap; }
 
 button {
     cursor: pointer;
-    background-color: #007bff;
-    color: white;
+    background-color: var(--button, #007bff);
+    color: var(--button-text, white);
     border: none;
     padding: 4px 8px;
     border-radius: 3px;
     font-size: 0.75rem;
 }
 
-button:hover { background-color: #0056b3; }
+button:hover { background-color: var(--button-hover, #0056b3); }
 
 #system-filter {
     padding: 5px;
     margin-bottom: 15px;
     border-radius: 4px;
-    border: 1px solid #ccc;
+    border: 1px solid var(--border, #ccc);
 }
 
 
@@ -86,17 +93,17 @@ button:hover { background-color: #0056b3; }
 }
 
 .test-card {
-    border: 1px solid #ddd;
+    border: 1px solid var(--border, #ddd);
     border-radius: 5px;
     padding: 15px;
     min-width: 200px;
     flex: 1;
-    background: #fff;
+    background: var(--surface, #fff);
 }
 
 .card-header {
     font-size: 1.1rem;
-    border-bottom: 1px solid #eee;
+    border-bottom: 1px solid var(--border-soft, #eee);
     margin-bottom: 10px;
     padding-bottom: 5px;
 }
@@ -107,8 +114,8 @@ button:hover { background-color: #0056b3; }
 }
 
 .code-block {
-    background: #1e1e1e;
-    color: #d4d4d4;
+    background: var(--code-bg, #1e1e1e);
+    color: var(--code-text, #d4d4d4);
     padding: 10px;
     overflow-x: auto;
     white-space: pre-wrap;
@@ -128,5 +135,6 @@ button:hover { background-color: #0056b3; }
         padding: 2px 12px; 
         line-height: 1;
     }
+
 
 

@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+
+{% block content %}
+<style>
+  #rn-banner { background:#fff6e5; border:2px solid #e6a23c; color:#7a4a00; border-radius:4px; padding:10px 12px; margin-bottom:14px; font-weight:600; }
+  .rn-card { border:1px solid #ccc; border-left:6px solid #e6a23c; border-radius:4px; padding:10px 12px; margin-bottom:12px; }
+  .rn-card.off { opacity:.55; border-left-color:#999; }
+  .rn-tag { display:inline-block; background:#e6a23c; color:#fff; font-size:.75rem; font-weight:700; padding:1px 6px; border-radius:3px; margin-left:6px; }
+  .rn-card button, .rn-card select, .rn-card input { font-size:.95rem; padding:2px 8px; margin-right:4px; }
+  .rn-card table { margin-top:8px; }
+  #rn-log { background:#fafafa; border:1px solid #e2e2e2; padding:6px; max-height:260px; overflow:auto; white-space:pre-wrap; font-size:.85rem; display:none; }
+  .muted { color:#888; }
+</style>
+<div id="rn-wrap">
+  <h2>Release nodes</h2>
+  <div id="rn-banner">RELEASE NODES are not full nodes: they only deploy, start, stop and launch release bundles. They never run tests, emulators or builds.</div>
+  <div id="rn-list">loading...</div>
+  <pre id="rn-log"></pre>
+</div>
+<script>
+const API = "/api/v1/release-nodes";
+async function j(method, url, body) {
+  const r = await fetch(url, {method, headers: {"Content-Type": "application/json"}, body: body ? JSON.stringify(body) : undefined});
+  const d = await r.json();
+  if (d.error) { alert(d.error.message); throw new Error(d.error.message); }
+  return d.data;
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+async function act(host, what, arg) {
+  if (what === "deploy") await j("POST", `${API}/${host}/deploy`, {build: document.getElementById("b-" + host).value});
+  if (what === "launch") await j("POST", `${API}/${host}/instances`, {count: +document.getElementById("c-" + host).value || 1,
+      args: document.getElementById("a-" + host).value.trim().split(/\s+/).filter(Boolean)});
+  if (what === "stop" || what === "restart") await j("POST", `${API}/${host}/instances/${arg}/${what}`);
+  if (what === "rm") await j("DELETE", `${API}/${host}/instances/${arg}`);
+  if (what === "log") { const l = await j("GET", `${API}/${host}/instances/${arg}/log?tail=200`);
+      const p = document.getElementById("rn-log"); p.style.display = "block"; p.textContent = l.log || "(empty)"; return; }
+  load();
+}
+async function load() {
+  const d = await j("GET", API);
+  const el = document.getElementById("rn-list");
+  if (!d.nodes.length) { el.innerHTML = '<span class="muted">No release node has checked in. On a node: <code>python3 releasenode.py --manager ' + location.origin + '</code></span>'; return; }
+  el.innerHTML = d.nodes.map(n => `
+    <div class="rn-card ${n.live ? "" : "off"}">
+      <b>${esc(n.host)}</b><span class="rn-tag">RELEASE NODE - not a full node</span>
+      <span class="muted"> ${esc(n.platform)} - ${n.live ? "online" : "OFFLINE " + Math.round(n.age) + "s"} - ${esc(n.url)}</span>
+      <div style="margin-top:6px">
+        Bundle: <select id="b-${esc(n.host)}"><option>A</option><option>B</option><option>latest</option></select>
+        <button onclick="act('${esc(n.host)}','deploy')" ${n.live ? "" : "disabled"}>Deploy</button>
+        &nbsp; args <input id="a-${esc(n.host)}" value="gui" size="14"> x <input id="c-${esc(n.host)}" value="1" size="2">
+        <button onclick="act('${esc(n.host)}','launch')" ${n.live && n.bundles.length ? "" : "disabled"}>Launch</button>
+      </div>
+      <div class="muted" style="margin-top:4px">deployed: ${n.bundles.map(b => esc(b.label || b.id) + " (" + esc(b.id) + ")").join(", ") || "nothing"}</div>
+      <table><tr><th>instance</th><th>state</th><th>args</th><th>pid</th><th></th></tr>
+      ${n.instances.map(i => `<tr><td>${esc(i.name)}</td><td>${esc(i.state)}</td><td>${esc((i.args||[]).join(" "))}</td><td>${esc(i.pid)}</td><td>
+        <button onclick="act('${esc(n.host)}','stop','${esc(i.id)}')">Stop</button>
+        <button onclick="act('${esc(n.host)}','restart','${esc(i.id)}')">Restart</button>
+        <button onclick="act('${esc(n.host)}','log','${esc(i.id)}')">Log</button>
+        <button onclick="act('${esc(n.host)}','rm','${esc(i.id)}')">Remove</button></td></tr>`).join("")}
+      </table>
+    </div>`).join("");
+}
+load(); setInterval(() => { if (!document.querySelector("select:focus,input:focus")) load(); }, 5000);
+</script>
+{% endblock %}

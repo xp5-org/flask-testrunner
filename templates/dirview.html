@@ -1,14 +1,14 @@
 <style>
     .spreadsheet { display: table; width: 100%; border-collapse: collapse; font-family: sans-serif; }
-    .row { display: table-row; border-bottom: 1px solid #eee; }
+    .row { display: table-row; border-bottom: 1px solid var(--border-soft, #eee); }
     .cell { display: table-cell; padding: 8px; vertical-align: middle; }
-    .label-cell { width: 30%; font-weight: bold; color: #444; font-size: 0.85em; background: #fafafa; border-right: 1px solid #eee; }
-    .section-head { background: #e9ecef; font-weight: bold; font-size: 0.8em; text-transform: uppercase; letter-spacing: 1px; }
+    .label-cell { width: 30%; font-weight: bold; color: var(--text, #444); font-size: 0.85em; background: var(--surface, #fafafa); border-right: 1px solid var(--border-soft, #eee); }
+    .section-head { background: var(--surface2, #e9ecef); font-weight: bold; font-size: 0.8em; text-transform: uppercase; letter-spacing: 1px; }
     
     .spreadsheet input, .spreadsheet select, .spreadsheet textarea { 
-        width: 100%; padding: 4px; box-sizing: border-box; border: 1px solid #ccc; border-radius: 3px; 
+        width: 100%; padding: 4px; box-sizing: border-box; border: 1px solid var(--border, #ccc); border-radius: 3px; 
     }
-    .spreadsheet input[readonly] { background-color: #f9f9f9; color: #777; font-family: monospace; }
+    .spreadsheet input[readonly] { background-color: var(--surface, #f9f9f9); color: var(--muted, #777); font-family: monospace; }
     .json-preview { height: 150px; font-family: monospace; font-size: 0.8em; }
 </style>
 
@@ -25,7 +25,7 @@
 
     <div class="row section-head"><div class="cell" colspan="2">Configuration Parameters</div></div>
     <div id="dynamic-config-container">
-        <div class="row"><div class="cell" colspan="2" style="text-align:center; color:#999; padding:20px;">Select a source to edit</div></div>
+        <div class="row"><div class="cell" colspan="2" style="text-align:center; color:var(--muted, #999); padding:20px;">Select a source to edit</div></div>
     </div>
 
     <div class="row section-head"><div class="cell" colspan="2">Structure Reference</div></div>
