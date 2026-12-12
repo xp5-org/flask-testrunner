@@ -1,5 +1,5 @@
 {#- compact: the home page, one status line and the cluster button. full: container and matrix pages, run controls,
-    the run of this page's tests on another host, and the cluster panel open on a container page. -#}
+    the run of this page's tests on another host, and the cluster panel, which keeps the open/closed state the user left it in. -#}
 {%- set stepmatrix_mode = "compact" if stepmatrix_mode == "compact" else "full" -%}
 <div id="stepmatrix-float" class="sm-{{ stepmatrix_mode }}" data-mode="{{ stepmatrix_mode }}">
   <div id="stepmatrix-panel" style="display:none"></div>
@@ -65,14 +65,25 @@
 #stepmatrix-panel td a{ white-space:nowrap; }
 /* A host's run label wraps inside the panel; the panel clips sideways, so a nowrap label would be cut. */
 #stepmatrix-panel td.w{ white-space:normal; overflow-wrap:anywhere; }
-#stepmatrix-panel tr.here td{ background:var(--warn-bg, #fff8e6); }
+/* Every other row shaded; a translucent gray reads on both the light and the dark surface. */
+#stepmatrix-panel tr:nth-child(even) td{ background:rgba(128,128,128,.12); }
+/* A row of this page's container: a thin accent bar on its first cell. */
+#stepmatrix-panel tr.here td:first-child{ box-shadow:inset 3px 0 0 var(--accent, #7b3fa0); padding-left:5px; }
 #stepmatrix-panel .muted{ color:var(--muted, #888); }
 #stepmatrix-panel .st-running{ color:var(--warning, #c77e1d); } #stepmatrix-panel .st-suspended{ color:var(--accent, #7b3fa0); font-weight:700; }
 #stepmatrix-panel .st-idle{ color:var(--success, #2e7d46); } #stepmatrix-panel .st-offline{ color:var(--danger, #b02a1a); }
 #stepmatrix-panel .st-stale{ color:var(--warning, #c77700); font-weight:700; }
 #stepmatrix-panel tr.err td{ color:var(--danger, #b02a1a); } #stepmatrix-panel tr.err td.muted{ color:var(--muted, #888); }
-#stepmatrix-panel tr.err td.r{ min-width:min(200px, 30vw); white-space:normal; overflow-wrap:anywhere; }
-#stepmatrix-panel tr.err td.l{ overflow-wrap:anywhere; }
+/* Recent fails: fixed columns, the testlist name gets the widest share, time/phase/report stay narrow. */
+#stepmatrix-panel table.sm-errs{ table-layout:fixed; }
+#stepmatrix-panel table.sm-errs col.c-t{ width:64px; } #stepmatrix-panel table.sm-errs col.c-h{ width:18%; }
+#stepmatrix-panel table.sm-errs col.c-p{ width:70px; } #stepmatrix-panel table.sm-errs col.c-r{ width:28%; }
+#stepmatrix-panel table.sm-errs col.c-a{ width:44px; }
+#stepmatrix-panel table.sm-errs td{ overflow:hidden; text-overflow:ellipsis; }
+#stepmatrix-panel table.sm-errs td.t, #stepmatrix-panel table.sm-errs td.p{ white-space:nowrap; }
+#stepmatrix-panel table.sm-errs td.h{ max-width:none; }
+#stepmatrix-panel tr.err td.r{ white-space:normal; overflow-wrap:anywhere; }
+#stepmatrix-panel tr.err td.l{ white-space:normal; overflow-wrap:break-word; }
 #stepmatrix-panel .err-head{ display:flex; justify-content:space-between; align-items:center; }
 #stepmatrix-panel .err-head button{ font-size:10px; padding:0 6px; }
 #stepmatrix-panel button{ padding:0 4px !important; font-size:10px; line-height:11px; }
@@ -129,7 +140,10 @@
                 user:"paused", draft_invalid:"draft invalid"};
   var remoteTarget = null;   // {host, run_id} while the bar shows another host's run
   var relNodes = [];   // release nodes from /api/v1/widget: not workers, listed so their running instances show
-  var session = null, pollTimer = null, local = {}, cluster = null, panelOpen = !compact && !!container, panelHtml = "";
+  var session = null, pollTimer = null, local = {}, cluster = null, panelOpen = false, panelHtml = "";
+  // The cluster panel keeps whatever open/closed state the user last left it in, closed by default.
+  var PANEL_KEY = "stepmatrix.clusterPanelOpen";
+  try{ panelOpen = localStorage.getItem(PANEL_KEY) === "1"; } catch (e){}
   var expanded = {};   // host|run_id -> true while that host row shows its full run text
   // Newest unacknowledged dispatch and queue errors; the server rereads them every 10 s.
   var errs = [];
@@ -472,15 +486,16 @@
       + '</div><table>' + (qrows || '<tr><td class="muted">nothing queued</td></tr>') + '</table>'
       + '<div class="err-head"><h4>Recent fails</h4>'
       + '<button type="button" onclick="window.open(\'/cluster/errors\', \'_blank\')" title="the full dispatch / queue error log, every host">All errors ⤢</button></div>'
-      + '<table>' + (errs.map(function(e){
+      + '<table class="sm-errs"><colgroup><col class="c-t"><col class="c-h"><col><col class="c-p"><col class="c-r"><col class="c-a"></colgroup>'
+      + (errs.map(function(e){
           var ago = dur(now - e.ts);
-          return '<tr class="err"><td class="muted" title="' + esc(new Date(e.ts * 1000).toLocaleString()) + '">' + ago + ' ago</td>'
+          return '<tr class="err"><td class="muted t" title="' + esc(new Date(e.ts * 1000).toLocaleString()) + '">' + ago + ' ago</td>'
             + '<td class="h">' + esc(e.host) + '</td>'
             + '<td class="l" title="' + esc(e.test_id || "") + '">' + esc(e.label || short(e.test_id) || "—") + '</td>'
-            + '<td class="muted">' + esc(e.phase) + '</td>'
+            + '<td class="muted p" title="' + esc(e.phase) + '">' + esc(e.phase) + '</td>'
             + '<td class="r" title="' + esc(e.reason) + '">' + esc(e.reason) + '</td>'
             + '<td>' + (e.report ? '<a href="' + esc(e.report) + '" target="_blank">report</a>' : "") + '</td></tr>';
-        }).join("") || '<tr><td class="muted">none logged</td></tr>') + '</table>';
+        }).join("") || '<tr><td class="muted" colspan="6">none logged</td></tr>') + '</table>';
     // Unchanged markup is not rewritten, so an untouched panel keeps its scroll and focus.
     if (html !== panelHtml){ panel.innerHTML = html; panelHtml = html; }
     panel.style.display = "";
@@ -517,8 +532,12 @@
     pollTimer = setTimeout(poll, active ? 1500 : 3000);
   }
 
-  cbtn.addEventListener("click", function(){ panelOpen = !panelOpen; render(true); });
-  window.addEventListener("cluster:dispatched", function(){ panelOpen = true; setTimeout(poll, 250); });
+  cbtn.addEventListener("click", function(){
+    panelOpen = !panelOpen;
+    try{ localStorage.setItem(PANEL_KEY, panelOpen ? "1" : "0"); } catch (e){}
+    render(true);
+  });
+  window.addEventListener("cluster:dispatched", function(){ setTimeout(poll, 250); });
 
   ebtn.addEventListener("click", function(){
     if (ebtn.dataset.test) window.open("/testbuilder/" + ebtn.dataset.test, "_blank");
