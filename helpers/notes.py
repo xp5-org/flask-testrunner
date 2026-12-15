@@ -261,8 +261,9 @@ def finish_execution(nid, actor, status_code, excerpt=None):
 
 
 def list_items(scope=None, include_global=False, kind=None, status=None, open_only=False, who=None,
-               assignee=None, ref=None, q=None, limit=200):
+               assignee=None, ref=None, q=None, limit=200, closed_only=False):
     """Newest first. scope: container id or "global"; include_global adds global items to a container scope.
+    closed_only: items past their kind's open states (archived, resolved, wontfix, executed, rejected ...).
     who: created by (user, host name or ip); ref: substring of any ref value; q: substring of title/body."""
     try:
         names = [n for n in os.listdir(NOTES_DIR) if n.endswith(".json")]
@@ -284,6 +285,8 @@ def list_items(scope=None, include_global=False, kind=None, status=None, open_on
             continue
         if open_only and it.get("status") not in OPEN.get(it.get("kind"), ()):
             continue
+        if closed_only and it.get("status") in OPEN.get(it.get("kind"), ()):
+            continue
         cb = it.get("created_by") or {}
         if who and who not in (cb.get("who"), cb.get("user"), cb.get("ip")):
             continue
@@ -298,11 +301,49 @@ def list_items(scope=None, include_global=False, kind=None, status=None, open_on
     return out[:limit]
 
 
+CSV_COLUMNS = ("id", "scope", "kind", "status", "title", "created_by", "created_at", "closed_by", "closed_at",
+               "assignee", "tags", "refs", "comments", "body")
+
+
+def _closed_event(it):
+    """Newest history event that moved the item into its current, non-open status."""
+    if it.get("status") in OPEN.get(it.get("kind"), ()):
+        return {}
+    for ev in reversed(it.get("history") or []):
+        e = ev.get("event") or ""
+        if e.endswith(f"-> {it.get('status')}") or e == it.get("status"):
+            return ev
+    return {}
+
+
+def to_csv(items):
+    """Items as CSV text, one row per item; times in local ISO format, refs and comments joined by newlines."""
+    import csv
+    import io
+    iso = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else ""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(CSV_COLUMNS)
+    for it in items:
+        ce = _closed_event(it)
+        w.writerow([
+            it.get("id"), it.get("scope"), it.get("kind"), it.get("status"), it.get("title"),
+            (it.get("created_by") or {}).get("who"), iso(it.get("created_at")),
+            ce.get("by") or "", iso(ce.get("at")), it.get("assignee") or "",
+            ",".join(it.get("tags") or []),
+            "\n".join(f"{r.get('type')}:{r.get('value')}" for r in it.get("refs") or []),
+            "\n".join(f"{(c.get('by') or {}).get('who')} {iso(c.get('at'))}: {c.get('body')}"
+                      for c in it.get("comments") or []),
+            it.get("body") or "",
+        ])
+    return buf.getvalue()
+
+
 # ---------------------------------------------------------------- flask
 
 def make_blueprint(resolve_scope):
     """resolve_scope(scope, refs) -> container id or "global"; raises NoteError for an unknown container."""
-    from flask import Blueprint, current_app, g, jsonify, request
+    from flask import Blueprint, Response, current_app, g, jsonify, request
 
     bp = Blueprint("notes_api", __name__, url_prefix="/api/v1")
 
@@ -327,7 +368,12 @@ def make_blueprint(resolve_scope):
         items = list_items(scope=a.get("scope") or None, include_global=flag("global"), kind=a.get("kind") or None,
                            status=a.get("status") or None, open_only=flag("open"), who=a.get("who") or None,
                            assignee=a.get("assignee") or None, ref=a.get("ref") or None, q=a.get("q") or None,
-                           limit=limit)
+                           limit=limit, closed_only=flag("closed"))
+        if (a.get("format") or "").lower() == "csv":
+            name = "notes_" + re.sub(r"[^A-Za-z0-9_.-]+", "_", a.get("scope") or "all") \
+                   + ("_closed" if flag("closed") else "") + time.strftime("_%Y%m%d") + ".csv"
+            return Response(to_csv(items), mimetype="text/csv",
+                            headers={"Content-Disposition": f'attachment; filename="{name}"'})
         return ok({"notes": items, "count": len(items)})
 
     @bp.route("/notes/queue")

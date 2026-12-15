@@ -34,14 +34,15 @@
     container. You are <b id="nt-me">…</b>. API: <code>/api/v1/notes</code>, <code>/api/v1/notes/queue</code>.</div>
   <div id="nt-err"></div>
   <div id="nt-filters">
-    <label>view <select id="f-view"><option value="queue">review queue</option><option value="all">everything</option></select></label>
-    <label>scope <select id="f-scope"><option value="">all</option><option value="global">global</option></select></label>
+    <label>view <select id="f-view" onchange="load()"><option value="queue">review queue</option><option value="all">everything</option><option value="closed">closed</option></select></label>
+    <label>scope <select id="f-scope" onchange="load()"><option value="">all</option><option value="global">global</option></select></label>
     <label><input type="checkbox" id="f-global" checked> + global</label>
     <label>kind <select id="f-kind"><option value="">all</option><option>note</option><option>review</option><option>action</option></select></label>
-    <label><input type="checkbox" id="f-open" checked> open only</label>
+    <label><input type="checkbox" id="f-open"> open only</label>
     <input id="f-q" size="18" placeholder="search">
     <button onclick="load()">↻</button>
     <button onclick="toggleNew()">+ new</button>
+    <button onclick="exportCsv()" title="download what this view lists, up to 2000 rows">export CSV</button>
   </div>
 
   <div id="nt-new">
@@ -90,6 +91,7 @@ async function init() {
       for (const c of cids) sel.insertAdjacentHTML("beforeend", `<option>${esc(c)}</option>`);
     const qs = new URLSearchParams(location.search);
     if (qs.get("scope")) { $("f-scope").value = qs.get("scope"); $("n-scope").value = qs.get("scope"); }
+    if (["queue", "all", "closed"].includes(qs.get("view"))) $("f-view").value = qs.get("view");
   } catch (e) { showErr(e); }
   load();
 }
@@ -99,20 +101,44 @@ function kindChanged() {
   document.querySelectorAll("#nt-new .act").forEach(el => el.style.display = $("n-kind").value === "action" ? "flex" : "none");
 }
 
-async function load() {
-  showErr();
+function listParams() {
   const p = new URLSearchParams();
-  const scope = $("f-scope").value;
+  const scope = $("f-scope").value, view = $("f-view").value;
   if (scope) p.set("scope", scope);
   if ($("f-global").checked) p.set("global", "1");
+  if (view === "queue") { p.set("kind", "review,action"); p.set("open", "1"); return p; }
+  if ($("f-kind").value) p.set("kind", $("f-kind").value);
+  if (view === "closed") p.set("closed", "1");
+  else if ($("f-open").checked) p.set("open", "1");
+  if ($("f-q").value) p.set("q", $("f-q").value);
+  return p;
+}
+
+function syncFilters() {
+  const v = $("f-view").value;
+  $("f-open").parentElement.style.display = v === "all" ? "" : "none";
+  $("f-kind").parentElement.style.display = v === "queue" ? "none" : "";
+  $("f-q").style.display = v === "queue" ? "none" : "";
+}
+
+function exportCsv() {
+  const p = listParams();
+  p.set("format", "csv"); p.set("limit", "2000");
+  location.href = "/api/v1/notes?" + p;
+}
+
+async function load() {
+  showErr();
+  syncFilters();
+  const view = $("f-view").value;
+  const p = listParams();
+  if (view === "closed") history.replaceState(null, "", "?" + new URLSearchParams({view, ...($("f-scope").value ? {scope: $("f-scope").value} : {})}));
   let items;
   try {
-    if ($("f-view").value === "queue") {
+    if (view === "queue") {
+      p.delete("kind"); p.delete("open");
       items = (await api("GET", "/api/v1/notes/queue?" + p)).queue;
     } else {
-      if ($("f-kind").value) p.set("kind", $("f-kind").value);
-      if ($("f-open").checked) p.set("open", "1");
-      if ($("f-q").value) p.set("q", $("f-q").value);
       items = (await api("GET", "/api/v1/notes?" + p)).notes;
     }
   } catch (e) { showErr(e); return; }
@@ -133,6 +159,8 @@ function render(it) {
       `${esc(a.method)} ${esc(a.path)}${a.query ? "?" + esc(a.query) : ""}${a.body != null ? "\n" + esc(JSON.stringify(a.body, null, 1)) : ""}`) : "";
   const dec = it.decision ? `<div class="meta">${esc(it.decision.verdict)} by ${esc((it.decision.by || {}).who)} ${when(it.decision.at)}${it.decision.note ? " — " + esc(it.decision.note) : ""}</div>` : "";
   const ex = it.execution ? `<div class="meta">executed by ${esc((it.execution.by || {}).who)} ${when(it.execution.at)}: HTTP ${esc(it.execution.status_code)}</div>${it.execution.response ? `<pre>${esc(it.execution.response)}</pre>` : ""}` : "";
+  const cl = (it.history || []).slice().reverse().find(h => (h.event || "").endsWith("-> " + it.status) || h.event === it.status);
+  const closedTxt = $("f-view").value === "closed" && cl ? ` · closed ${when(cl.at)}${cl.by ? " by " + esc(cl.by) : ""}` : "";
   const cms = (it.comments || []).map(c => `<div class="cm"><span class="meta">${esc((c.by || {}).who)} ${when(c.at)}</span><br>${esc(c.body)}</div>`).join("");
   let btns = "";
   if (it.kind === "action" && it.status === "pending")
@@ -152,7 +180,7 @@ function render(it) {
     <div class="hd" onclick="toggle('${it.id}')">
       <span class="pill k-${it.kind}">${it.kind}</span><span class="pill s-${it.status}">${it.status}</span>
       <span class="ttl">${esc(it.title)}</span>
-      <span class="meta">${esc(it.scope)} · ${esc(by)} · ${when(it.created_at)}${it.assignee ? " · → " + esc(it.assignee) : ""}${(it.comments || []).length ? " · 💬" + it.comments.length : ""}</span>
+      <span class="meta">${esc(it.scope)} · ${esc(by)} · ${when(it.created_at)}${closedTxt}${it.assignee ? " · → " + esc(it.assignee) : ""}${(it.comments || []).length ? " · 💬" + it.comments.length : ""}</span>
     </div>
     <div class="bd">
       ${it.body ? `<pre>${esc(it.body)}</pre>` : ""}

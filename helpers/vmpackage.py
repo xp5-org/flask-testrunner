@@ -189,6 +189,38 @@ def vm_config_health(testlist_path):
     return {"state": "broken" if problems else "ok", "problems": problems, "notes": notes}
 
 
+INSTALLED_NAME = "installed.json"
+
+
+def _game_title(gid, entry):
+    """A game's title from its installed.json describe, "the Quake III Arena demo from ...", else its id."""
+    text = entry.get("describe") if isinstance(entry, dict) else None
+    if isinstance(text, str) and text.startswith("the ") and " from " in text:
+        return text[4:text.index(" from ")]
+    return gid
+
+
+def vm_config_contents(testlist_path):
+    """{games, contents} of a VM config, from installed.json in the media folder beside its seed: games is
+    [{id, title}] for each entry of its "games" and "demos", contents its "state" line. Empty without one."""
+    none = {"games": [], "contents": ""}
+    try:
+        cfg = vmconfig._literal_config(testlist_path)
+        seed = vmconfig.resolve(_cfg_step(cfg).get("vm_template") or "", cfg) if isinstance(cfg, dict) else ""
+        if not seed or "{" in seed:
+            return none
+        with open(os.path.join(os.path.dirname(seed), "media", INSTALLED_NAME), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return none
+    if not isinstance(d, dict):
+        return none
+    games = [{"id": k, "title": _game_title(k, v)} for k, v in (d.get("games") or {}).items()]
+    seen = {g["id"] for g in games}
+    games += [{"id": k, "title": k.title()} for k in (d.get("demos") or {}) if k not in seen]
+    return {"games": games, "contents": str(d.get("state") or "")}
+
+
 def vm_config_dir(testlist_path, name):
     """Lay out the VM folder of a VM config testlist under CACHE_DIR and return it. Raises PackageError."""
     cfg, step, template, out, missing, dropped = _vm_config_layout(testlist_path)

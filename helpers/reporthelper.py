@@ -4,27 +4,12 @@ import shutil
 import hashlib
 from html import escape as html_escape
 from collections import defaultdict
-from urllib.parse import quote
 
 TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates", "report_template.html")
 
-# project tree served by app.py /projfiles (PROJFILES_URL_PREFIX)
 import buildhelper
-import testsrcpaths
-PROJECT_ROOT = testsrcpaths.TESTSRC_BASE
-PROJFILES_URL_PREFIX = "/projfiles"
 # a REPORT_COPY file opens in a new tab; other artifacts download
 _VIEW_ATTR = ' target="_blank"'
-
-
-def _project_file_url(path: str):
-    """Path inside the project tree -> /projfiles URL; else None (caller copies it into the report dir)."""
-    ap = os.path.abspath(path)
-    root = PROJECT_ROOT.rstrip("/\\")
-    if ap != root and not ap.startswith(root + os.sep):
-        return None
-    rel = os.path.relpath(ap, root).replace(os.sep, "/")
-    return f"{PROJFILES_URL_PREFIX}/{quote(rel)}"
 
 
 def _load_template() -> str:
@@ -145,7 +130,8 @@ def _copy_artifacts(artifact_paths: list, subdir_path: str) -> list:
 
 def _build_artifacts_table(results: list, subdir_path: str, build_links: dict = None) -> str:
     """One consolidated Build Artifacts table from the ARTIFACT: paths logged by all steps (deduped).
-    Project-tree artifacts: linked via /projfiles. Others: copied. Build-API objects (BUILD_STORE/<container>/<md5>/ or build_links {path: (container, md5)}): row links to the API download.
+    Build-API objects (BUILD_STORE/<container>/<md5>/ or build_links {path: (container, md5)}) are immutable: row links to the API download.
+    Every other file is copied, so a later run that rewrites it cannot change what this report shows.
     """
     build_links = build_links or {}
     all_paths = []
@@ -165,10 +151,10 @@ def _build_artifacts_table(results: list, subdir_path: str, build_links: dict = 
         if ref is None:
             stored = buildhelper.stored_ref(path)
             ref = stored[:2] if stored else None
-        url = buildhelper.download_url(*ref) if ref else _project_file_url(path)
-        if url is None:
+        if ref is None:
             to_copy.append(path)
             continue
+        url = buildhelper.download_url(*ref)
         size_bytes = os.path.getsize(path)
         entries.append({
             "name": os.path.basename(path),

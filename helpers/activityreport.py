@@ -32,8 +32,10 @@ BUCKETS = ("hour", "day", "week", "month")
 DEFAULT_DAYS = 30
 MAX_BUCKETS = 400
 
-# validated categorical order, light surface: blue, orange, aqua, yellow, magenta, green, violet; "Other" is gray
-SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"]
+# categorical order, light surface: blue, orange, aqua, yellow, magenta, green, violet, then darker navy, brown, red,
+# olive, orchid; one per node, so "Other" (gray) only appears past 12 nodes
+SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2",
+          "#0f4c8a", "#9a5b2e", "#c0392b", "#7a8c00", "#b46bc8"]
 OTHER = "#9c9c9c"
 SURFACE = "#ffffff"
 TEXT = "#191919"
@@ -213,7 +215,7 @@ def collect(container, label, registry, since=None, until=None, bucket=None):
     edges = [d.timestamp() for d in starts]
     buckets = [{"start": e, "label": _label(d, bucket), "builds": 0, "tests": 0, "tools": 0,
                 "build_minutes": 0.0, "test_minutes": 0.0, "tool_minutes": 0.0, "test_minutes_by_host": {},
-                "builds_own": 0, "builds_borrowed": 0, "build_minutes_borrowed": 0.0}
+                "tests_by_host": {}, "builds_own": 0, "builds_borrowed": 0, "build_minutes_borrowed": 0.0}
                for e, d in zip(edges, starts)]
     totals = {"builds": 0, "builds_failed": 0, "tests": 0, "tests_failed": 0, "tools": 0, "tools_failed": 0,
               "build_minutes": 0.0, "test_minutes": 0.0, "tool_minutes": 0.0,
@@ -247,6 +249,7 @@ def collect(container, label, registry, since=None, until=None, bucket=None):
         h[kind + "_minutes"] += mins
         if kind == "test":
             b["test_minutes_by_host"][host] = b["test_minutes_by_host"].get(host, 0.0) + mins
+            b["tests_by_host"][host] = b["tests_by_host"].get(host, 0) + 1
         t = by_test.setdefault(test_id, {"kind": kind, "runs": 0, "failed": 0, "minutes": 0.0})
         t["runs"] += 1
         t["failed"] += 1 if fails else 0
@@ -285,7 +288,7 @@ def collect(container, label, registry, since=None, until=None, bucket=None):
     return {"container": container, "label": label, "since": since, "until": until, "bucket": bucket,
             "buckets": buckets, "totals": totals,
             "borrowed_from": dict(sorted(borrowed_from.items(), key=lambda kv: -kv[1]["builds"])),
-            "by_host": dict(sorted(by_host.items(), key=lambda kv: -kv[1]["test_minutes"])),
+            "by_host": dict(sorted(by_host.items(), key=lambda kv: (-kv[1]["test_minutes"], -kv[1]["tests"], kv[0]))),
             "by_test": dict(sorted(by_test.items(), key=lambda kv: -kv[1]["minutes"]))}
 
 
@@ -318,7 +321,7 @@ def _hours(mins):
     return f"{mins:,.1f} min, {mins / 60:,.1f} h"
 
 
-def render_png(data, path, width=1600, height=None):
+def render_png(data, path, width=2000, height=None):
     """Draw the chart; height follows the layout unless given."""
     import math
     from PIL import Image, ImageDraw, ImageFont
@@ -333,7 +336,7 @@ def render_png(data, path, width=1600, height=None):
                 continue
         return ImageFont.load_default(px)
 
-    f_title, f_head, f_txt, f_small = font(22, True), font(15, True), font(13), font(12)
+    f_title, f_head, f_txt, f_small, f_smallb = font(22, True), font(15, True), font(13), font(12), font(12, True)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
 
     def tw(s, f):
@@ -362,16 +365,21 @@ def render_png(data, path, width=1600, height=None):
     left, right = 110, width - 40
     n = max(1, len(buckets))
     slot = (right - left) / n
-    sep = "   ·   "
-    summary_lines, cur = [], ""
-    for p in parts:  # wrap the summary at its separators to fit the chart width
-        cand = cur + sep + p if cur else p
-        if cur and tw(cand, f_txt) > right - 40:
-            summary_lines.append(cur)
-            cur = p
-        else:
-            cur = cand
-    summary_lines.append(cur)
+    row_t, row_h = th(f_txt) + 6, th(f_small) + 8
+
+    # header left column: range and totals, each wrapped at its "; " and ", " to the column width
+    col_w = (width - 80) * 0.45
+    left_lines = [(f"{since_s} to {until_s}, per {bucket}", TEXT2, 0)]
+    for p in parts:
+        cur, ind = "", 0
+        for tok in re.split(r"(?<=[;,]) ", p):
+            cand = cur + " " + tok if cur else tok
+            if cur and ind + tw(cand, f_txt) > col_w:
+                left_lines.append((cur, TEXT, ind))
+                cur, ind = tok, 16
+            else:
+                cur = cand
+        left_lines.append((cur, TEXT, ind))
 
     # x labels: every step-th bucket, spaced so rotated labels never touch
     lab_h = th(f_small)
@@ -381,48 +389,42 @@ def render_png(data, path, width=1600, height=None):
     lab_drop = 10 + lab_w * math.sin(math.radians(LABEL_ANGLE)) + lab_h
 
     sw = round(th(f_small) * 0.6)  # legend swatch side
-    hosts = [h for h, v in data["by_host"].items() if v["test_minutes"] > 0]
+    # every node that ran a test gets its own color, the same in both panels
+    hosts = sorted((h for h, v in data["by_host"].items() if v["tests"]),
+                   key=lambda h: (-data["by_host"][h]["test_minutes"], -data["by_host"][h]["tests"], h))
     shown = hosts if len(hosts) <= len(SERIES) else hosts[:len(SERIES) - 1]
     colors = {h: SERIES[i] for i, h in enumerate(shown)}
-    items1 = [(f"Builds {tot['builds']}", SERIES[0]), (f"Tests {tot['tests']}", SERIES[1])]
-    items2 = [(f"{h} {data['by_host'][h]['test_minutes']:,.0f}", colors[h]) for h in shown]
-    if len(hosts) > len(shown):
-        other = sum(data["by_host"][h]["test_minutes"] for h in hosts[len(shown):])
-        items2.append((f"Other {other:,.0f}", OTHER))
+    rest = hosts[len(shown):]
+    # header right column: node color index, tests and test minutes per node
+    idx_rows = [(h, colors[h], data["by_host"][h]["tests"], data["by_host"][h]["test_minutes"]) for h in shown]
+    if rest:
+        idx_rows.append(("Other", OTHER, sum(data["by_host"][h]["tests"] for h in rest),
+                         sum(data["by_host"][h]["test_minutes"] for h in rest)))
+    idx_cols = [("node", [r[0] for r in idx_rows]),
+                ("tests", [f"{r[2]:,}" for r in idx_rows]),
+                ("test min", [f"{r[3]:,.0f}" for r in idx_rows])]
+    idx_w = [max([tw(c[0], f_smallb)] + [tw(v, f_small) for v in c[1]]) for c in idx_cols]
+    idx_w[0] += sw + 6
+    # the index splits into side-by-side blocks so it is no taller than the left column, as far as width allows
+    blk_w = sum(idx_w) + 24 * (len(idx_w) - 1)
+    max_blk = max(1, int(((width - 80) * 0.55 - 60 + 40) // (blk_w + 40)))
+    fit_rows = max(3, int(len(left_lines) * row_t // row_h) - 2)
+    n_blk = max(1, min(max_blk, math.ceil(len(idx_rows) / fit_rows)))
+    per_blk = max(1, math.ceil(len(idx_rows) / n_blk))
 
-    def legend_rows(items, head):
-        """Right-aligned rows of legend items; beside the heading when they fit there, else below it."""
-        widths = [sw + 6 + tw(name, f_small) for name, _ in items]
-        if sum(widths) + 20 * (len(items) - 1) <= right - left - tw(head, f_head) - 40:
-            return [items], False
-        rows, cur, cw = [], [], 0
-        for it, w in zip(items, widths):
-            if cur and cw + 20 + w > right - left:
-                rows.append(cur)
-                cur, cw = [], 0
-            cw += (20 if cur else 0) + w
-            cur.append(it)
-        rows.append(cur)
-        return rows, True
-
-    head1, head2 = f"Runs per {bucket}", f"Test minutes per {bucket}, by node"
-    leg1, below1 = legend_rows(items1, head1)
-    leg2, below2 = legend_rows(items2, head2)
-    row_h = th(f_small) + 8
+    head1, head2 = f"Tests per {bucket} by node, builds as a line", f"Test minutes per {bucket}, by node"
 
     # vertical layout, top down, from the text heights
     y = 24
     y_title = y
-    y += th(f_title) + 8
-    y_sub = y
-    y += th(f_txt) + 6
-    y_sum = y
-    y += len(summary_lines) * (th(f_txt) + 4) + 30
+    y += th(f_title) + 18
+    y_cols = y
+    y += max(len(left_lines) * row_t, (per_blk + 2) * row_h) + 30
     y_head1 = y
-    p1_top = y + th(f_head) + 36 + (len(leg1) * row_h if below1 else 0)
+    p1_top = y + th(f_head) + 36
     p1_bot = p1_top + 340
     y_head2 = p1_bot + lab_drop + 30
-    p2_top = y_head2 + th(f_head) + 36 + (len(leg2) * row_h if below2 else 0)
+    p2_top = y_head2 + th(f_head) + 36
     p2_bot = p2_top + 320
     height = height or round(p2_bot + lab_drop + th(f_small) + 24)
 
@@ -447,29 +449,37 @@ def render_png(data, path, width=1600, height=None):
         ox, oy = round(x * S - rx), round(y * S - ry)
         img.paste(Image.new("RGB", rot.size, fill), (ox, oy), rot)
 
-    text(40, y_title, f"{data['label']}: builds and tests", f_title)
-    text(40, y_sub, f"{since_s} to {until_s}, per {bucket}", f_txt, TEXT2)
-    for k, line in enumerate(summary_lines):
-        text(40, y_sum + k * (th(f_txt) + 4), line, f_txt)
+    text(width / 2, y_title, f"{data['label']}: builds and tests", f_title, TEXT, "ma")
+    for k, (line, fill, ind) in enumerate(left_lines):
+        text(40 + ind, y_cols + k * row_t, line, f_txt, fill)
+
+    # right column: header row, one row per node, then the builds line key
+    x0 = right - n_blk * blk_w - 40 * (n_blk - 1)
+    for blk in range(n_blk):
+        xs = [x0 + blk * (blk_w + 40)]
+        for w in idx_w[:-1]:
+            xs.append(xs[-1] + w + 24)
+        text(xs[0], y_cols, idx_cols[0][0], f_smallb, TEXT2)
+        for c in (1, 2):
+            text(xs[c] + idx_w[c], y_cols, idx_cols[c][0], f_smallb, TEXT2, "ra")
+        for r in range(per_blk):
+            k = blk * per_blk + r
+            if k >= len(idx_rows):
+                break
+            name, color = idx_rows[k][0], idx_rows[k][1]
+            ym = y_cols + (r + 1) * row_h + th(f_small) / 2
+            dr.rounded_rectangle([xs[0] * S, (ym - sw / 2) * S, (xs[0] + sw) * S, (ym + sw / 2) * S],
+                                 radius=3 * S, fill=color)
+            text(xs[0] + sw + 6, ym, name, f_small, TEXT, "lm")
+            for c in (1, 2):
+                text(xs[c] + idx_w[c], ym, idx_cols[c][1][k], f_small, TEXT, "rm")
+    ym = y_cols + (per_blk + 1) * row_h + th(f_small) / 2
+    dr.line([x0 * S, ym * S, (x0 + sw) * S, ym * S], fill=TEXT, width=2 * S)
+    dr.ellipse([(x0 + sw / 2 - 3) * S, (ym - 3) * S, (x0 + sw / 2 + 3) * S, (ym + 3) * S], fill=TEXT)
+    text(x0 + sw + 6, ym, f"Builds {tot['builds']:,}, the line in the top panel", f_small, TEXT, "lm")
 
     def xc(i):
         return left + (i + 0.5) * slot
-
-    def legend(rows, below, y_head):
-        y = y_head + th(f_head) + 12 if below else y_head + 2
-        for k, items in enumerate(rows):
-            legend_row(items, y + k * row_h)
-
-    def legend_row(items, y):
-        x = right
-        ym = y + th(f_small) / 2
-        for name, color in reversed(items):
-            w = tw(name, f_small)
-            x -= w
-            text(x, ym, name, f_small, TEXT, "lm")
-            x -= sw + 6
-            dr.rounded_rectangle([x * S, (ym - sw / 2) * S, (x + sw) * S, (ym + sw / 2) * S], radius=3 * S, fill=color)
-            x -= 20
 
     def y_axis(top, bot, ticks):
         vmax = ticks[-1] or 1
@@ -484,41 +494,13 @@ def render_png(data, path, width=1600, height=None):
             dr.line([xc(i) * S, bot * S, xc(i) * S, (bot + 5) * S], fill=AXIS, width=S)
             text_rot(xc(i) + lab_h * 0.35, bot + 10 + lab_h * 0.35, buckets[i]["label"], f_small)
 
-    # panel 1: runs per bucket, builds and tests on one count axis
-    text(left, y_head1, head1, f_head)
-    legend(leg1, below1, y_head1)
-    vmax1 = max([b["builds"] for b in buckets] + [b["tests"] for b in buckets] + [1])
-    ymap1 = y_axis(p1_top, p1_bot, _nice_ticks(vmax1))
-    marker = n <= 60
-    for key, color in (("tests", SERIES[1]), ("builds", SERIES[0])):
-        pts = [(xc(i) * S, ymap1(b[key]) * S) for i, b in enumerate(buckets)]
-        if len(pts) > 1:
-            dr.line(pts, fill=color, width=2 * S, joint="curve")
-        if marker or len(pts) == 1:
-            for x, y in pts:
-                dr.ellipse([x - 6 * S, y - 6 * S, x + 6 * S, y + 6 * S], fill=SURFACE)  # surface ring
-                dr.ellipse([x - 4 * S, y - 4 * S, x + 4 * S, y + 4 * S], fill=color)
-    # direct labels on each series' peak
-    for key, name in (("builds", "builds"), ("tests", "tests")):
-        vals = [b[key] for b in buckets]
-        if vals and max(vals) > 0:
-            i = vals.index(max(vals))
-            text(xc(i), ymap1(vals[i]) - 10, f"{vals[i]} {name}", f_small, TEXT, "md")
-    x_labels(p1_bot)
-
-    # panel 2: test minutes per bucket, stacked by node
-    text(left, y_head2, head2, f_head)
-    legend(leg2, below2, y_head2)
-    vmax2 = max([b["test_minutes"] for b in buckets] + [1])
-    ymap2 = y_axis(p2_top, p2_bot, _nice_ticks(vmax2))
     bw = max(1.0, min(slot * 0.7, 48))
-    for i, b in enumerate(buckets):
-        segs = [(colors[h], b["test_minutes_by_host"].get(h, 0)) for h in shown]
-        segs.append((OTHER, sum(m for h, m in b["test_minutes_by_host"].items() if h not in colors)))
-        segs = [(c, m) for c, m in segs if m > 0]
+
+    def bar(i, ymap, segs):
+        """Stacked segments [(color, value)] bottom up at bucket i, a 2px surface gap between them."""
         acc = 0.0
         for k, (c, m) in enumerate(segs):
-            y0, y1 = ymap2(acc), ymap2(acc + m)
+            y0, y1 = ymap(acc), ymap(acc + m)
             acc += m
             top_seg = k == len(segs) - 1
             y0g = y0 - (0 if k == 0 else 1)  # 2px surface gap between stacked segments (1px each side)
@@ -531,6 +513,40 @@ def render_png(data, path, width=1600, height=None):
                 dr.rounded_rectangle(box, radius=r, fill=c, corners=(True, True, False, False))
             else:
                 dr.rectangle(box, fill=c)
+
+    def stacked(ymap, by_host_of):
+        """One bar per bucket, a segment per node in legend order, the rest gray."""
+        for i, b in enumerate(buckets):
+            per = by_host_of(b)
+            segs = [(colors[h], per.get(h, 0)) for h in shown]
+            segs.append((OTHER, sum(m for h, m in per.items() if h not in colors)))
+            bar(i, ymap, [(c, m) for c, m in segs if m > 0])
+
+    # panel 1: tests per bucket stacked by node; builds as a line on the same count axis
+    text(left, y_head1, head1, f_head)
+    vmax1 = max([b["builds"] for b in buckets] + [b["tests"] for b in buckets] + [1])
+    ymap1 = y_axis(p1_top, p1_bot, _nice_ticks(vmax1))
+    # a chart saved before tests_by_host existed draws its tests as one gray stack
+    stacked(ymap1, lambda b: b["tests_by_host"] if "tests_by_host" in b else {"": b["tests"]})
+    pts = [(xc(i) * S, ymap1(b["builds"]) * S) for i, b in enumerate(buckets)]
+    if len(pts) > 1:
+        dr.line(pts, fill=TEXT, width=2 * S, joint="curve")
+    if n <= 60 or len(pts) == 1:
+        for x, y in pts:
+            dr.ellipse([x - 6 * S, y - 6 * S, x + 6 * S, y + 6 * S], fill=SURFACE)  # surface ring
+            dr.ellipse([x - 4 * S, y - 4 * S, x + 4 * S, y + 4 * S], fill=TEXT)
+    for key, name in (("tests", "tests"), ("builds", "builds")):  # direct labels on each series' peak
+        vals = [b[key] for b in buckets]
+        if vals and max(vals) > 0:
+            i = vals.index(max(vals))
+            text(xc(i), ymap1(vals[i]) - 10, f"{vals[i]} {name}", f_small, TEXT, "md")
+    x_labels(p1_bot)
+
+    # panel 2: test minutes per bucket, stacked by node
+    text(left, y_head2, head2, f_head)
+    vmax2 = max([b["test_minutes"] for b in buckets] + [1])
+    ymap2 = y_axis(p2_top, p2_bot, _nice_ticks(vmax2))
+    stacked(ymap2, lambda b: b["test_minutes_by_host"])
     peak = max(range(n), key=lambda i: buckets[i]["test_minutes"]) if buckets else None
     if peak is not None and buckets[peak]["test_minutes"] > 0:
         text(xc(peak), ymap2(buckets[peak]["test_minutes"]) - 8,

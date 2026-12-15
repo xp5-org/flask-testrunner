@@ -47,6 +47,53 @@ from newprojecthelper import copybuildtest, copy_sourcedir, update_config_in_fil
 app = Flask(__name__)
 app.jinja_env.filters["linkify"] = apphelpers.linkify
 app.jinja_env.filters["render_description"] = apphelpers.render_description
+
+
+import collections as _collections
+SLOW_REQUESTS = _collections.deque(maxlen=200)   # newest requests over 1 s, served by /api/v1/slow-requests
+
+
+@app.before_request
+def _req_timer_start():
+    from flask import g
+    g._req_t0 = time.perf_counter()
+    g._req_marks = []
+
+
+def req_mark(name):
+    """Note the end of one phase of the current request; it shows in Server-Timing and the slow log."""
+    from flask import g, has_request_context
+    if has_request_context() and getattr(g, "_req_t0", None) is not None:
+        g._req_marks.append((name, time.perf_counter()))
+
+
+@app.after_request
+def _req_timer_stop(resp):
+    """Server-Timing on every response; a request over 1 s is logged with its phases."""
+    from flask import g
+    t0 = getattr(g, "_req_t0", None)
+    if t0 is None:
+        return resp
+    now = time.perf_counter()
+    phases, prev = [], t0
+    for name, t in getattr(g, "_req_marks", []):
+        phases.append((name, (t - prev) * 1000))
+        prev = t
+    ms = (now - t0) * 1000
+    resp.headers["Server-Timing"] = ", ".join(
+        [f"{n};dur={d:.0f}" for n, d in phases] + [f"app;dur={ms:.0f}"])
+    if ms > 1000:
+        row = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "ms": round(ms), "method": request.method,
+               "path": request.full_path.rstrip("?"), "phases": {n: round(d) for n, d in phases}}
+        SLOW_REQUESTS.append(row)
+        print(f"[slow] {row}", flush=True)
+    return resp
+
+
+@app.route("/api/v1/slow-requests")
+def slow_requests():
+    """Requests over 1 s since this process started, newest first, with their phases."""
+    return jsonify({"data": list(reversed(SLOW_REQUESTS))})
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 import storagepaths
 FLASKRUNNER_HELPERDIR = "/testrunnerapp/helpers"
@@ -644,10 +691,20 @@ def _warm_container_caches():
         with apphelpers.registry_lock:
             cids = sorted({apphelpers.container_id(i.get("id"), i.get("system"))
                            for i in apphelpers.testfile_registry.values() if i.get("id")})
+        app.jinja_env.get_template("test_detail.html")
+        import apiv1 as _apiv1
         for cid in cids:
             children, cdir = containercache.lookup(cid)
             for m in children or []:
                 _load_module_config(m, shared=True)
+            if cdir and any((apphelpers.testfile_registry.get(m) or {}).get("vm_config")
+                            or (apphelpers.testfile_registry.get(m) or {}).get("vm_matrix") for m in children or []):
+                try:
+                    _apiv1._vmconfigs_payload(cdir, children, cid)
+                    containercache.get(cid, "vmgrid", containercache.stamp(cid),
+                                       lambda: _apiv1._vm_grid_payload(cid, cdir, children))
+                except Exception as e:
+                    print(f"[warm] VM configs of {cid}: {type(e).__name__}: {e}")
             parent = (apphelpers.load_parent(cdir) if cdir else None) or {}
             if not children or not (parent.get("ab_testing") or parent.get("build_tracker")):
                 continue
@@ -668,6 +725,7 @@ def _warm_container_caches():
 def test_details(container):
     report_name = request.args.get("report_name")
     test_runner.reload_tests()
+    req_mark("reload")
 
     import containercache
     children, _cdir = containercache.lookup(container)
@@ -712,6 +770,7 @@ def test_details(container):
 
         all_summaries  = db.get_all_reports_summary(test_parent_name=human_label, per_parent_limit=3)
         latest_status_rows = db.get_latest_namedteststatus(human_label)
+        req_mark("status_db")
 
         summary_by_type = {}
         for s in latest_status_rows:
@@ -756,6 +815,7 @@ def test_details(container):
                                          or test_copy["host_flag"] in hostflags.host_flags())
             matching_tests.append(test_copy)
 
+    req_mark("configs")
     container_plan = _container_plan_rows(children, container_dirpath)
 
     # keyed by container id (URL slug); per lane: {lane: {slot: state}}
@@ -843,6 +903,7 @@ def test_details(container):
     for test_copy in matching_tests:
         test_copy["dep_stale"] = dep_stale.get(test_copy["module"], {})
 
+    req_mark("builds")
     failure_logs = db.get_failed_steps_log(human_label)
 
     reports_by_variant = {}
@@ -862,6 +923,7 @@ def test_details(container):
 
     for test_copy in matching_tests:
         test_copy["reports"] = reports_by_variant.get(test_copy["module"], [])
+    req_mark("failures")
 
     return render_template(
         "test_detail.html",

@@ -635,7 +635,8 @@ _home_cache = {"key": None, "at": 0.0, "data": None}
 
 
 def _home_build():
-    """Platforms in registry order, each with its containers and their shown testlists, before busy marks."""
+    """Platforms, each with its containers and their shown testlists, before busy marks.
+    Sorted by name (platform, container label, testlist module) so reload order never moves a row."""
     _, mod_to_slug = _slug_maps()
     status_by_parent = {}
     for r in db.get_latest_namedteststatus():
@@ -665,7 +666,12 @@ def _home_build():
         for t, m in (info["types"] or {}).items():
             c["tests"].append({"variant": t, "id": mod_to_slug.get(m, m), "module": m, "status": status.get(t, ""),
                                "card": card})
-    return {"platforms": [{"platform": p, "containers": list(cs.values())} for p, cs in platforms.items()],
+    name = str.casefold
+    for cs in platforms.values():
+        for c in cs.values():
+            c["tests"].sort(key=lambda t: name(t["module"]))
+    return {"platforms": [{"platform": p, "containers": sorted(cs.values(), key=lambda c: (name(c["label"]), c["id"]))}
+                          for p, cs in sorted(platforms.items(), key=lambda kv: name(kv[0]))],
             "systems": sorted(systems)}
 
 
@@ -884,7 +890,8 @@ def config_schema():
                          "run.rollback (which then warns). On: the guest "
                          "is savevm'd at those points and a suspended live run "
                          "can roll back/forward to them (control goto_snap).",
-             "info": "QEMU only. Every writable disk must be qcow2 or savevm refuses. "
+             "info": "QEMU only. Every writable disk must be qcow2 (attach "
+                       "qcow2 overlays, not raw images) or savevm refuses. "
                        "Control-only, so the live run's switch can also be "
                        "flipped mid-run (control command 'snapshots').",
              "example": True},
@@ -898,8 +905,9 @@ def config_schema():
                        "snapstore.py and GET /api/v1/tests/<id>/snaps.",
              "example": False},
             {"key": "snap_registry", "required": False, "type": "object",
-             "controls": "Written by the runner: persistent "
-                         "snapshot registry. Cleared when the set "
+             "controls": "Written by the runner, not by hand: the persistent "
+                         "snapshot registry (every snapshot's id/tag, the step "
+                         "that took it, the store disks). Cleared when the set "
                          "is archived.",
              "example": {}},
             {"key": "snapshot_every_step", "required": False, "type": "bool",
@@ -5514,7 +5522,7 @@ def _vm_rows():
                 if isinstance(v, str) and (k.endswith("_fn") or k.endswith("_image_path")) and v:
                     media.append(v)
         h = vmpackage.vm_config_health(path)
-        rows.append(dict(base(mod), name=e["vm_id"], backend="86box", kind="vm config",
+        rows.append(dict(base(mod), **vmpackage.vm_config_contents(path), name=e["vm_id"], backend="86box", kind="vm config",
                          _xid=vmpackage.xfer_id(mod), _recheck=lambda path=path: vmpackage.vm_config_health(path),
                          xfer_id=vmpackage.xfer_id(mod) if h["state"] != "broken" else None,
                          function=e["function"], instance=None,
@@ -5746,7 +5754,8 @@ def vms_index():
     ?fields=compact  without box_cfg and vm_meta
     Rows carry name, backend, kind, which is "vm config", "testlist", "project node" or "project", container_id,
     container, system, platform, test, function, instance, machine, media, tags, inputs, health, studio, and xfer_id
-    on a VM that /vmxfer serves for download.
+    on a VM that /vmxfer serves for download. A VM config with an installed.json in its media folder adds games,
+    [{id, title}], and contents, its state line; ?q matches both.
     health: {state, problems, notes}. ok = every input file is on the share; warn = an input an earlier step makes is
     not there yet, or a binary is not built; broken = an input nothing makes is missing, or holds an unresolved token.
     inputs: [{param, path, kind}], kind in = must exist, dir = folder, out = the run makes it, bin = executable.
@@ -5769,7 +5778,8 @@ def vms_index():
         if q:
             hay = " ".join(str(x) for x in (r["name"], r["function"], r["container"], r["container_id"],
                                              r["machine"], r["backend"], r["platform"], r["system"],
-                                             " ".join(map(str, r["tags"])))).lower()
+                                             " ".join(map(str, r["tags"])), r.get("contents") or "",
+                                             " ".join(f"{g['id']} {g['title']}" for g in r.get("games") or []))).lower()
             if not all(w in hay for w in q):
                 continue
         drop = ("box_cfg", "vm_meta") if a.get("fields") == "compact" else ()
@@ -5800,7 +5810,7 @@ def vmconfigs_import():
 @api_v1.route("/vmconfigs/<path:test_id>/seed", methods=["POST"])
 def vmconfig_save_seed(test_id):
     """Copy a VM config's VM dir nvr/ into its vm_seed. Stop the VM first (86Box writes nvr/ on exit). Body {"from_dir"?} overrides the VM dir from the cfg/start step."""
-    _vmconfigs_cache.clear()
+    _vmconfigs_clear()
     full_path = _full_path_reloading(test_id)
     if not full_path:
         return err("not_found", f"Unknown test: {test_id}", 404)
@@ -5851,7 +5861,7 @@ def container_vmconfigs(container):
     if children is None or not cdir:
         return err("not_found", f"Unknown container: {container}", 404)
     if request.method == "POST":
-        _vmconfigs_cache.clear()
+        _vmconfigs_clear()
         return _create_vmconfig(container, cdir)
     # Reused until one of this container's .py files changes, it gets a new result, or the live hosts change.
     # Seed saves clear it.
@@ -5860,7 +5870,7 @@ def container_vmconfigs(container):
     hit = _vmconfigs_cache.get(container)
     if hit and hit[0] == key and key[1] is not None:
         return ok(hit[1])
-    payload = _vmconfigs_payload(cdir, children)
+    payload = _vmconfigs_payload(cdir, children, container)
     _vmconfigs_cache[container] = (key, payload)
     return ok(payload)
 
@@ -5868,14 +5878,24 @@ def container_vmconfigs(container):
 _vmconfigs_cache = {}  # container -> (key, payload)
 
 
-def _vmconfigs_payload(cdir, children):
+def _vmconfigs_clear():
+    """Forget every VM configs payload and its file part; a seed save changes seed_files without a .py edit."""
+    import containercache
+    _vmconfigs_cache.clear()
+    for cid in containercache.info():
+        containercache.drop(cid, "vmconfigs.static")
+        containercache.drop(cid, "vmgrid.static")
+
+
+def _vmconfigs_static(cdir, children):
+    """The part of the VM configs payload read from testlist files only: VM configs, consumers and their cells,
+    run groups. A new result leaves it valid, so only the newest-status lookups run again."""
     entries, errors = vmconfig.scan(cdir)
     mods = _mods_by_path()
     registry = vmconfig.modifiers_of(cdir)
     wanted = {mods[os.path.abspath(e["file"])] for e in entries.values()
               if os.path.abspath(e["file"]) in mods}
     wanted |= {m for m in children if (apphelpers.testfile_registry.get(m) or {}).get("vm_matrix")}
-    latest_all = db.get_latest_by_cell_many(wanted)
     try:
         groups = apphelpers.run_groups(apphelpers.load_parent(cdir))
     except apphelpers.ParentError:
@@ -5893,24 +5913,44 @@ def _vmconfigs_payload(cdir, children):
         except vmconfig.VmConfigError as e:
             consumers.append({"test": _slug(mod), "error": str(e), **group})
             continue
-        latest = {c: r for c, r in latest_all.get(mod, {}).items() if c in ids or c == ""}
-        default = (cfg.get("vm_matrix") or {}).get("default")
-        if default and default not in latest and "" in latest:
-            latest[default] = latest[""]
-        consumers.append({"test": _slug(mod), "function": cfg.get("function"),
+        consumers.append({"module": mod, "test": _slug(mod), "function": cfg.get("function"),
                           "description": cfg.get("description"),
                           "default": (cfg.get("vm_matrix") or {}).get("default"),
                           "guest_hw_req": cfg.get("guest_hw_req"),
                           "excluded": [{"cell": c, "why": why} for c, why in dropped],
-                          "cells": [{"cell": c, "latest": latest.get(c)} for c in ids],
-                          **group})
-    return ({"vmconfigs": [_vm_brief({**entries[v], "container_dir": cdir}, mods, latest_all)
-                             for v in sorted(entries)],
-               "run_groups": [{"name": k, "label": g.get("label") or k,
-                               "description": g.get("description") or "",
-                               "batch": g.get("batch") is not False,
-                               "watched": bool(g.get("watched"))} for k, g in groups.items()],
-               "consumers": consumers, "errors": errors,
+                          "ids": ids, **group})
+    briefs = [_vm_brief({**entries[v], "container_dir": cdir}, mods, {}) for v in sorted(entries)]
+    return {"briefs": briefs, "wanted": wanted, "consumers": consumers, "errors": errors,
+            "run_groups": [{"name": k, "label": g.get("label") or k,
+                            "description": g.get("description") or "",
+                            "batch": g.get("batch") is not False,
+                            "watched": bool(g.get("watched"))} for k, g in groups.items()]}
+
+
+def _vmconfigs_payload(cdir, children, container=None):
+    import containercache
+    fkey = containercache.files_stamp(container) if container else None
+    st = containercache.get(container, "vmconfigs.static", fkey, lambda: _vmconfigs_static(cdir, children))
+    latest_all = db.get_latest_by_cell_many(st["wanted"])
+    consumers = []
+    for c in st["consumers"]:
+        if "ids" not in c:
+            consumers.append(c)
+            continue
+        c = dict(c)
+        mod, ids = c.pop("module"), c.pop("ids")
+        latest = {cell: r for cell, r in latest_all.get(mod, {}).items() if cell in ids or cell == ""}
+        default = c.get("default")
+        if default and default not in latest and "" in latest:
+            latest[default] = latest[""]
+        cells = [{"cell": cell, "latest": latest.get(cell)} for cell in ids]
+        c = {**{k: v for k, v in c.items() if k not in ("run_group", "watched")}, "cells": cells,
+             "run_group": c.get("run_group", ""), "watched": c.get("watched", False)}
+        consumers.append(c)
+    vms = [{**b, "latest": latest_all.get(b["module"], {}).get("") if b.get("module") else None}
+           for b in st["briefs"]]
+    return ({"vmconfigs": vms, "run_groups": st["run_groups"],
+               "consumers": consumers, "errors": st["errors"],
                "demo_playlists": _demo_playlists(cdir, children),
                "hosts": sorted(clusterhelper.live_workers()),
                "archs": [a for a in hostflags.ARCH_TYPES if a != "NONE"]})
@@ -5960,7 +6000,7 @@ def container_summary(container):
         newest_build.setdefault(b.get("output_key") or "", {k: b.get(k) for k in (
             "num", "ref", "label", "filename", "md5", "platform", "git_sha", "git_branch", "created_at",
             "source", "store_exists")})
-    payload = _vmconfigs_payload(cdir, children)
+    payload = _vmconfigs_payload(cdir, children, container)
     vms = [{k: v.get(k) for k in ("vm_id", "test", "function", "tags", "hw", "boot_waits", "latest")}
            for v in payload["vmconfigs"]]
     consumers = [{"test": c.get("test"), "default": c.get("default"), "cells": len(c.get("cells") or []),
@@ -5979,6 +6019,126 @@ def container_summary(container):
               "vmconfigs": f"/api/v1/containers/{container}/vmconfigs",
               "tools": f"/api/v1/containers/{container}/tools",
               "builds": f"/api/v1/containers/{container}/builds"})
+
+
+def _container_tests(container):
+    """[(test_id, path, meta, cfg)] of one container id, or (None, error response)."""
+    _ensure_registry()
+    children, cdir = _container_dir(container)
+    if children is None or not cdir:
+        return None, err("not_found", f"Unknown container: {container} (ids carry an arch suffix)", 404)
+    with apphelpers.registry_lock:
+        metas = {m: dict(apphelpers.testfile_registry.get(m) or {}) for m in children}
+    tests = []
+    for mod in sorted(children):
+        path = metas[mod].get("__full_path__")
+        try:
+            cfg = _extract_config(path, shared=True) if path else {}
+        except Exception:
+            cfg = {}
+        tests.append((_slug(mod), path, metas[mod], cfg))
+    return tests, None
+
+
+def _prereq_audit(container, args):
+    """prereqaudit.audit for one container id, or (None, error response)."""
+    import prereqaudit
+    tests, e = _container_tests(container)
+    if e:
+        return None, e
+    only = {t for t in (args.get("test") or "").split(",") if t} or None
+    check = str(args.get("check") or "") in ("1", "true")
+    return prereqaudit.audit(container, tests, args.get("target") or None, only, check), None
+
+
+@api_v1.route("/containers/<path:container>/prereqs")
+def container_prereqs(container):
+    """Prereqs audit of one container: what its testlists declare, which declare nothing, the tools their host steps
+    run undeclared, the runtime prereqs of the builds they run, own and lent by depends_on parents, and the deploy
+    plan for all of it. ?target=docker|kvm|linux|<host flag> keeps the testlists that can run there; ?test=a,b
+    only those; ?check=1 checks each entry on this host; ?detail=0 drops the per-testlist rows."""
+    a, e = _prereq_audit(container, request.args)
+    if e:
+        return e
+    a.pop("_builds", None)
+    if request.args.get("detail") in ("0", "false"):
+        a["testlists"] = [r for r in a["testlists"] if r["undeclared_tools"] or not r["declares"]]
+    return ok(a, links={"plan": f"/api/v1/prereqs/plan?containers={container}&target={a['target']}"})
+
+
+def _prereq_plan(src):
+    import prereqaudit
+    raw = src.get("containers") or ""
+    cids = [c.strip() for c in (raw if isinstance(raw, list) else str(raw).split(",")) if str(c).strip()]
+    if not cids:
+        return None, err("bad_request", "containers: comma-separated container ids", 400)
+    audits = []
+    for c in cids:
+        a, e = _prereq_audit(c, {"target": src.get("target"), "check": src.get("check")})
+        if e:
+            return None, e
+        audits.append(a)
+    check = str(src.get("check") or "") in ("1", "true")
+    merged = prereqaudit.merge(audits, check)
+    return {"containers": cids, "target": src.get("target") or "all", "audits": audits, "plan": merged}, None
+
+
+@api_v1.route("/prereqs/plan")
+def prereqs_plan():
+    """One deploy plan over several containers: ?containers=a,b&target=docker, with each container's coverage and
+    the image settings it implies. The container's depends_on parents' builds are included."""
+    p, e = _prereq_plan(request.args)
+    if e:
+        return e
+    comps = list(p["plan"]["docker_components"])
+    return ok({"containers": p["containers"], "target": p["target"],
+               "host": os.uname().nodename if request.args.get("check") in ("1", "true") else None,
+               "coverage": {a["container"]: a["coverage"] | {"undeclared_tools": sorted(a["gaps"]["undeclared_tools"])}
+                            for a in p["audits"]},
+               "builds": list({(b["ref"], b["lane"]): b for a in p["audits"] for b in a["builds"]}.values()),
+               "borrowed_tools": [t for a in p["audits"] for t in a["borrowed_tools"]],
+               "plan": p["plan"],
+               "image": {"COMPONENTS": ",".join(comps),
+                         "extra_apt": p["plan"]["apt_extra"],
+                         "pip": [r["dist"] for r in p["plan"]["pip"]]}})
+
+
+@api_v1.route("/prereqs/order")
+def prereqs_order():
+    """The tool and build testlists a fresh host runs first, in order: ?containers=a,b&target=docker. Each row says
+    what it produces and which testlists want it; off_target lists needs only a producer outside the target meets,
+    unmade_shared_paths the /testsrc paths no testlist makes and this host lacks, data a deploy copies."""
+    import prereqaudit
+    cids = [c.strip() for c in (request.args.get("containers") or "").split(",") if c.strip()]
+    if not cids:
+        return err("bad_request", "containers: comma-separated container ids", 400)
+    by = {}
+    for c in cids:
+        tests, e = _container_tests(c)
+        if e:
+            return e
+        by[c] = tests
+    return ok(prereqaudit.deploy_order(by, request.args.get("target") or None) | {"containers": cids})
+
+
+@api_v1.route("/prereqs/export", methods=["POST"])
+def prereqs_export():
+    """Write a plan as docker/pkgs/project-<name>.apt and .pip for the image's PROJECTS build arg.
+    Body {containers: "a,b" or [a, b], target, name, implied: true}; implied false leaves out bins only an undeclared tool
+    word suggests."""
+    import prereqaudit
+    body = request.get_json(silent=True) or {}
+    p, e = _prereq_plan(body)
+    if e:
+        return e
+    try:
+        files = prereqaudit.export(body.get("name") or "", p["plan"], p["containers"], p["target"],
+                                   body.get("implied", True) is not False)
+    except ValueError as x:
+        return err("bad_request", str(x), 400)
+    comps = ",".join(p["plan"]["docker_components"])
+    return ok({"files": files, "components": comps,
+               "bake": f"COMPONENTS={comps} PROJECTS={body.get('name')} docker buildx bake -f docker/docker-bake.hcl"})
 
 
 @api_v1.route("/containers/<path:container>/group-tests", methods=["GET"])
@@ -6039,22 +6199,44 @@ def container_vm_grid(container):
         children, cdir = _container_dir(container)
     if children is None or not cdir:
         return err("not_found", f"Unknown container: {container}", 404)
+    import containercache
+    key = containercache.stamp(container)
+    return ok(containercache.get(container, "vmgrid", key, lambda: _vm_grid_payload(container, cdir, children)))
+
+
+def _vm_grid_static(cdir, children):
+    """One tuple per vm_matrix consumer of a container, read from its files: module, label, default cell, cell ids, error."""
     labels = _variant_labels(children)
-    tests, systems, vm_types = [], set(), set()
-    slot_of = buildhelper.report_slots(container)
+    entries, _errors = vmconfig.scan(cdir)
+    registry = vmconfig.modifiers_of(cdir)
+    out = []
     for mod in sorted(children):
         meta = apphelpers.testfile_registry.get(mod) or {}
         if not meta.get("vm_matrix") or not meta.get("__full_path__"):
             continue
         cfg = _extract_config(meta["__full_path__"]) or {}
+        default = (cfg.get("vm_matrix") or {}).get("default")
         try:
-            ids = [c for c, _ in vmconfig.cells(cfg, cdir)]
+            ids = [c for c, _ in vmconfig.cells(cfg, cdir, registry, entries)]
         except vmconfig.VmConfigError as e:
-            tests.append({"test": _slug(mod), "module": mod, "label": labels.get(mod, mod),
-                          "error": str(e), "cells": {}})
+            out.append((mod, labels.get(mod, mod), default, None, str(e)))
+            continue
+        out.append((mod, labels.get(mod, mod), default, ids, None))
+    return out
+
+
+def _vm_grid_payload(container, cdir, children):
+    import containercache
+    static = containercache.get(container, "vmgrid.static", containercache.files_stamp(container),
+                                lambda: _vm_grid_static(cdir, children))
+    tests, systems, vm_types = [], set(), set()
+    slot_of = buildhelper.report_slots(container)
+    for mod, label, default, ids, error in static:
+        if error is not None:
+            tests.append({"test": _slug(mod), "module": mod, "label": label,
+                          "error": error, "cells": {}})
             continue
         latest = db.get_latest_by_cell_system(mod, ids + [""])
-        default = (cfg.get("vm_matrix") or {}).get("default")
         for system, run in latest.pop("", {}).items():
             if not default:
                 break
@@ -6072,11 +6254,11 @@ def container_vm_grid(container):
         vm_types.update(ids)
         for c in ids:
             systems.update(latest.get(c, {}))
-        tests.append({"test": _slug(mod), "module": mod, "label": labels.get(mod, mod),
+        tests.append({"test": _slug(mod), "module": mod, "label": label,
                       "default": default, "cells": {c: latest.get(c, {}) for c in ids},
                       "slot_cells": {sl: {c: cells.get(c, {}) for c in ids} for sl, cells in by_slot.items()}})
-    return ok({"systems": sorted(systems), "vm_types": sorted(vm_types), "tests": tests,
-               "slots": list(buildhelper.container_slots(container))})
+    return {"systems": sorted(systems), "vm_types": sorted(vm_types), "tests": tests,
+            "slots": list(buildhelper.container_slots(container))}
 
 
 @api_v1.route("/vmtemplates", methods=["GET"])
